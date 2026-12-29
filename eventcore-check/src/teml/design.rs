@@ -108,6 +108,36 @@ impl Audit {
         }
     }
 
+    // Hash each history once, not once per reader. Only the assertion index
+    // fans out; bound that product even when the document itself is small.
+    fn view_contrasts<'a>(&mut self, slice: &'a Slice, groups: &mut ViewGroups<'a>) -> Option<()> {
+        let observations = groups.entry(&slice.subject).or_default();
+        for case in &slice.scenarios {
+            let readers = observations.entry(&case.example).or_default();
+            let Outcome::Success(items) = &case.expected else {
+                return None;
+            };
+            let data = items.first()?.data.as_object()?;
+            let mut conflicts = BTreeSet::new();
+            let targets = slice
+                .readers
+                .iter()
+                .map(Some)
+                .chain(slice.readers.is_empty().then_some(None));
+            for reader in targets {
+                self.remaining = self.remaining.checked_sub(1)?.checked_sub(data.len())?;
+                let assertions = readers.entry(reader).or_default();
+                for (key, value) in data {
+                    let (old, at) = assertions.entry(key).or_insert((value, &case.at));
+                    if *old != value && conflicts.insert(*at) {
+                        self.issue(&case.at, format!("same Given and When as {at}, conflicting Then; what information distinguishes these cases?"));
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+
     fn issue(&mut self, at: &str, message: impl Into<String>) {
         if self.findings.len() < 500 {
             self.findings.push(Finding::new(at, message));
@@ -289,11 +319,22 @@ impl Audit {
         }
     }
 
-    // TEML §12.4 lists touched properties, including correlation keys. Union
-    // the declarations for this observation only. A bare view name leaves
-    // the property set unspecified; it cannot exclude any property.
-    fn view_assertions(&mut self, model: &Workflow, case: &Scenario, view: &Fact) -> Option<()> {
+    // A §12.4 update permits touching a property, including as a lookup key.
+    // Ask separately about direct input candidates. This is not a requirement
+    // to copy a field: calculations and initial values need behavioral review.
+    fn view_assertions(
+        &mut self,
+        model: &Workflow,
+        case: &Scenario,
+        view: &Fact,
+        known: &HashSet<&str>,
+    ) -> Option<()> {
+        if case.example.given.is_empty() {
+            return Some(()); // An initial observation, not a historical derivation.
+        }
         let mut touched = BTreeSet::new();
+        let mut unspecified = false;
+        let mut supplied = BTreeSet::new();
         for event in &case.example.given {
             let Some(update) = model
                 .producers
@@ -302,18 +343,32 @@ impl Audit {
             else {
                 continue; // history_path reports missing edges separately.
             };
-            let Some(keys) = update else {
-                return Some(());
-            };
-            self.remaining = self.remaining.checked_sub(keys.len())?;
-            touched.extend(keys);
-        }
-        // Empty Given can specify an initial view without any prior update.
-        if !touched.is_empty() {
-            for key in view.data.as_object()?.keys() {
-                if !touched.contains(key) {
-                    self.issue(&case.at, format!("{}.{}: no declared update in this Given touches the asserted property; initial value or missing path?", view.name, key));
+            if let Some(keys) = update {
+                self.remaining = self.remaining.checked_sub(keys.len())?;
+                touched.extend(keys);
+            } else {
+                unspecified = true;
+            }
+            if !known.contains(event.name.as_str()) {
+                continue;
+            }
+            let schema = model.event(&event.name)?;
+            for (key, value) in event.data.as_object()? {
+                if update.as_ref().is_some_and(|keys| !keys.contains(key)) {
+                    continue;
                 }
+                if let Some(ty) = schema.get(key)
+                    && model.views[&view.name].get(key) == Some(ty)
+                {
+                    let _ = supplied.insert((key, value.is_null()));
+                }
+            }
+        }
+        for (key, value) in view.data.as_object()? {
+            if !unspecified && !touched.contains(key) {
+                self.issue(&case.at, format!("{}.{}: no declared update in this Given touches the asserted property; initial value or missing path?", view.name, key));
+            } else if !supplied.contains(&(key, value.is_null())) {
+                self.issue(&case.at, format!("{}.{}: no direct source in the grounded Given updates; how is this value calculated or initialized?", view.name, key));
             }
         }
         Some(())
@@ -365,7 +420,7 @@ impl Audit {
                     if let Some(fields) = fields {
                         self.instance(model, at, fact, fields, false)?;
                         if slice.kind == Kind::View {
-                            self.view_assertions(model, case, fact)?;
+                            self.view_assertions(model, case, fact, known)?;
                         }
                     }
                     if let Some(data) = fact.data.as_object() {
@@ -408,6 +463,9 @@ fn preview(mut fields: impl Iterator<Item = String>) -> Option<String> {
     (!names.is_empty()).then(|| names.join(", "))
 }
 
+type ReaderAssertions<'a> =
+    BTreeMap<Option<&'a String>, BTreeMap<&'a String, (&'a Value, &'a str)>>;
+type ViewGroups<'a> = HashMap<&'a str, HashMap<&'a Example, ReaderAssertions<'a>>>;
 type ExampleGroups<'a> = HashMap<&'a Example, (&'a Scenario, Assertions<'a>)>;
 type Assertions<'a> = BTreeMap<(usize, &'a str), (&'a Value, &'a str)>;
 
@@ -502,10 +560,13 @@ impl Workflow {
         let mut view_groups = HashMap::new();
         for slice in self.slices.values() {
             if slice.kind == Kind::View {
-                let groups = view_groups
-                    .entry((&slice.subject, &slice.readers))
-                    .or_default();
-                audit.contrasts(slice, groups);
+                if audit.view_contrasts(slice, &mut view_groups).is_none() {
+                    audit.issue(
+                        "workflow",
+                        "reader comparison limit exceeded; incomplete analysis",
+                    );
+                    break;
+                }
             } else {
                 audit.contrasts(slice, &mut ExampleGroups::new());
             }

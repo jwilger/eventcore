@@ -100,8 +100,22 @@ For a checkable workflow:
   update properties, the checker asks about each asserted property missing
   from their union. A different scenario's producers cannot fill the gap.
   A bare view name leaves the selection unspecified, not evidence that
-  every field was set. Even a listed property can be a lookup key. Use
-  empty-history scenarios to show initial values.
+  every field was set. Even a listed property can be a lookup key.
+- A view update is not data. For each assertion after a nonempty history,
+  the checker looks for a direct candidate: a Given event of a grounded
+  type that can touch that property and supplies it under the same name,
+  declared type and null/non-null status. `Deployed: {}` cannot supply a
+  timestamp just by listing `deployed_at` in a view update. An event
+  restricted to updating `release` cannot supply that update either.
+  Missing candidates raise a question, **not** a claim that a calculation
+  is impossible. Names can change and totals can be calculated. Use
+  examples to explain those cases and empty histories for initial values.
+  A candidate doesn't establish a copy, a matching value, or the authority
+  behind it. No field mappings are required.
+- Two observations of the same view and history must agree on properties
+  asserted for a common reader. Adding a second reader doesn't hide a
+  conflict. Disjoint audiences are checked separately, and two observations
+  without named readers are compared together.
 - TEML permits partial examples. For execution, supply all required `given`
   and `when` values. Don't invent missing inputs in an adapter. In `then`,
   omitted properties are unasserted; explicit `null` requires a present key.

@@ -130,14 +130,70 @@ fn explicit_updates_must_account_for_properties_asserted_in_this_history() {
         "          then:\n            - LatestRelease:",
         "            - Deployed: {}\n          then:\n            - LatestRelease:",
     );
-    assert!(messages(&combined).is_empty());
-    // An unqualified update does not constrain the touched properties.
+    // An update identifies a possible writer, not the source of the time.
+    // The other event contains the time but updates only the release key.
     let open = combined.replace("{LatestRelease: [deployed_at]}", "LatestRelease");
-    assert!(messages(&open).is_empty());
+    for source in [combined, open] {
+        let model = Workflow::parse(&source).unwrap();
+        for findings in [model.check(), model.check_exact_givens()] {
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert!(findings[0].at.contains("ShowRelease"));
+            assert!(
+                findings[0]
+                    .message
+                    .contains("LatestRelease.deployed_at: no direct source")
+            );
+        }
+        // Both the observed history and its producer now supply a timestamp.
+        let supplied = source
+            .replace(
+                "command: {Deploy: {}}",
+                "command: {Deploy: {deployed_at: s}}",
+            )
+            .replace(
+                "events: [{Deployed: {}}]",
+                "events: [{Deployed: {deployed_at: s}}]",
+            )
+            .replace(
+                "Deployed: {}",
+                "Deployed: {deployed_at: '2026-11-30T10:00:00Z'}",
+            )
+            .replace(
+                "Deploy: {}",
+                "Deploy: {deployed_at: '2026-11-30T10:00:00Z'}",
+            );
+        assert!(
+            Workflow::parse(&supplied)
+                .unwrap()
+                .check_exact_givens()
+                .is_empty()
+        );
+    }
 }
 
 #[test]
-fn view_examples_share_assertions_across_slices_with_the_same_readers() {
+fn a_declared_field_is_not_evidence_of_a_non_null_grounded_input() {
+    // Given matching optional fields but no timestamp in the observed event.
+    let optional = release_view().replace("deployed_at: s", "deployed_at: 's?'");
+    assert!(messages(&optional).is_empty());
+    let time = "                deployed_at: '2026-11-30T10:00:00Z'";
+    for source in [
+        optional.replace(time, "                deployed_at: null"),
+        optional.replace(time, ""),
+        optional.replace("trigger: {system: Pipeline}", "trigger: {system: Missing}"),
+        optional.replacen("deployed_at: 's?'", "deployed_at: dt", 1),
+    ] {
+        // Then the view reports an unresolved calculation, not a proof of impossibility.
+        assert!(
+            messages(&source)
+                .iter()
+                .any(|m| m.contains("LatestRelease.deployed_at: no direct source"))
+        );
+    }
+}
+
+#[test]
+fn view_examples_share_assertions_across_slices_with_overlapping_readers() {
     // Given another slice describing the same observation.
     let specs = release_view().split_once("  - ShowRelease:").unwrap().1;
     let second = specs.replace(
@@ -167,6 +223,30 @@ fn view_examples_share_assertions_across_slices_with_the_same_readers() {
                 .contains("also show release, conflicting Then")
         );
     }
+    // Adding a second reader cannot hide a contradiction for Announcer.
+    let overlap = conflicting.replace(
+        "{automation: Announcer}",
+        "{automation: Announcer}, {screen: Console}",
+    );
+    let source = model(&overlap) + "screens: [Console]\n";
+    let shared = Workflow::parse(&source).unwrap();
+    for findings in [shared.check(), shared.check_exact_givens()] {
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(
+            findings[0]
+                .message
+                .contains("also show release, conflicting Then")
+        );
+    }
+    // Multiple shared readers witnessing the same pair need only one diagnostic.
+    let both = source.replace(
+        "readBy: [{automation: Announcer}]",
+        "readBy: [{automation: Announcer}, {screen: Console}]",
+    );
+    assert_eq!(messages(&both).len(), 1);
+    // Empty reader lists still describe comparable initial observations.
+    let anonymous = model(&conflicting).replace("readBy: [{automation: Announcer}]", "readBy: []");
+    assert!(messages(&anonymous)[0].contains("conflicting Then"));
     // A different reader is a different boundary.
     let other = conflicting.replace("automation: Announcer", "screen: Console");
     let source = model(&other) + "screens: [Console]\n";
