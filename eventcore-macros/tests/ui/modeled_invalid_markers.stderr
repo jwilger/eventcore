@@ -1,0 +1,94 @@
+error: EventCore: #[stream] does not accept parameters
+ --> tests/ui/modeled_invalid_markers.rs:7:5
+  |
+7 |     #[stream(required)]
+  |     ^^^^^^^^^^^^^^^^^^^
+
+error: EventCore: duplicate #[stream] marker
+  --> tests/ui/modeled_invalid_markers.rs:14:5
+   |
+14 |     #[stream]
+   |     ^^^^^^^^^
+
+error: EventCore: only one model marker is allowed per field
+  --> tests/ui/modeled_invalid_markers.rs:21:13
+   |
+21 |     #[model(assumption = "native")]
+   |             ^^^^^^^^^^
+
+error: EventCore: only one model marker is allowed per field
+  --> tests/ui/modeled_invalid_markers.rs:27:22
+   |
+27 |     #[model(default, constant)]
+   |                      ^^^^^^^^
+
+error: EventCore: expected external, actor, session, or generated origin
+  --> tests/ui/modeled_invalid_markers.rs:39:22
+   |
+39 |     #[model(origin = made_up)]
+   |                      ^^^^^^^
+
+error: EventCore: only one model marker is allowed per field
+  --> tests/ui/modeled_invalid_markers.rs:45:21
+   |
+45 |     #[model(origin, assumption = "native")]
+   |                     ^^^^^^^^^^
+
+error: EventCore: origin requires ModelInput
+  --> tests/ui/modeled_invalid_markers.rs:57:13
+   |
+57 |     #[model(origin)]
+   |             ^^^^^^
+
+error: EventCore: unknown model marker
+  --> tests/ui/modeled_invalid_markers.rs:63:13
+   |
+63 |     #[model(assumptoin = "native")]
+   |             ^^^^^^^^^^
+
+error: EventCore: assumption name cannot be blank
+  --> tests/ui/modeled_invalid_markers.rs:69:26
+   |
+69 |     #[model(assumption = " ")]
+   |                          ^^^
+
+error: EventCore: model and stream markers require a named struct field
+  --> tests/ui/modeled_invalid_markers.rs:75:13
+   |
+75 |     Created(#[model(default)] u64),
+   |             ^^^^^^^^^^^^^^^^^
+
+error: expected string literal
+  --> tests/ui/modeled_invalid_markers.rs:80:26
+   |
+80 |     #[model(assumption = native)]
+   |                          ^^^^^^
+
+error: EventCore: only one model marker is allowed per field
+  --> tests/ui/modeled_invalid_markers.rs:87:13
+   |
+87 |     #[model(assumption = "second")]
+   |             ^^^^^^^^^^
+
+error: EventCore: model and stream markers require a named struct field
+  --> tests/ui/modeled_invalid_markers.rs:92:1
+   |
+92 | #[model(origin)]
+   | ^^^^^^^^^^^^^^^^
+
+error: cannot find attribute `stream` in this scope
+  --> tests/ui/modeled_invalid_markers.rs:51:7
+   |
+51 |     #[stream]
+   |       ^^^^^^
+   |
+   = note: `stream` is an attribute that can be used by the derive macros `Command` and `ModelCommand`, you might be missing a `derive` attribute
+
+error[E0308]: mismatched types
+  --> tests/ui/modeled_invalid_markers.rs:34:5
+   |
+34 |     count: u64,
+   |     ^^^^^ expected `u64`, found `Option<_>`
+   |
+   = note: expected type `u64`
+              found enum `Option<_>`

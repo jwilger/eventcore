@@ -1,0 +1,5 @@
+error: EventCore: `previous(...)` is only allowed on mapping sources
+ --> tests/ui/modeled_temporal_target.rs:3:35
+  |
+3 | mapping! { Update: Input.value => previous(State.value) using copy; }
+  |                                   ^^^^^^^^
