@@ -1,0 +1,489 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::hash::Hash;
+
+use serde_json::Value;
+
+use super::{Scenario, Slice, Workflow};
+use crate::{Example, Fact, Fields, Finding, Kind, Outcome};
+
+// Each successful scenario is ONE rule. Unioning Givens across scenarios loses
+// base cases. Unioning Thens before checking prerequisites invents them.
+fn grounded<'a, K: Hash + Eq + ?Sized>(
+    model: &'a Workflow,
+    key: fn(&'a Fact) -> &'a K,
+) -> HashSet<&'a K> {
+    let mut waiting = HashMap::<&K, Vec<usize>>::new();
+    let mut rules = Vec::new();
+    let mut ready = VecDeque::new();
+    for slice in model.slices.values() {
+        if slice.kind != Kind::Change || !slice.triggers.iter().any(|s| model.origins.contains(s)) {
+            continue;
+        }
+        for case in &slice.scenarios {
+            let Outcome::Success(outputs) = &case.expected else {
+                continue;
+            };
+            let index = rules.len();
+            let needs = &case.example.given;
+            for fact in needs {
+                waiting.entry(key(fact)).or_default().push(index);
+            }
+            rules.push((needs.len(), outputs));
+            if needs.is_empty() {
+                ready.push_back(index);
+            }
+        }
+    }
+    let mut known = HashSet::new();
+    while let Some(index) = ready.pop_front() {
+        for output in rules[index].1 {
+            let id = key(output);
+            if known.insert(id) {
+                for next in waiting.remove(id).unwrap_or_default() {
+                    rules[next].0 -= 1;
+                    if rules[next].0 == 0 {
+                        ready.push_back(next);
+                    }
+                }
+            }
+        }
+    }
+    known
+}
+
+fn matches_type(model: &Workflow, value: &Value, ty: &str) -> bool {
+    if let Some(inner) = ty.strip_suffix('?') {
+        return value.is_null() || matches_type(model, value, inner);
+    }
+    if let Some(inner) = ty.strip_suffix("[]") {
+        return value
+            .as_array()
+            .is_some_and(|items| items.iter().all(|v| matches_type(model, v, inner)));
+    }
+    match ty {
+        "int" => value.is_i64() || value.is_u64(),
+        "bool" => value.is_boolean(),
+        "s" | "g" | "date" | "dt" => value.is_string(),
+        // Structural numeric evidence only; never compare rounded money values in a run.
+        "dec" => value.is_number(),
+        name => model
+            .enums
+            .get(name)
+            .is_some_and(|variants| value.as_str().is_some_and(|v| variants.contains(v))),
+    }
+}
+
+// Lookup by reader and producer, not field spelling. A path is evidence of
+// declared availability, not proof a particular event affects that view.
+type Readers<'a> = BTreeMap<&'a str, BTreeSet<&'a str>>;
+
+fn supported(model: &Workflow, ty: &str) -> bool {
+    let base = ty.strip_suffix('?').unwrap_or(ty).trim_end_matches("[]");
+    super::PRIMITIVES.contains(&base) || model.enums.contains_key(base)
+}
+
+// Bound work and diagnostic amplification when many examples share one large schema.
+struct Audit {
+    findings: Vec<Finding>,
+    remaining: usize,
+}
+
+impl Audit {
+    fn inspect(&mut self, fields: &Fields) -> Option<()> {
+        self.remaining = self.remaining.checked_sub(fields.len())?;
+        Some(())
+    }
+
+    // Same recorded inputs, different required observations: ask which input
+    // is missing. Do not assume matching literals in *different* contexts are
+    // correlated, or require disjoint partial assertions to be identical.
+    fn contrasts<'a>(&mut self, slice: &'a Slice, groups: &mut ExampleGroups<'a>) {
+        for case in &slice.scenarios {
+            let (first, values) = groups
+                .entry(&case.example)
+                .or_insert((case, BTreeMap::new()));
+            if let Some(other) = conflicting_example(first, case, values) {
+                self.issue(&case.at, format!("same Given and When as {other}, conflicting Then; what information distinguishes these cases?"));
+            }
+        }
+    }
+
+    fn issue(&mut self, at: &str, message: impl Into<String>) {
+        if self.findings.len() < 500 {
+            self.findings.push(Finding::new(at, message));
+        } else if self.findings.len() == 500 {
+            self.findings.push(Finding::new(
+                "workflow",
+                "diagnostic limit exceeded; additional findings omitted",
+            ));
+        }
+    }
+
+    fn instance(
+        &mut self,
+        model: &Workflow,
+        at: &str,
+        item: &Fact,
+        props: &Fields,
+        setup: bool,
+    ) -> Option<()> {
+        self.inspect(props)?;
+        if let Some(obj) = item.data.as_object() {
+            for key in obj.keys() {
+                if !props.contains_key(key) {
+                    self.issue(at, format!("{}: unexpected property {key}", item.name));
+                }
+            }
+        }
+        for (key, ty) in props {
+            match item.data.get(key) {
+                None if setup && !ty.ends_with('?') => self.issue(
+                    at,
+                    format!(
+                        "{}.{}: partial setup; no example value for required input",
+                        item.name, key
+                    ),
+                ),
+                Some(value) if !matches_type(model, value, ty) => self.issue(
+                    at,
+                    format!(
+                        "{}.{}: incompatible or unsupported example type {ty}",
+                        item.name, key
+                    ),
+                ),
+                _ => {}
+            }
+        }
+        Some(())
+    }
+
+    fn history_path(
+        &mut self,
+        model: &Workflow,
+        slice: &Slice,
+        readers: &Readers<'_>,
+        at: &str,
+        event: &str,
+    ) -> Option<()> {
+        let producer = &model.slices[&model.producers[event]];
+        match slice.kind {
+            Kind::Change => (),
+            Kind::View => {
+                if !producer.updates.contains_key(&slice.subject) {
+                    self.issue(at, format!("Given {event}: no declared update to {}; isolation example or missing path?",slice.subject));
+                }
+            }
+            Kind::Automation => {
+                let views = readers.get(slice.triggers.first()?.as_str());
+                if let Some(views) = views {
+                    self.remaining = self.remaining.checked_sub(producer.updates.len())?;
+                    if !producer.updates.keys().any(|v| views.contains(v.as_str())) {
+                        self.issue(at,format!("Given {event}: no declared path to an input view of {}; isolation example or missing path?", slice.subject));
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn schema(&mut self, model: &Workflow, at: &str, name: &str, fields: &Fields) {
+        if let Some(keys) = preview(
+            fields
+                .iter()
+                .filter(|(_, ty)| !supported(model, ty))
+                .map(|(key, ty)| format!("{key}: {ty}")),
+        ) {
+            self.issue(
+                at,
+                format!("{name}: unresolved types or outside the checking profile: {keys}"),
+            );
+        }
+    }
+
+    fn slice(
+        &mut self,
+        model: &Workflow,
+        slice: &Slice,
+        known: &HashSet<&str>,
+        readers: &Readers<'_>,
+    ) -> Option<()> {
+        self.boundaries(model, slice, readers)?;
+        self.producers(model, slice, known);
+        self.scenarios(model, slice, known, readers)
+    }
+
+    fn boundaries(&mut self, model: &Workflow, slice: &Slice, readers: &Readers<'_>) -> Option<()> {
+        let at = &slice.at;
+        if slice.scenarios.is_empty() {
+            self.issue(at, "no behavioral scenarios");
+        }
+        for role in slice.triggers.iter().chain(&slice.readers) {
+            if !model.origins.contains(role) {
+                self.issue(at, format!("unknown boundary: {role}"));
+            }
+        }
+        if slice.kind != Kind::View {
+            if let Some(input) = &slice.command {
+                self.schema(model, at, &slice.subject, input);
+            } else {
+                self.issue(at, "command input properties unspecified");
+            }
+            if slice.triggers.is_empty() {
+                self.issue(
+                    at,
+                    "where does this command originate? no trigger identified",
+                );
+            }
+        } else if !model.views.contains_key(&slice.subject) {
+            self.issue(at, format!("unknown view {}", slice.subject));
+        }
+        for source in &slice.triggers {
+            if source.starts_with("screen:")
+                && let Some(props) = &slice.command
+            {
+                self.inspect(props)?;
+                if let Some(fields) =
+                    preview(props.keys().map(|key| format!("{}.{key}", slice.subject)))
+                {
+                    self.issue(at, format!(
+                        "{source}: origin of {fields} unresolved (entered, observed or displayed?); a trigger alone does not establish it"
+                    ));
+                }
+            }
+            if source.starts_with("automation:") && !readers.contains_key(source.as_str()) {
+                self.issue(at, format!("{source}: missing input view"));
+            }
+        }
+        Some(())
+    }
+
+    fn producers(&mut self, model: &Workflow, slice: &Slice, known: &HashSet<&str>) {
+        let at = &slice.at;
+        for (name, changes) in &slice.updates {
+            match model.views.get(name) {
+                None => self.issue(at, format!("unknown view update: {name}")),
+                Some(props)
+                    if changes
+                        .as_ref()
+                        .is_some_and(|keys| keys.iter().any(|k| !props.contains_key(k))) =>
+                {
+                    self.issue(at, format!("{name}: unknown view update property"))
+                }
+                _ => {}
+            }
+        }
+        for (event, fields) in &slice.events {
+            self.schema(model, at, event, fields);
+            if !known.contains(event.as_str()) {
+                let message = if slice.kind == Kind::Automation {
+                    format!(
+                        "{event}: automation Then specifies commands, not the resulting decision"
+                    )
+                } else {
+                    format!(
+                        "{event}: no grounded producing scenario; check trigger, missing outcome or cyclic history"
+                    )
+                };
+                self.issue(at, message);
+            }
+        }
+    }
+
+    fn scenarios(
+        &mut self,
+        model: &Workflow,
+        slice: &Slice,
+        known: &HashSet<&str>,
+        readers: &Readers<'_>,
+    ) -> Option<()> {
+        let mut asserted = BTreeSet::new();
+        for case in &slice.scenarios {
+            let at = &case.at;
+            for fact in &case.example.given {
+                if let Some(fields) = model.event(&fact.name) {
+                    self.instance(model, at, fact, fields, true)?;
+                    self.history_path(model, slice, readers, at, &fact.name)?;
+                    if !known.contains(fact.name.as_str()) {
+                        let producer = &model.producers[&fact.name];
+                        let reason = if model.slices[producer].kind == Kind::Automation {
+                            "has only an automated handler declaration"
+                        } else {
+                            "has no grounded scenario path"
+                        };
+                        self.issue(at, format!("Given {} {reason} via {producer}", fact.name));
+                    }
+                } else {
+                    self.issue(
+                        at,
+                        format!(
+                            "Given {}: no producer in this workflow or its parts",
+                            fact.name
+                        ),
+                    );
+                }
+            }
+            if let (Some(input), Some(fields)) = (&case.example.when, &slice.command) {
+                self.instance(model, at, input, fields, true)?;
+            }
+            if let Outcome::Success(items) = &case.expected {
+                for fact in items {
+                    let fields = match slice.kind {
+                        Kind::View => model.views.get(&fact.name),
+                        Kind::Change => slice.events.get(&fact.name),
+                        Kind::Automation => slice.command.as_ref(),
+                    };
+                    if let Some(fields) = fields {
+                        self.instance(model, at, fact, fields, false)?;
+                    }
+                    if let Some(data) = fact.data.as_object() {
+                        for key in data.keys() {
+                            let _ = asserted.insert((&fact.name, key));
+                        }
+                    }
+                }
+            }
+        }
+        let outputs: Vec<_> = match slice.kind {
+            Kind::Change => slice.events.iter().collect(),
+            Kind::View => model
+                .views
+                .get_key_value(&slice.subject)
+                .into_iter()
+                .collect(),
+            Kind::Automation => slice.command.iter().map(|f| (&slice.subject, f)).collect(),
+        };
+        for (name, fields) in outputs {
+            self.inspect(fields)?;
+            if let Some(missing) = preview(
+                fields
+                    .keys()
+                    .filter(|key| !asserted.contains(&(name, *key)))
+                    .map(|key| format!("{name}.{key}")),
+            ) {
+                self.issue(&slice.at, format!("{missing}: never asserted in a Then"));
+            }
+        }
+        Some(())
+    }
+}
+
+fn preview(mut fields: impl Iterator<Item = String>) -> Option<String> {
+    let mut names = fields.by_ref().take(6).collect::<Vec<_>>();
+    if fields.next().is_some() {
+        names.push("…".into());
+    }
+    (!names.is_empty()).then(|| names.join(", "))
+}
+
+type ExampleGroups<'a> = HashMap<&'a Example, (&'a Scenario, Assertions<'a>)>;
+type Assertions<'a> = BTreeMap<(usize, &'a str), (&'a Value, &'a str)>;
+
+fn conflicting_example<'a>(
+    first: &'a Scenario,
+    case: &'a Scenario,
+    values: &mut Assertions<'a>,
+) -> Option<&'a str> {
+    let (Outcome::Success(previous), Outcome::Success(current)) = (&first.expected, &case.expected)
+    else {
+        return (first.expected != case.expected).then_some(&first.at);
+    };
+    if previous
+        .iter()
+        .map(|f| &f.name)
+        .ne(current.iter().map(|f| &f.name))
+    {
+        return Some(&first.at);
+    }
+    for (i, fact) in current.iter().enumerate() {
+        for (key, value) in fact.data.as_object()? {
+            let (old, at) = values.entry((i, key)).or_insert((value, &case.at));
+            if *old != value {
+                return Some(at);
+            }
+        }
+    }
+    None
+}
+
+impl Workflow {
+    pub(super) fn event(&self, name: &str) -> Option<&Fields> {
+        self.slices.get(self.producers.get(name)?)?.events.get(name)
+    }
+
+    /// Check event-type grounding and example coverage. Empty findings do NOT
+    /// imply reachable combinations, correct identities or sufficient business rules.
+    pub fn check(&self) -> Vec<Finding> {
+        self.audit().findings
+    }
+
+    /// Also ask for an example chain witnessing each individual Given, comparing
+    /// whole parsed records (no wildcards or invented joins). Useful when examples
+    /// deliberately reuse identifiers. A gap can just mean different sample data.
+    /// This does not establish that facts coexist, occur in order or are unique.
+    pub fn check_exact_givens(&self) -> Vec<Finding> {
+        let mut audit = self.audit();
+        let known = grounded(self, |fact| fact);
+        for case in self.slices.values().flat_map(|s| &s.scenarios) {
+            for (i, fact) in case.example.given.iter().enumerate() {
+                if !known.contains(fact) {
+                    audit.issue(&case.at, format!(
+                        "Given[{i}] {}: no grounded Then with exactly these properties and values; check subject, revision, partial assertions or sample data",
+                        fact.name
+                    ));
+                }
+            }
+        }
+        audit.findings
+    }
+
+    fn audit(&self) -> Audit {
+        let known = grounded(self, |f| f.name.as_str());
+        let mut audit = Audit {
+            findings: Vec::new(),
+            remaining: 1_000_000,
+        };
+        let mut readers = Readers::new();
+        let mut modeled_views = BTreeSet::new();
+        for slice in self.slices.values() {
+            if slice.kind == Kind::View && self.views.contains_key(&slice.subject) {
+                let _ = modeled_views.insert(&slice.subject);
+                for reader in &slice.readers {
+                    let _ = readers.entry(reader).or_default().insert(&slice.subject);
+                }
+            }
+        }
+        let updates: BTreeSet<_> = self
+            .slices
+            .values()
+            .flat_map(|s| s.updates.keys())
+            .collect();
+        for (name, fields) in &self.views {
+            audit.schema(self, name, name, fields);
+            if !modeled_views.contains(name) {
+                audit.issue(name, "no view slice specifies this view's behavior");
+            }
+            if !updates.contains(name) {
+                audit.issue(name, "no slice updates this view");
+            }
+        }
+        let mut view_groups = HashMap::new();
+        for slice in self.slices.values() {
+            if slice.kind == Kind::View {
+                let groups = view_groups
+                    .entry((&slice.subject, &slice.readers))
+                    .or_default();
+                audit.contrasts(slice, groups);
+            } else {
+                audit.contrasts(slice, &mut ExampleGroups::new());
+            }
+            if audit.slice(self, slice, &known, &readers).is_none() {
+                audit.issue(
+                    "workflow",
+                    "schema comparison limit exceeded; incomplete analysis",
+                );
+                break;
+            }
+        }
+        audit
+    }
+}

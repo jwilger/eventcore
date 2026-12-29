@@ -1,0 +1,58 @@
+---
+apiVersion: teml.org/v-beta-001
+metadata: {name: Release announcements}
+systems:
+  - Pipeline: {description: Reports deployed releases.}
+automations:
+  - Announcer: {description: Announces the latest deployment.}
+views:
+  - LatestRelease: {release: s, deployed_at: s}
+slices:
+  - RecordRelease:
+      trigger: {system: Pipeline}
+      command: {RecordRelease: {release: s, committed_at: s, deployed_at: s}}
+      events:
+        - ReleaseRecorded: {release: s, committed_at: s, deployed_at: s}
+      views: [LatestRelease]
+      specs:
+        - name: record both timestamps
+          given: []
+          when:
+            RecordRelease:
+              release: v1
+              committed_at: '2026-11-30T09:00:00Z'
+              deployed_at: '2026-11-30T10:00:00Z'
+          then:
+            - ReleaseRecorded:
+                release: v1
+                committed_at: '2026-11-30T09:00:00Z'
+                deployed_at: '2026-11-30T10:00:00Z'
+  - ShowRelease:
+      view: LatestRelease
+      readBy: [{automation: Announcer}]
+      specs:
+        - name: show deployment time rather than commit time
+          given:
+            - ReleaseRecorded:
+                release: v1
+                committed_at: '2026-11-30T09:00:00Z'
+                deployed_at: '2026-11-30T10:00:00Z'
+          then:
+            - LatestRelease: {release: v1, deployed_at: '2026-11-30T10:00:00Z'}
+  - AnnounceRelease:
+      trigger: {automation: Announcer}
+      command: {PublishRelease: {release: s, deployed_at: s}}
+      events:
+        - ReleasePublished: {release: s, deployed_at: s}
+      specs:
+        - name: announce the deployment
+          given:
+            - ReleaseRecorded:
+                release: v1
+                committed_at: '2026-11-30T09:00:00Z'
+                deployed_at: '2026-11-30T10:00:00Z'
+          then:
+            - PublishRelease: {release: v1, deployed_at: '2026-11-30T10:00:00Z'}
+        - name: nothing to announce before deployment
+          given: []
+          then: []

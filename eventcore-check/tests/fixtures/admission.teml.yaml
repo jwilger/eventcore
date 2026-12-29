@@ -1,0 +1,42 @@
+---
+apiVersion: teml.org/v-beta-001
+metadata: {name: Tenant membership}
+systems:
+  - Directory:
+      description: Reports authenticated sign-ins and scoped tenant identities.
+aggs:
+  - Membership: {tenant: s, person: s}
+slices:
+  - SignIn:
+      agg: Membership
+      trigger: {system: Directory}
+      command:
+        Admit: {tenant: s, person: s}
+      events:
+        - FirstAdmin: {tenant: s, person: s}
+        - MemberJoined: {tenant: s, person: s}
+      specs:
+        - name: first sign-in opens the tenant
+          given: []
+          when: {Admit: {tenant: north, person: ada}}
+          then:
+            - FirstAdmin: {tenant: north, person: ada}
+        - name: a later new member is not made administrator
+          given:
+            - FirstAdmin: {tenant: north, person: ada}
+          when: {Admit: {tenant: north, person: ben}}
+          then:
+            - MemberJoined: {tenant: north, person: ben}
+        - name: a member is not enrolled twice
+          given:
+            - FirstAdmin: {tenant: north, person: ada}
+            - MemberJoined: {tenant: north, person: ben}
+          when: {Admit: {tenant: north, person: ben}}
+          then: []
+        - name: membership elsewhere is not membership here
+          given:
+            - FirstAdmin: {tenant: north, person: ada}
+            - MemberJoined: {tenant: north, person: ben}
+          when: {Admit: {tenant: south, person: ben}}
+          then:
+            - FirstAdmin: {tenant: south, person: ben}
