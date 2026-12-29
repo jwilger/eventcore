@@ -56,6 +56,7 @@ This directory contains Architecture Decision Records (ADRs) for this project.
 | 049 | Streaming Reads for EventStore::read_stream             | Accepted           |
 | 050 | Transactional PostgreSQL Projections                    | Accepted           |
 | 051 | Lossless Global Projection Delivery                     | Accepted           |
+| 052 | Scenario Model Checking                                 | Proposed           |
 
 ## Creating an ADR
 

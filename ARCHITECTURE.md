@@ -11,14 +11,15 @@ enters the unchanged `execute` function through `ModeledCommand`; a modeled
 projection still enters the unchanged `Projector` contract through
 `checked_projection`.
 
-`experimental-model-check` is a test-only companion feature. It registers
-metadata emitted by the same derives and `mapping!` invocations used at
-runtime, then checks whether every modeled non-root field has an executable
-provenance path. The checker is in-process, deterministic, has no I/O, and is
-not included unless the feature is enabled.
+`experimental-model-check` adds an in-process check of the linked field
+recipes. Use it on test dependencies. It checks registration, grounding and
+cycles, not whole-object construction or whether a command calls a recipe.
+See [ADR-033](docs/adr/ADR-033-experimental-runtime-coupled-model-checking.md).
 
-This is information-completeness checking, not a proof of arbitrary business
-formulas. Rust types and executable mappings establish the runtime coupling;
-business policies remain ordinary tested command and projection logic.
-
-The decision record is [ADR-033](docs/adr/ADR-033-experimental-runtime-coupled-model-checking.md).
+The experimental `eventcore-check` workspace tool depends on the runtime,
+never the reverse. Its application bindings exercise real decisions and
+projectors against fresh in-memory histories. The optional `teml` feature
+checks design examples without application code, compares the selected
+bindings with the workflow and runs its scenarios against an independently
+pinned revision. These are separate results: there is no whole-program
+verification flag. See [ADR-052](docs/adr/ADR-0052-scenario-model-checking.md).

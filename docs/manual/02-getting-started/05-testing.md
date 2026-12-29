@@ -4,9 +4,11 @@
 
 Applications trialing the experimental lane should enable
 `experimental-model-check` only in dev dependencies and call
-`eventcore::model::check()` in an integration test. This checks provenance,
-not business formulas; retain normal command and projection behavior tests.
-See [Experimental Model Checking](../05-advanced-topics/06-experimental-model-checking.md).
+`eventcore::model::check()` in an integration test. This checks the declared
+field recipes, not whether a command or projector actually used them. See
+[Experimental Model Checking](../05-advanced-topics/06-experimental-model-checking.md).
+To run behavioral examples against actual commands and projectors, with or
+without TEML, see [Scenario Model Checking](../05-advanced-topics/07-scenario-model-checking.md).
 
 Testing event-sourced systems is actually easier than testing traditional CRUD applications. With EventCore, you can test commands, projections, and entire workflows using deterministic event streams.
 

@@ -1,107 +1,122 @@
 # Chapter 5.6: Experimental Model Checking
 
-> This API is experimental even though it ships in standard EventCore releases.
-> Enable it only in applications evaluating the approach; it may change while
-> its feature flags retain the `experimental-` prefix.
+The legacy checker asks a narrow question: **do the registered field recipes
+satisfy the graph rules?** It does not run those recipes or inspect how the
+application builds values. For checks based on scenarios, see
+[Scenario Model Checking](07-scenario-model-checking.md).
 
-Enable the runtime lane in normal code and the checker in test targets:
+Both features are opt-in and experimental. Enable `experimental-modeling` on
+`eventcore` for the derives, builders, mappings and runtime adapters. Enable
+`experimental-model-check` on the test dependency to include modeling plus
+registration and checking. The feature is not restricted to test builds.
 
-```toml
-[dependencies]
-eventcore = { version = "1.1", features = ["experimental-modeling"] }
+`eventcore::model::check()` reads the descriptors linked into the current
+binary. Different integration tests can see different graphs. `check_with()`
+uses the same registry with explicit options. `check_descriptors()` checks
+only the descriptors you supply, which need not correspond to Rust code.
+None of these calls knows which application components should be present.
 
-[dev-dependencies]
-eventcore = { version = "1.1", features = ["experimental-model-check"] }
-```
+## Declaring fields and recipes
 
-`StreamIdentity` makes stream roles semantic newtypes. Mark external, actor,
-session, or generated input fields with `#[model(origin)]` (or a descriptive
-role such as `#[model(origin = actor)]`); these are the only input fields that
-accept raw builder values and act as checker roots. State fields must declare
-one root recipe: `#[model(default)]`, `#[model(absence)]`, or
-`#[model(constant)]`. Option and collection types are otherwise atomic values,
-not implicit roots.
-`ModelInput`,
-`ModelCommand`, `ModelEvent`, `ModelState`, `ModelReadModel`, `ModelEffect`, and
-`ModelOutput` generate typestate builders. A non-input builder accepts only a
-`FieldValue` for its exact occurrence, normally produced by `mapping!`.
+The derives support non-generic named-field structs. `ModelEvent` and
+`ModelEffect` also support enums with unit or single-payload tuple variants.
+A unit variant contributes no field. Nested values, including options and
+collections, count as single fields, not separate recipes for their contents.
 
-```rust
-mapping! {
-    RequestAmount:
-        TransferRequest.amount => Transfer.amount
-        using clone;
-}
-```
+- On `ModelInput`, `#[model(origin)]` marks a root and allows a raw builder
+  value. The optional role in `#[model(origin = actor)]` must be `external`,
+  `actor`, `session` or `generated`. The role does not authenticate the source.
+- On `ModelState`, every field needs an initialization recipe. `#[model(absence)]`
+  initializes with `Option::None`. Both `#[model(default)]` and
+  `#[model(constant)]` call `Default::default()`; the latter does not enforce
+  a constant result. These fields are roots even when they also have updates.
+- A field can have at most one model marker. For an opaque source, a field
+  such as a `ModelReadModel` balance can declare
+  `#[model(assumption = "native-sql-account-history")]`. This is an explicit
+  premise, not something the checker infers from a sink.
+- `ModelCommand` requires at least one `#[stream]` field. Use the bare marker
+  once per participating field. The graph does not check whether the command
+  chose the right streams.
 
-The same mapping is executable and registered for `eventcore::model::check()`.
-The checker verifies structural provenance: it follows mappings from modeled
-outputs back to explicit inputs and default state roots. It rejects missing
-producers, unknown sources, duplicate descriptor names, and ordinary cycles.
-Diagnostics have stable codes, remediation text, dependency traces for
-provenance failures, and source locations captured from derives or mappings.
-Successful reports have status `Verified` or, when a named boundary is
-accepted, `Assumed`; failed checks return a `CheckError` whose status is
-`Incomplete`.
-It does **not** prove that a formula represents the intended business rule;
-continue to test command decisions and projections normally.
+For non-origin fields, generated struct builders take a `FieldValue` typed
+for the target field. `mapping!` generates a callable transformation and,
+with checking enabled, registers its sources and target. Rust type-checks
+that code. Registration does not require anyone to call it.
 
-## Guarantee boundary
+## Upgrading existing experimental models
 
-The checker establishes only structural information completeness: every
-modeled downstream field has a type-correct executable provenance path to an
-explicit root or an accepted named assumption. It does not prove formula
-intent, meaningful use of function arguments, branch feasibility, business
-invariants, authorization, liveness, concurrency behavior, serialization
-fidelity, provenance of historical events loaded from storage, correctness of
-custom sinks, external truth, or the absence of intentional owner bypass.
-Those properties remain application and integration-test responsibilities.
+Older experimental derives accepted some markers they didn't enforce. Remove
+custom origin roles or choose a supported one. Use an `Option` for absence,
+not a sentinel value. Give each state field one initialization recipe; don't
+combine a default with an opaque assumption. Use `#[stream]` with a command
+derive, not `ModelInput` alone. A standalone input can still carry a stream
+ID as an ordinary field.
 
-The current representation supports named structs, unit event variants, and
-event variants with one typed payload. Anonymous multi-field tuple variants
-and generic modeled component owners are rejected at compile time. Nested
-generic field values are supported; `Option` and collection fields are treated
-as atomic values in this experiment.
+Use `previous(...)` only once on a source, never on a target. Only bare
+`copy` and `clone` select the built-ins. A qualified path such as
+`domain::copy` calls the named function; check existing code for unintended
+behavior changes.
 
-For an intentionally opaque native persistence boundary, annotate the field
-with `#[model(assumption = "descriptive-name")]`. Strict `check()` rejects
-that boundary. A test may explicitly permit it with
-`CheckOptions::default().allow_assumption("descriptive-name")`; the resulting
-report is `Assumed`, never `Verified`.
+The linked registry has one identifier namespace. Field labels use
+`Owner.field`, not the full Rust path. Two modules defining `Request.amount`
+collide, as do repeated mapping or assumption names. Use distinct labels or
+check separate registries. Multi-crate applications can instead compose the
+[scenario checker](07-scenario-model-checking.md) by slice name.
 
-`ModeledCommand` delegates to `execute`, preserving EventCore's stream reads,
-optimistic concurrency, and atomic appends. `checked_projection` adapts a
-pure `ModelProjection` plus an imperative `ProjectionSink` to the existing
-`Projector` interface. `InMemoryProjectionSink` is available for executable
-tests and examples. Application-owned SQL or native sinks are an assumption
-boundary: annotate their affected modeled field with a descriptive
-`#[model(assumption = "...")]` and permit that exact name in `CheckOptions`.
-Such a check reports `Assumed`, never `Verified`.
+## Reading a check result
 
-The complete bank-transfer test is in
-`eventcore-examples/tests/experimental_modeling_test.rs`. It checks the graph,
-executes a command against the real in-memory store, and applies a modeled
-projection effect.
+The checker rejects an empty registry (`ECM001`), duplicate identifiers
+(`ECM002`) and malformed descriptors (`ECM009`), such as a mapping without
+one temporal flag per source. It then checks the graph, including fields
+that no output uses:
 
-Release builds that do not enable either feature contain none of this module,
-its macro expansions, or the inventory registry.
+1. Each non-root needs a mapping or assumption (`ECM003`). Mapping sources
+   and registration targets must exist (`ECM004`, `ECM005`). A root or
+   accepted assumption does not exempt other recipes for that field.
+2. Same-step dependencies across all mappings must be acyclic (`ECM006`),
+   even if another recipe could initialize a field in the cycle.
+3. Each `previous(...)` source needs an independent initial value (`ECM007`).
+   Start with roots and accepted assumptions. Repeatedly add a target when
+   **one** mapping uses no previous values and **all** its sources are already
+   available. A delayed dependency cannot seed itself through an intermediate
+   field. This rule checks declarations, not the existence of stored history.
+4. Strict `check()` rejects every assumption (`ECM008`). To accept the balance
+   premise above, pass `CheckOptions::default().allow_assumption("native-sql-account-history")`
+   to `check_with()`. Other assumptions still need approval.
 
-## Performance checks
+A successful report is `Verified` if no assumptions were registered and
+`Assumed` if any were registered and accepted. Failure returns a `CheckError`
+with status `Incomplete`. Read the warnings even on success: no output field
+(`ECM101`), an unused root (`ECM102`) or an unconsumed event field (`ECM103`)
+does not fail the check.
 
-`eventcore-bench` includes `model_check`, which measures the real checker at
-100, 1,000, and 10,000 field nodes plus modeled-wrapper versus legacy command
-logic. A separate DHAT integration test compares heap allocations for the
-legacy and modeled decision paths; both controls perform zero allocations for
-the no-event case. The Criterion benchmark intentionally has no wall-clock CI
-assertion. On the pinned local development environment, the 10,000-node linear
-check is expected to remain below the 100 ms experiment target; run it with:
+## What the tests demonstrate
+
+In `eventcore/tests/modeled_graph_soundness_test.rs`, a registered recipe
+copies a request amount to a receipt. The test supplies **25** as input but
+builds the receipt with `FieldValue::from_value(999)`. The graph still reports
+`Verified`. Even an acyclic field graph need not give a construction order:
+a recipe for one receipt field could require a reference to the whole receipt
+before the first receipt exists.
+
+`eventcore/tests/model_checker_assumption_test.rs` exercises both strict
+rejection and explicit acceptance of the named balance assumption. Run these
+integration tests from the workspace root:
 
 ```sh
-cargo bench -p eventcore-bench --bench model_check
+cargo test -p eventcore --features experimental-model-check --test modeled_graph_soundness_test --test model_checker_assumption_test
 ```
 
-Run the allocation control with:
+Test behavior separately. `ModeledCommand` works with `execute`, and
+`checked_projection` adapts a `ModelProjection` and `ProjectionSink` to
+`Projector`. Neither the adapters nor the graph establish purity, correct
+branch decisions, use of declared inputs, or persistence by a sink.
+
+`eventcore-examples/tests/experimental_modeling_test.rs` checks the graph,
+executes a transfer against the in-memory store and observes a projected
+balance of 25. It tests rendering with a separately constructed balance, not
+with the sink's state. Run it with:
 
 ```sh
-cargo test -p eventcore-bench --test model_wrapper_allocations
+cargo test -p eventcore-examples --test experimental_modeling_test
 ```
