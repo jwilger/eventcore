@@ -43,11 +43,8 @@ fn command_macro_multi_stream_should_compile() {
     t.pass("tests/ui/multi_stream_pass.rs");
 }
 
-#[test]
-fn modeled_input_requires_an_explicit_origin_for_raw_values() {
-    let t = TestCases::new();
-    t.compile_fail("tests/ui/modeled_input_without_origin.rs");
-}
+// The raw ModelInput setter is exercised by paired compile/pass and
+// compile_fail doctests on the derive: rustc's secondary spans vary by version.
 
 #[test]
 fn modeled_events_allow_unit_and_single_payload_variants() {

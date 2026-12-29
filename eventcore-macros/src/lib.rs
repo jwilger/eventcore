@@ -257,6 +257,26 @@ fn expand_stream_identity(input: &DeriveInput) -> syn::Result<TokenStream2> {
     })
 }
 
+/// Derives a modeled input. A raw value needs an explicit origin:
+///
+/// ```
+/// #[derive(eventcore::ModelInput)]
+/// struct Payload {
+///     #[model(origin = external)]
+///     amount: u64,
+/// }
+/// let _ = Payload::model_builder().amount(42);
+/// ```
+///
+/// Without one the setter requires `IntoFieldValue` for that field:
+///
+/// ```compile_fail,E0277
+/// #[derive(eventcore::ModelInput)]
+/// struct Payload {
+///     amount: u64,
+/// }
+/// let _ = Payload::model_builder().amount(42);
+/// ```
 #[cfg(feature = "experimental-modeling")]
 #[proc_macro_derive(ModelInput, attributes(model))]
 pub fn model_input(input: TokenStream) -> TokenStream {

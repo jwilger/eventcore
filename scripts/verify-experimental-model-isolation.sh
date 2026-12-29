@@ -47,10 +47,11 @@ assert_artifact_marker() {
   local marker=$1
   local expected=$2
   local description=$3
-  local artifact
-  artifact=$(find "$isolation_target/release/deps" -name 'libeventcore-*.rlib' -print -quit)
+  # Cargo may place intermediates in a separate build directory. Inspect
+  # the final --lib output, not the internal release/deps layout.
+  local artifact="$isolation_target/release/libeventcore.rlib"
 
-  if [ -z "$artifact" ]; then
+  if [ ! -f "$artifact" ]; then
     echo "eventcore release artifact was not produced" >&2
     exit 1
   fi
