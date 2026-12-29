@@ -116,6 +116,44 @@ fn register_change(app: &mut Application) {
     .unwrap();
 }
 
+#[test]
+fn a_handler_needs_the_named_automation_issuing_that_command() {
+    // Given a handler whose only authorized source is Scheduler.
+    let mut app = Application::default();
+    register_change(&mut app);
+    let missing = "missing automation:Scheduler issuing Start";
+    assert_eq!(app.inspect()[0].message, missing);
+    // When another automation can issue the right command, and the
+    // Scheduler itself is present but doesn't issue this one.
+    for (name, source, commands) in [
+        ("other", "automation:Other", true),
+        ("idle", "automation:Scheduler", false),
+    ] {
+        let mut limits = scope("Start");
+        limits.sources = [source.into()].into();
+        if !commands {
+            limits.outputs.clear();
+        }
+        app.register(
+            name,
+            Binding::automation(limits, || Jobs, |_| Ok(Vec::<Work<u8>>::new())).unwrap(),
+        )
+        .unwrap();
+    }
+    // Then neither direction of the mismatch is hidden by matching schemas.
+    let issues = app.inspect();
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.at == "handler" && i.message == missing)
+    );
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.at == "other" && i.message.contains("automation:Other"))
+    );
+}
+
 #[tokio::test]
 async fn view_and_automation_wire_to_a_separately_registered_command() {
     // Given a view and automation with no registered command handler
@@ -248,7 +286,13 @@ fn the_same_logical_event_is_not_enough_if_the_store_filter_differs() {
     }
     // Given a job producer and a view with an identical logical contract.
     let mut app = Application::default();
-    register_change(&mut app);
+    let mut external = scope("Started");
+    external.sources = ["system:Jobs".into()].into();
+    app.register(
+        "handler",
+        Binding::command::<Start, Failure>("Start", external).unwrap(),
+    )
+    .unwrap();
     // When the consumer uses a different persisted type name.
     app.register(
         "status",
@@ -281,6 +325,7 @@ fn inspection_rejects_events_that_cannot_round_trip_through_history() {
     // Given an event whose producer writes priority but whose fold expects level
     let mut app = Application::default();
     let mut limits = scope("Scheduled");
+    limits.sources = ["system:Jobs".into()].into();
     limits.history = BTreeSet::from(["Scheduled".into()]);
     app.register(
         "handler",

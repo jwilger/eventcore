@@ -289,6 +289,36 @@ impl Audit {
         }
     }
 
+    // TEML §12.4 lists touched properties, including correlation keys. Union
+    // the declarations for this observation only. A bare view name leaves
+    // the property set unspecified; it cannot exclude any property.
+    fn view_assertions(&mut self, model: &Workflow, case: &Scenario, view: &Fact) -> Option<()> {
+        let mut touched = BTreeSet::new();
+        for event in &case.example.given {
+            let Some(update) = model
+                .producers
+                .get(&event.name)
+                .and_then(|producer| model.slices[producer].updates.get(&view.name))
+            else {
+                continue; // history_path reports missing edges separately.
+            };
+            let Some(keys) = update else {
+                return Some(());
+            };
+            self.remaining = self.remaining.checked_sub(keys.len())?;
+            touched.extend(keys);
+        }
+        // Empty Given can specify an initial view without any prior update.
+        if !touched.is_empty() {
+            for key in view.data.as_object()?.keys() {
+                if !touched.contains(key) {
+                    self.issue(&case.at, format!("{}.{}: no declared update in this Given touches the asserted property; initial value or missing path?", view.name, key));
+                }
+            }
+        }
+        Some(())
+    }
+
     fn scenarios(
         &mut self,
         model: &Workflow,
@@ -334,6 +364,9 @@ impl Audit {
                     };
                     if let Some(fields) = fields {
                         self.instance(model, at, fact, fields, false)?;
+                        if slice.kind == Kind::View {
+                            self.view_assertions(model, case, fact)?;
+                        }
                     }
                     if let Some(data) = fact.data.as_object() {
                         for key in data.keys() {

@@ -96,6 +96,12 @@ For a checkable workflow:
   An automation must be the only trigger. Link producers to views with `views`
   and views to readers with `readBy`. A screen trigger alone doesn't say
   which values were entered, observed or displayed.
+- For a view example, if all the relevant Given producers list specific
+  update properties, the checker asks about each asserted property missing
+  from their union. A different scenario's producers cannot fill the gap.
+  A bare view name leaves the selection unspecified, not evidence that
+  every field was set. Even a listed property can be a lookup key. Use
+  empty-history scenarios to show initial values.
 - TEML permits partial examples. For execution, supply all required `given`
   and `when` values. Don't invent missing inputs in an adapter. In `then`,
   omitted properties are unasserted; explicit `null` requires a present key.
@@ -164,7 +170,10 @@ then supplies its actual output as history to the approval command.
    query over its context. For `Binding::automation`, supply a projector and
    a selector returning intended commands. Register a separate command
    handler under its own key with the matching logical input name. See
-   `PublishHandler` in `release.rs`. Selection does not dispatch the work.
+   `PublishHandler` in `release.rs`. Set the same `automation:Announcer`
+   source on the selector and the handler. Inspection checks both directions:
+   the handler must allow the issuer and each declared `automation:` source
+   must have a binding issuing that command. Selection does not dispatch it.
 4. Inspect `app.contracts()` and check `app.inspect()` for wiring findings.
    Run `app.run(slice, Example { given, when }).await` with named `Fact` values.
    Assert `Outcome::Success` or `Outcome::Rejected`. A store, decoding or

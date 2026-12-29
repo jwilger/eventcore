@@ -317,10 +317,14 @@ impl Application {
         }
         let mut events = BTreeMap::new();
         let mut commands = BTreeMap::new();
+        let mut issued = BTreeSet::new();
         for (name, binding) in &self.0 {
             let contract = &binding.contract;
             if let (Some((command, _)), Some(input)) = (&contract.input, &binding.input) {
-                if commands.insert(command, input).is_some() {
+                if commands
+                    .insert(command, (input, &contract.sources))
+                    .is_some()
+                {
                     issues.push(Finding::new(
                         name,
                         format!("ambiguous handler for {command}"),
@@ -338,19 +342,41 @@ impl Application {
             if contract.kind != Kind::View && contract.sources.is_empty() {
                 issues.push(Finding::new(name, "input authority not identified"));
             }
+            if contract.kind == Kind::Automation {
+                for source in &contract.sources {
+                    for command in contract.outputs.keys() {
+                        let _ = issued.insert((source, command));
+                    }
+                }
+            }
         }
         for (name, binding) in &self.0 {
             let contract = &binding.contract;
-            if contract.kind == Kind::Automation {
-                for command in contract.outputs.keys() {
-                    if !commands
-                        .get(command)
-                        .is_some_and(|input| input.accepts(&binding.outputs[command]))
-                    {
+            if let Some((command, _)) = &contract.input {
+                for source in &contract.sources {
+                    if source.starts_with("automation:") && !issued.contains(&(source, command)) {
                         issues.push(Finding::new(
                             name,
-                            format!("missing or incompatible command handler for {command}"),
+                            format!("missing {source} issuing {command}"),
                         ));
+                    }
+                }
+            }
+            if contract.kind == Kind::Automation {
+                for command in contract.outputs.keys() {
+                    match commands.get(command) {
+                        Some((input, allowed)) if input.accepts(&binding.outputs[command]) => {
+                            for source in contract.sources.difference(allowed) {
+                                issues.push(Finding::new(
+                                    name,
+                                    format!("handler for {command} does not declare {source}"),
+                                ));
+                            }
+                        }
+                        _ => issues.push(Finding::new(
+                            name,
+                            format!("missing or incompatible command handler for {command}"),
+                        )),
                     }
                 }
             }

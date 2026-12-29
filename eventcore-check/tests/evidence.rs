@@ -81,7 +81,7 @@ fn explicit_view_updates_must_select_at_least_one_property() {
     let update = |selection: &str| release_view().replace("views: [LatestRelease]", selection);
     for source in [
         release_view(),
-        &update("views: [{LatestRelease: [release]}]"),
+        &update("views: [{LatestRelease: [release, deployed_at]}]"),
     ] {
         assert!(
             Workflow::parse(source)
@@ -96,6 +96,44 @@ fn explicit_view_updates_must_select_at_least_one_property() {
         error.contains("RecordRelease: empty update for LatestRelease"),
         "{error}"
     );
+}
+
+#[test]
+fn explicit_updates_must_account_for_properties_asserted_in_this_history() {
+    // Given one producer that touches only the release key.
+    let restricted = release_view().replace(
+        "views: [LatestRelease]",
+        "views: [{LatestRelease: [release]}]",
+    );
+    let workflow = Workflow::parse(&restricted).unwrap();
+    // Then both checks ask about the timestamp at the observation, not the key.
+    for findings in [workflow.check(), workflow.check_exact_givens()] {
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].at.contains("ShowRelease"));
+        assert!(findings[0].message.contains("LatestRelease.deployed_at"));
+    }
+    // A second producer only contributes evidence when present in the Given.
+    let two_producers = restricted
+        + r"  - Deploy:
+      trigger: {system: Pipeline}
+      command: {Deploy: {}}
+      events: [{Deployed: {}}]
+      views: [{LatestRelease: [deployed_at]}]
+      specs:
+        - name: deploy
+          given: []
+          when: {Deploy: {}}
+          then: [{Deployed: {}}]
+";
+    assert!(messages(&two_producers)[0].contains("LatestRelease.deployed_at"));
+    let combined = two_producers.replace(
+        "          then:\n            - LatestRelease:",
+        "            - Deployed: {}\n          then:\n            - LatestRelease:",
+    );
+    assert!(messages(&combined).is_empty());
+    // An unqualified update does not constrain the touched properties.
+    let open = combined.replace("{LatestRelease: [deployed_at]}", "LatestRelease");
+    assert!(messages(&open).is_empty());
 }
 
 #[test]
