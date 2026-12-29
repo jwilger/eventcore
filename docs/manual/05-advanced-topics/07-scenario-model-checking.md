@@ -101,6 +101,14 @@ For a checkable workflow:
   from their union. A different scenario's producers cannot fill the gap.
   A bare view name leaves the selection unspecified, not evidence that
   every field was set. Even a listed property can be a lookup key.
+- For every asserted event property, look in **that scenario's** When and
+  Given. The checker asks about a missing direct candidate: a supplied
+  property with the same name, declared type and null/non-null status in
+  the command or a Given event of a grounded type. For example, if
+  `EvidenceRecorded` asserts a revision not supplied to `RecordEvidence`,
+  repeating that event in another Given cannot explain its origin. A
+  successful first decision with `given: []` can establish an event type;
+  this alone does not account for its payload.
 - A view update is not data. For each assertion after a nonempty history,
   the checker looks for a direct candidate: a Given event of a grounded
   type that can touch that property and supplies it under the same name,
@@ -112,6 +120,15 @@ For a checkable workflow:
   examples to explain those cases and empty histories for initial values.
   A candidate doesn't establish a copy, a matching value, or the authority
   behind it. No field mappings are required.
+- For an automation, look for each asserted command property in an input
+  view **observed by that automation for the same Given**. The history
+  comparison uses the entire parsed example, including event order. A raw
+  deployment event cannot supply `PublishRelease.deployed_at` if the
+  automation reads a view showing only the release ID. A view assertion
+  must have a candidate through its updates, or be an explicit initial
+  observation for empty history. A different sample history or a partial
+  view assertion can therefore prompt a question even for valid behavior.
+  These checks never infer that the selector actually used a candidate.
 - Two observations of the same view and history must agree on properties
   asserted for a common reader. Adding a second reader doesn't hide a
   conflict. Disjoint audiences are checked separately, and two observations

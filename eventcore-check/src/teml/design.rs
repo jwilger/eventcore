@@ -76,6 +76,20 @@ fn matches_type(model: &Workflow, value: &Value, ty: &str) -> bool {
 // Lookup by reader and producer, not field spelling. A path is evidence of
 // declared availability, not proof a particular event affects that view.
 type Readers<'a> = BTreeMap<&'a str, BTreeSet<&'a str>>;
+// Per example, index observable candidates rather than treating access to
+// a view (or its underlying raw events) as access to every property.
+type Candidates<'a> = BTreeSet<(&'a str, &'a str, bool)>;
+type Observations<'a> = HashMap<&'a Example, BTreeMap<&'a str, Candidates<'a>>>;
+
+fn collect_inputs<'a>(inputs: &mut Candidates<'a>, fact: &'a Fact, fields: &'a Fields) {
+    if let Some(data) = fact.data.as_object() {
+        for (key, value) in data {
+            if let Some(ty) = fields.get(key) {
+                let _ = inputs.insert((key, ty, value.is_null()));
+            }
+        }
+    }
+}
 
 fn supported(model: &Workflow, ty: &str) -> bool {
     let base = ty.strip_suffix('?').unwrap_or(ty).trim_end_matches("[]");
@@ -83,12 +97,13 @@ fn supported(model: &Workflow, ty: &str) -> bool {
 }
 
 // Bound work and diagnostic amplification when many examples share one large schema.
-struct Audit {
+struct Audit<'a> {
     findings: Vec<Finding>,
     remaining: usize,
+    observations: Observations<'a>,
 }
 
-impl Audit {
+impl<'m> Audit<'m> {
     fn inspect(&mut self, fields: &Fields) -> Option<()> {
         self.remaining = self.remaining.checked_sub(fields.len())?;
         Some(())
@@ -232,8 +247,8 @@ impl Audit {
 
     fn slice(
         &mut self,
-        model: &Workflow,
-        slice: &Slice,
+        model: &'m Workflow,
+        slice: &'m Slice,
         known: &HashSet<&str>,
         readers: &Readers<'_>,
     ) -> Option<()> {
@@ -324,14 +339,12 @@ impl Audit {
     // to copy a field: calculations and initial values need behavioral review.
     fn view_assertions(
         &mut self,
-        model: &Workflow,
-        case: &Scenario,
-        view: &Fact,
+        model: &'m Workflow,
+        slice: &'m Slice,
+        case: &'m Scenario,
+        view: &'m Fact,
         known: &HashSet<&str>,
     ) -> Option<()> {
-        if case.example.given.is_empty() {
-            return Some(()); // An initial observation, not a historical derivation.
-        }
         let mut touched = BTreeSet::new();
         let mut unspecified = false;
         let mut supplied = BTreeSet::new();
@@ -364,26 +377,88 @@ impl Audit {
                 }
             }
         }
+        let mut candidates = Candidates::new();
         for (key, value) in view.data.as_object()? {
-            if !unspecified && !touched.contains(key) {
-                self.issue(&case.at, format!("{}.{}: no declared update in this Given touches the asserted property; initial value or missing path?", view.name, key));
-            } else if !supplied.contains(&(key, value.is_null())) {
-                self.issue(&case.at, format!("{}.{}: no direct source in the grounded Given updates; how is this value calculated or initialized?", view.name, key));
+            if !case.example.given.is_empty() {
+                if !unspecified && !touched.contains(key) {
+                    self.issue(&case.at, format!("{}.{}: no declared update in this Given touches the asserted property; initial value or missing path?", view.name, key));
+                    continue;
+                }
+                if !supplied.contains(&(key, value.is_null())) {
+                    self.issue(&case.at, format!("{}.{}: no direct source in the grounded Given updates; how is this value calculated or initialized?", view.name, key));
+                    continue;
+                }
             }
+            // An empty-history observation explicitly establishes initial values.
+            if let Some(ty) = model.views[&view.name].get(key) {
+                let _ = candidates.insert((key.as_str(), ty.as_str(), value.is_null()));
+            }
+        }
+        let readers = self.observations.entry(&case.example).or_default();
+        for reader in &slice.readers {
+            if reader.starts_with("automation:") {
+                readers.entry(reader).or_default().extend(&candidates);
+            }
+        }
+        Some(())
+    }
+
+    // No Then can supply its own inputs. Keep calculations possible and ask
+    // for evidence rather than guessing formulas or banning a renamed field.
+    fn output_sources(
+        &mut self,
+        slice: &Slice,
+        case: &Scenario,
+        items: &[Fact],
+        command_inputs: &Candidates<'_>,
+    ) -> Option<()> {
+        let (inputs, source) = match slice.kind {
+            Kind::View => return Some(()),
+            Kind::Change => (
+                Some(command_inputs),
+                "When or grounded Given events".to_owned(),
+            ),
+            Kind::Automation => {
+                let reader = slice.triggers.first()?;
+                let observed = self
+                    .observations
+                    .get(&case.example)
+                    .and_then(|r| r.get(reader.as_str()));
+                (observed, format!("{reader}'s input views for this Given"))
+            }
+        };
+        let mut missing = BTreeSet::new();
+        for fact in items {
+            let fields = match slice.kind {
+                Kind::Change => slice.events.get(&fact.name),
+                _ => slice.command.as_ref(),
+            };
+            for (key, value) in fact.data.as_object()? {
+                if let Some(ty) = fields.and_then(|f| f.get(key))
+                    && !inputs
+                        .is_some_and(|available| available.contains(&(key, ty, value.is_null())))
+                {
+                    let _ = missing.insert((&fact.name, key));
+                }
+            }
+        }
+        for (name, key) in missing {
+            self.issue(&case.at, format!("{name}.{key}: no direct source in {source}; how is this value calculated or initialized?"));
         }
         Some(())
     }
 
     fn scenarios(
         &mut self,
-        model: &Workflow,
-        slice: &Slice,
+        model: &'m Workflow,
+        slice: &'m Slice,
         known: &HashSet<&str>,
         readers: &Readers<'_>,
     ) -> Option<()> {
         let mut asserted = BTreeSet::new();
         for case in &slice.scenarios {
             let at = &case.at;
+            let mut inputs = Candidates::new();
             for fact in &case.example.given {
                 if let Some(fields) = model.event(&fact.name) {
                     self.instance(model, at, fact, fields, true)?;
@@ -396,6 +471,8 @@ impl Audit {
                             "has no grounded scenario path"
                         };
                         self.issue(at, format!("Given {} {reason} via {producer}", fact.name));
+                    } else if slice.kind == Kind::Change {
+                        collect_inputs(&mut inputs, fact, fields);
                     }
                 } else {
                     self.issue(
@@ -409,8 +486,10 @@ impl Audit {
             }
             if let (Some(input), Some(fields)) = (&case.example.when, &slice.command) {
                 self.instance(model, at, input, fields, true)?;
+                collect_inputs(&mut inputs, input, fields);
             }
             if let Outcome::Success(items) = &case.expected {
+                self.output_sources(slice, case, items, &inputs)?;
                 for fact in items {
                     let fields = match slice.kind {
                         Kind::View => model.views.get(&fact.name),
@@ -420,7 +499,7 @@ impl Audit {
                     if let Some(fields) = fields {
                         self.instance(model, at, fact, fields, false)?;
                         if slice.kind == Kind::View {
-                            self.view_assertions(model, case, fact, known)?;
+                            self.view_assertions(model, slice, case, fact, known)?;
                         }
                     }
                     if let Some(data) = fact.data.as_object() {
@@ -527,11 +606,12 @@ impl Workflow {
         audit.findings
     }
 
-    fn audit(&self) -> Audit {
+    fn audit(&self) -> Audit<'_> {
         let known = grounded(self, |f| f.name.as_str());
         let mut audit = Audit {
             findings: Vec::new(),
             remaining: 1_000_000,
+            observations: Observations::new(),
         };
         let mut readers = Readers::new();
         let mut modeled_views = BTreeSet::new();
@@ -558,7 +638,12 @@ impl Workflow {
             }
         }
         let mut view_groups = HashMap::new();
-        for slice in self.slices.values() {
+        // Index view observations before work selection, independent of slice names.
+        let slices = || self.slices.values();
+        for slice in slices()
+            .filter(|s| s.kind != Kind::Automation)
+            .chain(slices().filter(|s| s.kind == Kind::Automation))
+        {
             if slice.kind == Kind::View {
                 if audit.view_contrasts(slice, &mut view_groups).is_none() {
                     audit.issue(

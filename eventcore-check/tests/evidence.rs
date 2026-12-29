@@ -276,6 +276,108 @@ fn enum_names_cannot_shadow_type_syntax() {
 }
 
 #[test]
+fn an_asserted_event_does_not_supply_its_own_revision() {
+    // Given a downstream example that exactly repeats the upstream Then.
+    let missing = APPROVAL
+        .replace(
+            "RecordEvidence: {change: s, revision: s}",
+            "RecordEvidence: {change: s}",
+        )
+        .replace(
+            "RecordEvidence: {change: change-1, revision: rev-1}",
+            "RecordEvidence: {change: change-1}",
+        );
+    let model = Workflow::parse(&missing).unwrap();
+    for findings in [model.check(), model.check_exact_givens()] {
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].at.ends_with("record passing checks"));
+        assert!(
+            findings[0]
+                .message
+                .contains("EvidenceRecorded.revision: no direct source")
+        );
+    }
+    // A renamed input may be a legitimate derivation, not a proven direct source.
+    let renamed = APPROVAL
+        .replace(
+            "RecordEvidence: {change: s, revision:",
+            "RecordEvidence: {change: s, selected:",
+        )
+        .replace(
+            "RecordEvidence: {change: change-1, revision:",
+            "RecordEvidence: {change: change-1, selected:",
+        );
+    assert!(messages(&renamed)[0].contains("calculated or initialized"));
+    // A later command can obtain a field from its own Given instead.
+    let historical = APPROVAL
+        .replace(
+            "ApproveRevision: {change: s, revision: s}",
+            "ApproveRevision: {revision: s}",
+        )
+        .replace(
+            "ApproveRevision: {change: change-1, revision:",
+            "ApproveRevision: {revision:",
+        );
+    assert_eq!(messages(&historical), Vec::<String>::new());
+}
+
+#[test]
+fn work_selection_needs_an_observed_input_for_each_assertion() {
+    // Given a timestamp still present in the raw event but absent from the reader's view.
+    let missing = RELEASE
+        .replace(
+            "LatestRelease: {release: s, deployed_at: s}",
+            "LatestRelease: {release: s}",
+        )
+        .replace(
+            "LatestRelease: {release: v1, deployed_at: '2026-11-30T10:00:00Z'}",
+            "LatestRelease: {release: v1}",
+        );
+    for source in [
+        missing,
+        RELEASE.replace(
+            "views: [LatestRelease]",
+            "views: [{LatestRelease: [release]}]",
+        ),
+    ] {
+        let model = Workflow::parse(&source).unwrap();
+        for findings in [model.check(), model.check_exact_givens()] {
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.at.ends_with("announce the deployment")
+                        && f.message
+                            .contains("PublishRelease.deployed_at: no direct source")),
+                "{findings:?}"
+            );
+            assert!(
+                !findings
+                    .iter()
+                    .any(|f| f.message.contains("PublishRelease.release:"))
+            );
+        }
+    }
+}
+
+#[test]
+fn initial_work_requires_an_explicit_initial_observation() {
+    // Given a selector that acts without any event history, no later view will do.
+    let initial = RELEASE.replace(
+        "          then: []",
+        "          then: [{PublishRelease: {release: initial}}]",
+    );
+    assert!(
+        messages(&initial)
+            .iter()
+            .any(|m| m.contains("PublishRelease.release: no direct source"))
+    );
+    let witnessed = initial.replace("  - AnnounceRelease:", "        - name: initial observation\n          given: []\n          then: [{LatestRelease: {release: initial}}]\n  - AnnounceRelease:");
+    let issues = messages(&witnessed);
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert!(issues[0].contains("automation Then specifies commands"));
+}
+
+#[test]
 fn distinguish_multiple_view_and_automation_questions() {
     // Given an automation example, not a scenario for the resulting command decision.
     let baseline = messages(RELEASE);
