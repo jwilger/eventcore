@@ -46,8 +46,9 @@ release-plz automatically determines and uses the correct publishing order based
 7. `eventcore-sqlite` (depends on eventcore-types)
 8. `eventcore-fs` (depends on eventcore-types)
 9. `eventcore-examples` (published example/test crate)
+10. `eventcore-check` (experimental; depends on eventcore, eventcore-types and eventcore-memory)
 
-**Note:** All nine crates above (`eventcore-types`, `eventcore-macros`, `eventcore`, `eventcore-testing`, `eventcore-memory`, `eventcore-postgres`, `eventcore-sqlite`, `eventcore-fs`, and `eventcore-examples`) are published to crates.io; the workspace graduated to 1.0.0 in its first stable release. The internal runnable/tooling crates (`eventcore-demo`, `eventcore-bench`, `eventcore-stress`) set `publish = false` and are not published.
+**Note:** All ten crates above are published to crates.io. The internal runnable/tooling crates (`eventcore-demo`, `eventcore-bench`, `eventcore-stress`) set `publish = false` and are not published.
 
 release-plz publishes crates in dependency order and retries transient failures with exponential backoff (3 attempts). There is no fixed inter-crate delay in the workflow.
 
@@ -135,6 +136,10 @@ cd ..
 cd eventcore-examples
 cargo publish
 cd ..
+
+cd eventcore-check
+cargo publish
+cd ..
 # Wait for crates.io to index the package
 
 # 3. Create git tags for the release (if not already created)
@@ -148,6 +153,7 @@ git tag -a eventcore-postgres-v0.X.Y -m "Release eventcore-postgres v0.X.Y"
 git tag -a eventcore-sqlite-v0.X.Y -m "Release eventcore-sqlite v0.X.Y"
 git tag -a eventcore-fs-v0.X.Y -m "Release eventcore-fs v0.X.Y"
 git tag -a eventcore-examples-v0.X.Y -m "Release eventcore-examples v0.X.Y"
+git tag -a eventcore-check-v0.X.Y -m "Release eventcore-check v0.X.Y"
 
 # 4. Push tags to GitHub
 git push origin --tags

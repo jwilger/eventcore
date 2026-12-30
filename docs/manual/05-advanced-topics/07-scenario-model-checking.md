@@ -10,14 +10,29 @@ commands, views and automations. You can test Rust bindings alone, review a
 TEML workflow without Rust bindings, or run the workflow's examples against
 those bindings. **The CLI checks the document, not your application.**
 
+## Install independently
+
+From the 3.0 release, a workshop can install the CLI without an EventCore
+checkout or an application:
+
+```sh
+cargo install eventcore-check --features experimental-teml --locked
+eventcore-check path/to/workflow.teml.yaml
+```
+
+For tests use `cargo add --dev eventcore-check --features experimental-teml`.
+Use `experimental-check` instead for Rust-only inspection. No APIs are enabled
+by default. The pre-publication `teml` flag is now `experimental-teml`. Pin the exact
+checker version when reproducibility matters; this companion is experimental.
+
 ## Try the fixtures
 
-Run these commands from the EventCore workspace root. The `teml` feature
+Run these commands from the EventCore workspace root. `experimental-teml`
 adds the workflow API and the CLI. The CLI takes one root file:
 
 ```sh
-cargo run -q -p eventcore-check --features teml -- eventcore-check/tests/fixtures/admission.teml.yaml
-cargo run -q -p eventcore-check --features teml -- eventcore-check/tests/fixtures/approval.teml.yaml
+cargo run -q -p eventcore-check --features experimental-teml -- eventcore-check/tests/fixtures/admission.teml.yaml
+cargo run -q -p eventcore-check --features experimental-teml -- eventcore-check/tests/fixtures/approval.teml.yaml
 ```
 
 Look for the revision fingerprint, scenario count and structural findings.
@@ -29,7 +44,7 @@ the revision and summary go to stdout.
 Try a workflow that deliberately leaves a question open:
 
 ```sh
-cargo run -q -p eventcore-check --features teml -- eventcore-check/tests/fixtures/release.teml.yaml
+cargo run -q -p eventcore-check --features experimental-teml -- eventcore-check/tests/fixtures/release.teml.yaml
 ```
 
 Expect four scenarios, one finding and exit `1`. At `AnnounceRelease`, the
@@ -40,7 +55,7 @@ to silence the finding. Test the handler separately.
 Now run the executable examples:
 
 ```sh
-cargo test -p eventcore-check --features teml --test admission --test approval --test release
+cargo test -p eventcore-check --features experimental-teml --test admission --test approval --test release
 ```
 
 The tests pass by checking both good results and expected discrepancies.
@@ -156,7 +171,7 @@ If the workshop deliberately reuses the same example records across slices,
 try `Workflow::check_exact_givens()` or:
 
 ```sh
-cargo run -p eventcore-check --features teml -- --exact-givens eventcore-check/tests/fixtures/approval.teml.yaml
+cargo run -p eventcore-check --features experimental-teml -- --exact-givens eventcore-check/tests/fixtures/approval.teml.yaml
 ```
 
 This adds a second pass with the *entire parsed event* as the key. Evidence
@@ -170,10 +185,10 @@ expects a rejection. That distinction belongs in the executable example.
 ## Bind your application in a test
 
 Keep `eventcore-check` in dev-dependencies or a separate test tool. Enable
-`teml` there only if you need documents. To start without YAML, run:
+`experimental-teml` there only if you need documents. To start without YAML, run:
 
 ```sh
-cargo test -p eventcore-check --test approval
+cargo test -p eventcore-check --features experimental-check --test approval
 ```
 
 Use `application()` and `only_matching_evidence_authorizes_approval` in

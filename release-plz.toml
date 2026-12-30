@@ -68,6 +68,7 @@ protect_breaking_commits = true
 #    eventcore-fs (depend on eventcore-types)
 # 4. eventcore (depends on types, macros, and optional adapters)
 # 5. eventcore-examples (published example/integration-test crate)
+#    eventcore-check (experimental companion; depends on eventcore, types, memory)
 #
 # See ADR-025 for versioning policy and rationale
 

@@ -22,9 +22,9 @@ EventCore and its companion crates are published on crates.io.
 ```toml
 # Cargo.toml
 [dependencies]
-eventcore = "1.1"
+eventcore = "3"
 # The in-memory store used below is a separate crate:
-eventcore-memory = "1.1"
+eventcore-memory = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
@@ -95,11 +95,12 @@ execute(&store, command, RetryPolicy::new()).await?;
 ## Experimental model checking
 
 To check workshop scenarios or inspect real commands and projectors, try the
-unpublished [scenario checking tool](docs/manual/05-advanced-topics/07-scenario-model-checking.md)
-from a workspace checkout. TEML is optional. For a design-only check:
+[scenario checking tool](docs/manual/05-advanced-topics/07-scenario-model-checking.md).
+It is a separate experimental crate, not a runtime feature. For a design-only check:
 
 ```sh
-cargo run -p eventcore-check --features teml -- eventcore-check/tests/fixtures/approval.teml.yaml
+cargo install eventcore-check --features experimental-teml --locked
+eventcore-check path/to/workflow.teml.yaml
 ```
 
 Separately, released EventCore crates offer `experimental-modeling` for typed
@@ -109,7 +110,7 @@ recipes. Neither experiment is part of the stable API contract.
 
 ```toml
 [dev-dependencies]
-eventcore = { version = "1.1", features = ["experimental-model-check"] }
+eventcore = { version = "3", features = ["experimental-model-check"] }
 ```
 
 See the [experimental model-checking manual chapter](docs/manual/05-advanced-topics/06-experimental-model-checking.md)
@@ -179,6 +180,7 @@ eventcore-memory/       # In-memory store for tests and development
 eventcore-fs/           # File-based git-mergeable store (FileEventStore::open)
 eventcore-testing/      # Contract tests, EventCollector, TestScenario
 eventcore-examples/     # Integration test examples
+eventcore-check/        # Experimental scenario checking and optional TEML CLI
 ```
 
 ## Feature Flags
@@ -193,13 +195,13 @@ eventcore-examples/     # Integration test examples
 
 ```toml
 # Default (includes macros)
-eventcore = "1.1"
+eventcore = "3"
 
 # With PostgreSQL adapter
-eventcore = { version = "1.1", features = ["postgres"] }
+eventcore = { version = "3", features = ["postgres"] }
 
 # Without macros (rare - for minimal builds)
-eventcore = { version = "1.1", default-features = false }
+eventcore = { version = "3", default-features = false }
 ```
 
 ## Examples

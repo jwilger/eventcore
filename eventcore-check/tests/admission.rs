@@ -1,4 +1,4 @@
-#![cfg(feature = "teml")]
+#![cfg(feature = "experimental-teml")]
 
 use eventcore_check::{Application, Binding, Scope, teml::Workflow};
 use eventcore_types::{

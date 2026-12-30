@@ -1,3 +1,5 @@
+#![cfg(feature = "experimental-check")]
+
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use eventcore_check::probe::{command, project};

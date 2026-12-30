@@ -24,7 +24,10 @@ uninitialized previous value must not pass because of traversal order.
 
 ## Decision
 
-Trial an unpublished **offline** companion. There is no checking middleware,
+Distribute an experimental **offline** companion separately on crates.io
+in the workspace release. A workshop can install the CLI without checking
+out EventCore; a Rust application can use a dev-dependency without enabling
+TEML. Publication does not stabilize either API. There is no checking middleware,
 YAML dependency or tracing hook added to `execute`. Deployments need not link
 the companion. Application checks do not require TEML or the field derives.
 Use three independent sources of evidence; do not combine them into a single

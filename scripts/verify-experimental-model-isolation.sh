@@ -31,8 +31,14 @@ if grep -Eq '(eventcore-check|serde-saphyr) v' <<< "$tree"; then
 fi
 
 tree=$(cargo tree -p eventcore-check -e normal)
+if [[ "$tree" == *$'\n'* ]]; then
+  echo "the disabled application checker pulled in runtime dependencies" >&2
+  exit 1
+fi
+
+tree=$(cargo tree -p eventcore-check --features experimental-check -e normal)
 if grep -q 'serde-saphyr v' <<< "$tree"; then
-  echo "TEML parsing leaked into the default application checker" >&2
+  echo "TEML parsing leaked into the Rust-only application checker" >&2
   exit 1
 fi
 

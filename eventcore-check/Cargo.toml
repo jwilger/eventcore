@@ -4,23 +4,30 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
+readme = "README.md"
 description = "Experimental, offline EventCore application inspection and optional TEML checks"
 
 [lints]
 workspace = true
 
+[package.metadata.docs.rs]
+features = ["experimental-teml"]
+
 [features]
 default = []
-teml = ["dep:serde-saphyr", "dep:sha2"]
+experimental-check = [
+    "dep:eventcore", "dep:eventcore-types", "dep:eventcore-memory",
+    "dep:serde", "dep:serde_json", "dep:schemars",
+]
+experimental-teml = ["experimental-check", "dep:serde-saphyr", "dep:sha2"]
 
 [dependencies]
-eventcore = { path = "../eventcore", default-features = false }
-eventcore-types = { path = "../eventcore-types" }
-eventcore-memory = { path = "../eventcore-memory" }
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.157"
-schemars = "1.2"
+eventcore = { version = "2.2.0", path = "../eventcore", default-features = false, optional = true }
+eventcore-types = { version = "2.2.0", path = "../eventcore-types", optional = true }
+eventcore-memory = { version = "2.2.0", path = "../eventcore-memory", optional = true }
+serde = { version = "1.0.228", features = ["derive"], optional = true }
+serde_json = { version = "1.0.157", optional = true }
+schemars = { version = "1.2", optional = true }
 serde-saphyr = { version = "3.2.0", optional = true, default-features = false, features = ["deserialize"] }
 sha2 = { version = "0.10", optional = true }
 
@@ -30,4 +37,4 @@ tokio = { version = "1.52.1", features = ["macros", "rt-multi-thread"] }
 
 [[bin]]
 name = "eventcore-check"
-required-features = ["teml"]
+required-features = ["experimental-teml"]
