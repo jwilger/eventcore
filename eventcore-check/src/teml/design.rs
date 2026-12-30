@@ -51,28 +51,6 @@ fn grounded<'a, K: Hash + Eq + ?Sized>(
     known
 }
 
-fn matches_type(model: &Workflow, value: &Value, ty: &str) -> bool {
-    if let Some(inner) = ty.strip_suffix('?') {
-        return value.is_null() || matches_type(model, value, inner);
-    }
-    if let Some(inner) = ty.strip_suffix("[]") {
-        return value
-            .as_array()
-            .is_some_and(|items| items.iter().all(|v| matches_type(model, v, inner)));
-    }
-    match ty {
-        "int" => value.is_i64() || value.is_u64(),
-        "bool" => value.is_boolean(),
-        "s" | "g" | "date" | "dt" => value.is_string(),
-        // Structural numeric evidence only; never compare rounded money values in a run.
-        "dec" => value.is_number(),
-        name => model
-            .enums
-            .get(name)
-            .is_some_and(|variants| value.as_str().is_some_and(|v| variants.contains(v))),
-    }
-}
-
 // Lookup by reader and producer, not field spelling. A path is evidence of
 // declared availability, not proof a particular event affects that view.
 type Readers<'a> = BTreeMap<&'a str, BTreeSet<&'a str>>;
@@ -89,11 +67,6 @@ fn collect_inputs<'a>(inputs: &mut Candidates<'a>, fact: &'a Fact, fields: &'a F
             }
         }
     }
-}
-
-fn supported(model: &Workflow, ty: &str) -> bool {
-    let base = ty.strip_suffix('?').unwrap_or(ty).trim_end_matches("[]");
-    super::PRIMITIVES.contains(&base) || model.enums.contains_key(base)
 }
 
 // Bound work and diagnostic amplification when many examples share one large schema.
@@ -164,40 +137,79 @@ impl<'m> Audit<'m> {
         }
     }
 
-    fn instance(
+    // Follow only concrete examples, never recursively expand a declaration.
+    // Both input depth and property name length are bounded by the parser.
+    fn record(
         &mut self,
         model: &Workflow,
         at: &str,
-        item: &Fact,
+        path: &str,
+        value: &Value,
         props: &Fields,
         setup: bool,
     ) -> Option<()> {
         self.inspect(props)?;
-        if let Some(obj) = item.data.as_object() {
+        if let Some(obj) = value.as_object() {
             for key in obj.keys() {
                 if !props.contains_key(key) {
-                    self.issue(at, format!("{}: unexpected property {key}", item.name));
+                    self.issue(at, format!("{path}: unexpected property {key}"));
                 }
             }
         }
         for (key, ty) in props {
-            match item.data.get(key) {
+            match value.get(key) {
                 None if setup && !ty.ends_with('?') => self.issue(
                     at,
-                    format!(
-                        "{}.{}: partial setup; no example value for required input",
-                        item.name, key
-                    ),
+                    format!("{path}.{key}: partial setup; no example value for required input"),
                 ),
-                Some(value) if !matches_type(model, value, ty) => self.issue(
-                    at,
-                    format!(
-                        "{}.{}: incompatible or unsupported example type {ty}",
-                        item.name, key
-                    ),
-                ),
+                Some(v) => self.value(model, at, &format!("{path}.{key}"), v, ty, setup)?,
                 _ => {}
             }
+        }
+        Some(())
+    }
+
+    fn value(
+        &mut self,
+        model: &Workflow,
+        at: &str,
+        path: &str,
+        value: &Value,
+        ty: &str,
+        setup: bool,
+    ) -> Option<()> {
+        let base = ty.strip_suffix('?').unwrap_or(ty);
+        if value.is_null() && ty.ends_with('?') {
+            return Some(());
+        }
+        let valid = if let Some(inner) = base.strip_suffix("[]") {
+            if let Some(items) = value.as_array() {
+                for (i, item) in items.iter().enumerate() {
+                    self.value(model, at, &format!("{path}[{i}]"), item, inner, setup)?;
+                }
+                return Some(());
+            }
+            false
+        } else if let Some((_, fields)) = model.records.get(base) {
+            if value.is_object() {
+                return self.record(model, at, path, value, fields, setup);
+            }
+            false
+        } else if let Some(variants) = model.enums.get(base) {
+            value.as_str().is_some_and(|v| variants.contains(v))
+        } else {
+            match base {
+                "int" => value.is_i64() || value.is_u64(),
+                "bool" => value.is_boolean(),
+                "s" | "g" | "date" | "dt" => value.is_string(),
+                // The schema always reports the missing exact decimal evidence.
+                "dec" => value.is_number(),
+                // Unsupported and unresolved types are reported at their declaration.
+                _ => return Some(()),
+            }
+        };
+        if !valid {
+            self.issue(at, format!("{path}: incompatible example type {ty}"));
         }
         Some(())
     }
@@ -232,16 +244,26 @@ impl<'m> Audit<'m> {
     }
 
     fn schema(&mut self, model: &Workflow, at: &str, name: &str, fields: &Fields) {
-        if let Some(keys) = preview(
-            fields
-                .iter()
-                .filter(|(_, ty)| !supported(model, ty))
-                .map(|(key, ty)| format!("{key}: {ty}")),
-        ) {
-            self.issue(
-                at,
-                format!("{name}: unresolved types or outside the checking profile: {keys}"),
-            );
+        let mut unknown = Vec::new();
+        let mut unsupported = Vec::new();
+        for (key, ty) in fields {
+            let base = ty.strip_suffix('?').unwrap_or(ty).trim_end_matches("[]");
+            if matches!(base, "dec" | "any" | "<nested>") {
+                unsupported.push(format!("{key}: {ty}"));
+            } else if !super::PRIMITIVES.contains(&base)
+                && !model.enums.contains_key(base)
+                && !model.records.contains_key(base)
+            {
+                unknown.push(format!("{key}: {ty}"));
+            }
+        }
+        for (reason, keys) in [
+            ("unresolved types", unknown),
+            ("outside the checking profile", unsupported),
+        ] {
+            if let Some(keys) = preview(keys.into_iter()) {
+                self.issue(at, format!("{name}: {reason}: {keys}"));
+            }
         }
     }
 
@@ -461,7 +483,7 @@ impl<'m> Audit<'m> {
             let mut inputs = Candidates::new();
             for fact in &case.example.given {
                 if let Some(fields) = model.event(&fact.name) {
-                    self.instance(model, at, fact, fields, true)?;
+                    self.record(model, at, &fact.name, &fact.data, fields, true)?;
                     self.history_path(model, slice, readers, at, &fact.name)?;
                     if !known.contains(fact.name.as_str()) {
                         let producer = &model.producers[&fact.name];
@@ -485,7 +507,7 @@ impl<'m> Audit<'m> {
                 }
             }
             if let (Some(input), Some(fields)) = (&case.example.when, &slice.command) {
-                self.instance(model, at, input, fields, true)?;
+                self.record(model, at, &input.name, &input.data, fields, true)?;
                 collect_inputs(&mut inputs, input, fields);
             }
             if let Outcome::Success(items) = &case.expected {
@@ -497,7 +519,7 @@ impl<'m> Audit<'m> {
                         Kind::Automation => slice.command.as_ref(),
                     };
                     if let Some(fields) = fields {
-                        self.instance(model, at, fact, fields, false)?;
+                        self.record(model, at, &fact.name, &fact.data, fields, false)?;
                         if slice.kind == Kind::View {
                             self.view_assertions(model, slice, case, fact, known)?;
                         }
@@ -613,6 +635,9 @@ impl Workflow {
             remaining: 1_000_000,
             observations: Observations::new(),
         };
+        for (name, (at, fields)) in &self.records {
+            audit.schema(self, at, name, fields);
+        }
         let mut readers = Readers::new();
         let mut modeled_views = BTreeSet::new();
         for slice in self.slices.values() {

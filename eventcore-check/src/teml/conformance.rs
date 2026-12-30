@@ -85,6 +85,15 @@ fn assertions(actual: &Outcome, expected: &Outcome) -> Result<(), String> {
     }
 }
 
+impl super::Scenario {
+    /// Check translated results using the same partial property assertions, ordered
+    /// sequences and refusal names as [`Workflow::run`]. Propagate infrastructure
+    /// failures separately: neither an empty result nor a refusal represents one.
+    pub fn check_outcome(&self, actual: &Outcome) -> Result<(), String> {
+        assertions(actual, &self.expected)
+    }
+}
+
 impl Slice {
     fn compare(&self, c: &Contract, model: &Workflow, issues: &mut Vec<Finding>) {
         let at = &self.at;
@@ -268,9 +277,7 @@ impl Workflow {
     /// different revision. Use only trusted, isolated application bindings:
     /// arbitrary Rust code can still perform effects. No fallback setup values.
     pub async fn run(&self, app: &Application, approved_revision: &str) -> Result<Report, String> {
-        if approved_revision != self.revision() {
-            return Err("workflow revision does not match approved fingerprint".into());
-        }
+        self.require_revision(approved_revision)?;
         let mut report = Report {
             total: self.scenario_count(),
             unexercised_history: app
@@ -308,8 +315,8 @@ impl Workflow {
                 let result = match app.observe(name, case.example.clone()).await {
                     Err(e) => Err(e),
                     Ok((execution, validation)) => {
-                        let result = validation
-                            .and_then(|()| assertions(&execution.outcome, &case.expected));
+                        let result =
+                            validation.and_then(|()| case.check_outcome(&execution.outcome));
                         if result.is_ok() {
                             for &i in &execution.trace.applied {
                                 let event = &case.example.given[i].name;

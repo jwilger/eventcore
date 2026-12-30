@@ -52,6 +52,12 @@ automation selects `PublishRelease`. That does not show that its handler
 commits `ReleasePublished`. Don't change the automation's `then` to an event
 to silence the finding. Test the handler separately.
 
+For a larger workshop, try `eventcore-check --grouped ROOT.teml.yaml`.
+This prints each distinct message once with all affected locations beneath
+it. Identical wording can refer to different decisions: read the locations
+before treating them as one problem. The total count, truncation warning
+and exit status are unchanged. Combine with `--exact-givens` in either order.
+
 Now run the executable examples:
 
 ```sh
@@ -283,14 +289,58 @@ The fixture tests sometimes pass `workflow.revision()` straight back to
 **That is not independent approval.** Even a comment change alters the
 fingerprint. Review changes before updating the approved value.
 
+### Test one private command without a second YAML reader
+
+If the command borrows a clock or uses a different storage representation,
+select the slice from the same pinned workflow instead of copying its cases
+into Rust. This helper leaves the translation and execution to your test:
+
+```rust,no_run
+use eventcore_check::{Example, Outcome, teml::Workflow};
+
+fn check_slice(
+    model: &Workflow,
+    slice: &str,
+    approved: &str,
+    mut execute: impl FnMut(&Example) -> Result<Outcome, String>,
+) -> Result<(), String> {
+    for case in model.scenarios(slice, approved)? {
+        let actual = execute(case.input())?;
+        case.check_outcome(&actual)
+            .map_err(|e| format!("{}: {e}", case.location()))?;
+    }
+    Ok(())
+}
+```
+
+`scenarios` rejects a changed revision, an unknown slice or an empty case
+list. Inside an async test you can instead await `probe::command` in the
+loop. Create independent history for each case, check the observed trace and
+translate **committed** records or typed domain refusals to `Outcome`. Return
+infrastructure errors separately. Never construct the observed result from
+`then`. If a case depends on a check performed before the command runs, test
+that boundary separately and report it as uncovered here.
+
+This tests the selected examples, not the adapter itself. It neither compares
+contracts nor grants `Workflow::run` coverage. See `selected_scenarios.rs`
+for the selection and assertion API and `probe.rs` for real execution.
+
 ## Operating limits
 
 - Use the official TEML validator as well. This is a checking subset, not a
   compliance verdict. Prefer flat records. The structural profile recognizes
-  `s`, `bool`, `int`, `g`, `date`, `dt`, named enums, lists and optional
-  values. Date and ID strings aren't format proofs. Nested records and `dec`
-  are outside this profile. Rust schema inspection does not verify arbitrary
-  constraints or custom serialization behavior.
+  `s`, `bool`, `int`, `g`, `date`, `dt`, named enums, named records, lists
+  and optional values. It checks named record declarations once, follows
+  concrete values (including list elements) and asks about missing required
+  setup fields. Direct source candidates are still top-level properties, not
+  evidence for every nested field. Assertions compare each supplied top-level
+  value as a whole; a nested object is not a wildcard pattern.
+- Date and ID strings aren't format proofs. Inline object declarations,
+  `any` and exact `dec` values are outside the profile. These limitations
+  are reported separately from unresolved type names and bad example values.
+  Don't rely on rounded JSON numbers to check money. Rust schema inspection
+  does not infer named TEML records or verify arbitrary constraints or custom
+  serialization behavior.
 - Use `Workflow::parse` for self-contained text. For `Workflow::load` and the
   CLI, use a stable checkout with direct, relative `include` paths beneath
   the root directory. No nested or symlinked includes. Allow at most 64 files

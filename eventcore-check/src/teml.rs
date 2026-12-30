@@ -14,11 +14,32 @@ pub use conformance::{Coverage, Report};
 type Names = BTreeSet<String>;
 const PRIMITIVES: &[&str] = &["s", "bool", "int", "date", "dt", "g"];
 
-#[derive(Debug)]
-struct Scenario {
+/// One case from a pinned slice. Supply only [`Self::input`] to the application;
+/// compare its actual logical result afterwards with [`Self::check_outcome`].
+pub struct Scenario {
     at: String,
     example: Example,
     expected: Outcome,
+}
+
+impl Scenario {
+    /// Diagnostic location, including the zero-based scenario index and label.
+    pub fn location(&self) -> &str {
+        &self.at
+    }
+
+    /// The original Given and optional When, without filling in missing properties.
+    pub fn input(&self) -> &Example {
+        &self.example
+    }
+}
+
+impl std::fmt::Debug for Scenario {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Scenario")
+            .field("at", &self.at)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
@@ -43,6 +64,7 @@ pub struct Workflow {
     views: Messages,
     origins: Names,
     enums: BTreeMap<String, Names>,
+    records: BTreeMap<String, (String, Fields)>,
     producers: BTreeMap<String, String>,
 }
 
@@ -283,6 +305,53 @@ impl Workflow {
         self.slices.values().map(|s| s.scenarios.len()).sum()
     }
 
+    fn require_revision(&self, approved_revision: &str) -> Result<(), String> {
+        if approved_revision != self.revision() {
+            return Err("workflow revision does not match approved fingerprint".into());
+        }
+        Ok(())
+    }
+
+    /// Select one nonempty slice in document order for a custom test adapter.
+    /// The caller supplies an independently pinned revision. This does not inspect
+    /// bindings, run any code, grant coverage or attest that the revision was approved.
+    pub fn scenarios(&self, slice: &str, approved_revision: &str) -> Result<&[Scenario], String> {
+        self.require_revision(approved_revision)?;
+        let cases = &self.slices.get(slice).ok_or("unknown slice")?.scenarios;
+        if cases.is_empty() {
+            return Err("slice has no behavioral scenarios".into());
+        }
+        Ok(cases)
+    }
+
+    fn add_type(&mut self, file: &str, name: &str, body: &Value) -> Result<(), String> {
+        let at = format!("{file}:types.{name}");
+        if PRIMITIVES.contains(&name)
+            || matches!(name, "dec" | "any" | "<nested>")
+            || name.ends_with('?')
+            || name.ends_with("[]")
+        {
+            return Err(format!("{at}: reserved type name {name}"));
+        }
+        if self.enums.contains_key(name) || self.records.contains_key(name) {
+            return Err(format!("{at}: duplicate type"));
+        }
+        if body.get("enum").is_some() {
+            let variants = list(body, "enum")?
+                .iter()
+                .map(|v| text(v).map(String::from))
+                .collect::<Result<Names, _>>()?;
+            if variants.is_empty() || body.as_object().is_some_and(|map| map.len() != 1) {
+                return Err(format!("{at}: empty or mixed enum"));
+            }
+            let _ = self.enums.insert(name.into(), variants);
+        } else {
+            let props = fields(body).map_err(|e| format!("{at}: {e}"))?;
+            let _ = self.records.insert(name.into(), (at, props));
+        }
+        Ok(())
+    }
+
     fn build(source: Source) -> Result<Self, String> {
         if source.documents[0].1["apiVersion"] != "teml.org/v-beta-001" {
             return Err("expected teml.org/v-beta-001".into());
@@ -293,6 +362,7 @@ impl Workflow {
             views: Messages::new(),
             origins: Names::new(),
             enums: BTreeMap::new(),
+            records: BTreeMap::new(),
             producers: BTreeMap::new(),
         };
         for (file, doc) in source.documents {
@@ -314,22 +384,7 @@ impl Workflow {
             }
             for entry in list(&doc, "types")? {
                 let (name, body) = named(entry)?;
-                if body.get("enum").is_some() {
-                    if PRIMITIVES.contains(&name)
-                        || matches!(name, "dec" | "<nested>")
-                        || name.ends_with('?')
-                        || name.ends_with("[]")
-                    {
-                        return Err(format!("{file}: reserved enum name {name}"));
-                    }
-                    let variants = list(body, "enum")?
-                        .iter()
-                        .map(|v| text(v).map(String::from))
-                        .collect::<Result<Names, _>>()?;
-                    if variants.is_empty() || model.enums.insert(name.into(), variants).is_some() {
-                        return Err(format!("{file}: empty or duplicate enum {name}"));
-                    }
-                }
+                model.add_type(file.as_str(), name, body)?;
             }
             for (name, props) in messages(&doc, "views")? {
                 if model.views.insert(name.clone(), props).is_some() {
