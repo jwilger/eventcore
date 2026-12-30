@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v1.0.1
 
 ## [Unreleased]
 
+## [3.0.0](https://github.com/jwilger/eventcore/compare/eventcore-sqlite-v2.2.0...eventcore-sqlite-v3.0.0) - 2026-12-30
+
+### Security and migration
+
+- **Breaking:** `eventcore_sqlite::rusqlite` moves from 0.32 to 0.44. Use the re-export or align direct dependencies so connection and error types agree. No database schema migration is required.
+- Address [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html) with patched bundled SQLite and SQLCipher. System-library builds still require a patched SQLite installation ([#48](https://github.com/jwilger/eventcore/pull/48)).
+
 ## [2.0.0](https://github.com/jwilger/eventcore/compare/eventcore-sqlite-v1.1.1...eventcore-sqlite-v2.0.0) - 2026-08-11
 
 ### Documentation

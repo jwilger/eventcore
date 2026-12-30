@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v1.0.1
 
 ## [Unreleased]
 
+## [3.0.0](https://github.com/jwilger/eventcore/compare/eventcore-types-v2.2.0...eventcore-types-v3.0.0) - 2026-12-30
+
+### Dependencies
+
+- Version bump for workspace lockstep with EventCore 3.0.0. No crate-specific source changes.
+
 ## [2.1.0](https://github.com/jwilger/eventcore/compare/eventcore-types-v2.0.1...eventcore-types-v2.1.0) - 2026-09-10
 
 ### Features

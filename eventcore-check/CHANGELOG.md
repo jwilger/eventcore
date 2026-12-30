@@ -1,0 +1,15 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [3.0.0](https://github.com/jwilger/eventcore/releases/tag/eventcore-check-v3.0.0) - 2026-12-30
+
+### First release
+
+- Check slice-local history and run application scenarios offline ([#46](https://github.com/jwilger/eventcore/pull/46)). Enable `experimental-check` for Rust tests or `experimental-teml` for TEML and the CLI. Neither feature is enabled by default.
+- Install the companion with `cargo install eventcore-check --version 3.0.0 --features experimental-teml --locked` ([#50](https://github.com/jwilger/eventcore/pull/50)).
