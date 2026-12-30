@@ -7,9 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [3.0.0](https://github.com/jwilger/eventcore/compare/eventcore-check-v2.2.0...eventcore-check-v3.0.0) - 2026-12-30
+## [3.0.0](https://github.com/jwilger/eventcore/releases/tag/eventcore-check-v3.0.0) - 2026-12-30
 
-### Features
+### First release
 
-- *(model)* check slice-local history and run optional TEML scenarios offline ([#46](https://github.com/jwilger/eventcore/pull/46))
-- *(check)* publish the offline companion with opt-in experimental APIs ([#50](https://github.com/jwilger/eventcore/pull/50))
+- Check slice-local history and run application scenarios offline ([#46](https://github.com/jwilger/eventcore/pull/46)). Enable `experimental-check` for Rust tests or `experimental-teml` for TEML and the CLI. Neither feature is enabled by default.
+- Install the companion with `cargo install eventcore-check --version 3.0.0 --features experimental-teml --locked` ([#50](https://github.com/jwilger/eventcore/pull/50)).

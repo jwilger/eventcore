@@ -9,9 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v1.0.1
 
 ## [3.0.0](https://github.com/jwilger/eventcore/compare/eventcore-v2.2.0...eventcore-v3.0.0) - 2026-12-30
 
-### Features
+### Experimental model checking
 
-- *(model)* check slice-local history and run optional TEML scenarios offline ([#46](https://github.com/jwilger/eventcore/pull/46))
+- Check temporal grounding and report incomplete assumptions in the opt-in graph checker. See the [migration notes](https://github.com/jwilger/eventcore/blob/eventcore-v3.0.0/docs/manual/05-advanced-topics/06-experimental-model-checking.md#upgrading-existing-experimental-models) for stricter checks ([#46](https://github.com/jwilger/eventcore/pull/46)).
+- The new `eventcore-check` scenario checker is a separate, optional companion, not a runtime dependency.
 
 ## [2.2.0](https://github.com/jwilger/eventcore/compare/eventcore-v2.1.0...eventcore-v2.2.0) - 2026-11-04
 

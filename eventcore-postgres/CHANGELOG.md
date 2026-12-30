@@ -9,9 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v1.0.1
 
 ## [3.0.0](https://github.com/jwilger/eventcore/compare/eventcore-postgres-v2.2.0...eventcore-postgres-v3.0.0) - 2026-12-30
 
-### Bug Fixes
+### Dependencies
 
-- *(sqlite)* [**breaking**] ship patched SQLite and SQLCipher for RUSTSEC-2026-0459 ([#48](https://github.com/jwilger/eventcore/pull/48))
+- Select codecs and migrations on the SQLx PostgreSQL driver to avoid resolving an incompatible SQLite library. The public PostgreSQL types remain on SQLx 0.8 ([#48](https://github.com/jwilger/eventcore/pull/48)).
 
 ## [2.2.0](https://github.com/jwilger/eventcore/compare/eventcore-postgres-v2.1.0...eventcore-postgres-v2.2.0) - 2026-11-04
 

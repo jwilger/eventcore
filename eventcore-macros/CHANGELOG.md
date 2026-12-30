@@ -9,9 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v1.0.1
 
 ## [3.0.0](https://github.com/jwilger/eventcore/compare/eventcore-macros-v2.2.0...eventcore-macros-v3.0.0) - 2026-12-30
 
-### Features
+### Experimental model checking
 
-- *(model)* check slice-local history and run optional TEML scenarios offline ([#46](https://github.com/jwilger/eventcore/pull/46))
+- Validate model markers and temporal sources more strictly. Only unqualified `copy` and `clone` select built-in mappings; qualified paths call the named function ([#46](https://github.com/jwilger/eventcore/pull/46)).
 
 ## [2.2.0](https://github.com/jwilger/eventcore/compare/eventcore-macros-v2.1.0...eventcore-macros-v2.2.0) - 2026-11-04
 
