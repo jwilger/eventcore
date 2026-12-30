@@ -5,7 +5,7 @@ pub use eventcore_types::{
     PersistedEventEnvelope, PersistedEventId, ProjectionSelection, ProjectionSelectionError,
     ProjectionSelectionId, ProjectionSource, ProjectionStreamFilter, ProjectorName,
 };
-pub use sqlx::{Postgres, Transaction};
+pub use sqlx_facade::{Postgres, Transaction};
 
 mod config;
 mod error;

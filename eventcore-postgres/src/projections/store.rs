@@ -1,8 +1,10 @@
 use std::num::NonZeroU64;
 
 use eventcore_types::{DeliveryPosition, DeliverySourceId, ProjectionSelectionId, ProjectorName};
-use sqlx::{
-    Acquire, Pool, Postgres, Row, Transaction, pool::PoolConnection, postgres::PgPoolOptions,
+use sqlx_facade::{
+    Acquire, Pool, Postgres, Row, Transaction,
+    pool::PoolConnection,
+    postgres::{PgPoolOptions, PgRow},
     query, query_scalar,
 };
 
@@ -218,9 +220,7 @@ impl ProjectionLeader {
     }
 }
 
-fn progress_from_row(
-    row: sqlx::postgres::PgRow,
-) -> Result<ProjectionProgress, TransactionalProjectionError> {
+fn progress_from_row(row: PgRow) -> Result<ProjectionProgress, TransactionalProjectionError> {
     let source_id: String = row.try_get("source_id").map_err(progress_error)?;
     let selection_id: String = row.try_get("selection_id").map_err(progress_error)?;
     let position: i64 = row.try_get("last_position").map_err(progress_error)?;

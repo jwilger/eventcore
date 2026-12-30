@@ -4,7 +4,7 @@ use std::future::Future;
 
 use eventcore_types::{AttemptNumber, DeliveryPosition, PersistedEventEnvelope, ProjectorName};
 use serde::de::DeserializeOwned;
-use sqlx::{Postgres, Transaction};
+use sqlx_facade::{Postgres, Transaction};
 
 use super::error::BoxedProjectionError;
 

@@ -7,8 +7,8 @@ use std::time::Duration;
 use eventcore_postgres::{PostgresCheckpointStore, PostgresEventStore};
 use eventcore_types::{CheckpointStore, StreamPosition};
 use sqlx::PgPool;
-use sqlx::migrate::MigrateError;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx_core::migrate::MigrateError;
 use uuid::Uuid;
 
 #[path = "common/fixture_lifecycle.rs"]

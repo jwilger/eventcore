@@ -6,7 +6,11 @@ use eventcore_types::{
     ProjectionStreamFilter, StreamId, StreamVersion,
 };
 use serde_json::value::RawValue;
-use sqlx::{Pool, Postgres, QueryBuilder, Row, postgres::PgPoolOptions, query_scalar};
+use sqlx_facade::{
+    Pool, Postgres, QueryBuilder, Row,
+    postgres::{PgPoolOptions, PgRow},
+    query_scalar,
+};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -181,7 +185,7 @@ impl ProjectionSource for PostgresProjectionSource {
 }
 
 fn envelope_from_row(
-    row: sqlx::postgres::PgRow,
+    row: PgRow,
     source_id: DeliverySourceId,
 ) -> Result<PersistedEventEnvelope, PostgresProjectionSourceError> {
     let position: i64 = row

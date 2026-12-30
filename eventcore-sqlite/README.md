@@ -19,6 +19,12 @@ actually need encrypted databases.
 > `encryption` feature. Under the default `bundled` feature (vanilla SQLite),
 > the key is **silently ignored** and the database is stored in **plaintext**.
 
+Both vendored builds include the SQLite 3.54.0 WAL fix for
+[RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html).
+If you link against a system library, ensure it is SQLite 3.54.0 or newer
+or has the equivalent vendor patch. Updating Cargo.lock cannot patch a
+system library.
+
 To link against a system-provided SQLite
 or to bring your own `rusqlite` features, disable default features:
 
@@ -38,7 +44,7 @@ eventcore-sqlite = { version = "1.0", default-features = false, features = ["enc
 ## Version compatibility with `rusqlite`
 
 `eventcore-sqlite` is built against a specific minor version of `rusqlite`
-(currently `0.32.x`). The crate re-exports `rusqlite` at its crate root so
+(currently `0.44.x`). The crate re-exports `rusqlite` at its crate root so
 consumers do not need to declare a separate dependency:
 
 ```rust
@@ -47,15 +53,11 @@ use eventcore_sqlite::rusqlite;
 let conn = rusqlite::Connection::open_in_memory()?;
 ```
 
-Prefer the re-export over a direct `rusqlite` dependency. Cargo unifies
-versions automatically when ranges overlap. If your declared range and
-`eventcore-sqlite`'s range do not overlap, Cargo will resolve two
-SemVer-incompatible copies of `rusqlite` (e.g. `0.31.x` and `0.32.x`) into
-the dependency graph rather than failing resolution; the mismatch then
-surfaces as a compile-time type error at the call site when you try to
-hand a `Connection` from one version to an API that expects the other.
-Using the re-export sidesteps the whole issue by guaranteeing you reference
-the same `rusqlite` `eventcore-sqlite` was built against.
+**Upgrading from `0.32.x`:** use the re-export above or update your direct
+`rusqlite` dependency to `0.44`. The connection and error types changed
+crate versions. Cargo also requires all crates linking `sqlite3` to agree
+on one `libsqlite3-sys` version. If resolution fails, check other SQLite
+drivers and disable unused database features (including SQLx defaults).
 
 ## Bring your own connection
 
