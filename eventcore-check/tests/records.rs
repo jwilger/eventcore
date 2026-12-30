@@ -1,6 +1,6 @@
 #![cfg(feature = "experimental-teml")]
 
-use eventcore_check::teml::Workflow;
+use eventcore_check::{Finding, teml::Workflow};
 
 const ROOT: &str = r"apiVersion: teml.org/v-beta-001
 systems: [Scheduler]
@@ -20,12 +20,46 @@ slices:
           then: [{Applied: {plan: {moves: [{key: A}]}}}]
 ";
 
+fn check_partial_plan(source: &str) -> Vec<Finding> {
+    let report = Workflow::parse(source).unwrap().design_report(false);
+    assert!(report.sources.is_empty(), "{:?}", report.sources);
+    let (questions, validation): (Vec<_>, Vec<_>) = report.findings.into_iter().partition(|f| {
+        f.at.ends_with("first placement") && f.message.starts_with("Applied.plan: no direct source")
+    });
+    assert_eq!(questions.len(), 1, "{questions:?} {validation:?}");
+    validation
+}
+
+#[test]
+fn a_direct_plan_candidate_requires_the_entire_nested_literal() {
+    // Given a Then that copies the whole plan, including both moves and the parent.
+    let plan = "{moves: [{key: A, mode: After}, {key: B, mode: Before, above: A}], parent: {moves: [], parent: null}}";
+    let apply = |output: &str| ROOT.replace("{moves: [{key: A}]}", output);
+    let report = Workflow::parse(&apply(plan)).unwrap().design_report(false);
+    assert_eq!(report.findings, []);
+    assert_eq!(report.sources.len(), 1);
+    assert!(
+        report.sources[0]
+            .message
+            .contains("Applied.plan: candidate in When Apply.plan")
+    );
+
+    // When only a nested value, array length or supplied property changes,
+    // Then the assertion is valid but the top-level plan has no direct source.
+    for output in [
+        plan.replace("above: A", "above: B"),
+        plan.replace(", {key: B, mode: Before, above: A}", ""),
+        plan.replace(", parent: null", ""),
+    ] {
+        assert_eq!(check_partial_plan(&apply(&output)), []);
+    }
+}
+
 #[test]
 fn a_named_record_is_not_an_unknown_type_or_an_unbounded_schema_expansion() {
     // Given a forward reference and finite instances of a recursive declaration,
     // When the setup is complete and the assertion partial, no fields are invented.
-    let check = |source: &str| Workflow::parse(source).unwrap().check();
-    assert_eq!(check(ROOT), []);
+    assert_eq!(check_partial_plan(ROOT), []);
     // Then a single wrong leaf is localized, even in a list or nested record.
     for (from, to, problem) in [
         (
@@ -69,7 +103,7 @@ fn a_named_record_is_not_an_unknown_type_or_an_unbounded_schema_expansion() {
             "Apply.plan.parent.moves: incompatible example type Placement[]",
         ),
     ] {
-        let issues = check(&ROOT.replace(from, to));
+        let issues = check_partial_plan(&ROOT.replace(from, to));
         assert_eq!(issues.len(), 1, "{issues:?}");
         assert!(issues[0].at.ends_with("first placement"));
         assert!(issues[0].message.contains(problem), "{issues:?}");
@@ -89,7 +123,7 @@ fn declaration_gaps_are_not_reported_as_bad_values() {
             "parent: 'Plan?'",
             &format!("parent: 'Plan?', estimate: '{ty}'"),
         );
-        let issues = Workflow::parse(&source).unwrap().check();
+        let issues = check_partial_plan(&source);
         assert_eq!(issues.len(), 1, "{issues:?}");
         assert!(issues[0].at.ends_with("types.Plan"));
         assert!(issues[0].message.contains(why));
@@ -123,7 +157,7 @@ fn a_profile_gap_does_not_mask_bad_primitive_values() {
         .replace("mode: Before", "mode: Before, active: 1, cost: true");
     // When one item has incorrect JSON types, report both bad fields there
     // in addition to the declaration-level lack of exact decimal support.
-    let issues = Workflow::parse(&source).unwrap().check();
+    let issues = check_partial_plan(&source);
     assert_eq!(issues.len(), 3, "{issues:?}");
     for message in [
         "outside the checking profile: cost: dec?",

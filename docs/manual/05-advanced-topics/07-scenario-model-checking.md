@@ -124,7 +124,7 @@ For a checkable workflow:
   every field was set. Even a listed property can be a lookup key.
 - For every asserted event property, look in **that scenario's** When and
   Given. The checker asks about a missing direct candidate: a supplied
-  property with the same name, declared type and null/non-null status in
+  property with the same name, declared type and example value in
   the command or a Given event of a grounded type. For example, if
   `EvidenceRecorded` asserts a revision not supplied to `RecordEvidence`,
   repeating that event in another Given cannot explain its origin. A
@@ -133,14 +133,13 @@ For a checkable workflow:
 - A view update is not data. For each assertion after a nonempty history,
   the checker looks for a direct candidate: a Given event of a grounded
   type that can touch that property and supplies it under the same name,
-  declared type and null/non-null status. `Deployed: {}` cannot supply a
+  declared type and example value. `Deployed: {}` cannot supply a
   timestamp just by listing `deployed_at` in a view update. An event
   restricted to updating `release` cannot supply that update either.
   Missing candidates raise a question, **not** a claim that a calculation
   is impossible. Names can change and totals can be calculated. Use
   examples to explain those cases and empty histories for initial values.
-  A candidate doesn't establish a copy, a matching value, or the authority
-  behind it. No field mappings are required.
+  A candidate doesn't establish a copy, identity or authority. No field mappings are required.
 - For an automation, look for each asserted command property in an input
   view **observed by that automation for the same Given**. The history
   comparison uses the entire parsed example, including event order. A raw
@@ -164,6 +163,56 @@ For a checkable workflow:
   it. Cover each declared output, rejection and allowed no-op. If identical
   inputs require contradictory results, ask which fact distinguishes them.
   If the distinction is time or identity, make it explicit in the example.
+
+## Read a source question
+
+To see the local evidence alongside the questions, run this from the checkout:
+
+```sh
+cargo run -q -p eventcore-check --features experimental-teml -- --sources eventcore-check/tests/fixtures/approval.teml.yaml
+```
+
+`--sources` adds candidate locations to stdout without changing the exit code
+or findings on stderr. Combine it with `--grouped` or `--exact-givens`.
+In Rust, use `workflow.design_report(false)` for `sources` and `findings`
+together, or pass `true` to add the exact history check. A candidate is a
+local witness, not proof that the value reached the decision. Check grounding,
+schema and authority questions separately, even for a listed candidate.
+`Given[0]` means the first listed event, not necessarily the first event read.
+Repeated outputs include their zero-based `Then` position.
+
+For example, suppose a view asserts `Card.author` and the event is
+`Saved: {tenant: north, actor: ada}`:
+
+- **Possible rename:** `author: ada` with compatible type suggests
+  `Given[0] Saved.actor`. Another match makes this ambiguous. Change one
+  input and ask whose name should appear. The checker shows at most three
+  alternatives. Equal literals can be coincidences, even for a unique match.
+- **Missing path:** if `Save` updates only `Card.tenant`, no supplied field
+  on that event can explain `Card.author` through this update. Check the
+  producer, the update selection, or an initial condition. Don't add an
+  edge just to silence an intentional isolation example.
+- **Insufficient evidence:** with `tenant: south` on the card, the actor
+  match is suspect. A different value on **any** shared property of the
+  input record and the When or output blocks that record as a direct source.
+  This catches wrong revisions, but legitimate edits can also cause conflicts.
+  If history is available but doesn't explain an assertion, ask what calculation
+  or missing request parameter distinguishes this case.
+- **Possible derivation or default:** for commands, give two examples with
+  identical history and vary just one supplied When property. Compare the
+  assertion at the same output position and event name. A change suggests
+  a dependency; no change suggests a default. Ask whether an unmodeled control
+  input could also explain it. The checker samples the first eight earlier
+  successes with nonempty outputs, using a separate 100,000-unit comparison
+  budget for hints. Order can affect which comparison you see. Exhausting
+  the sample or budget leaves the question open; it never establishes a source.
+
+These hints leave questions open. They require no mapping syntax. Keep each
+command's reconstructed state private: use actual applied history and negative
+controls to test which facts matter. See the [workshop comparison](../../scenarios/availability.md)
+for examples of where these distinctions work and where they still fail.
+
+## Follow history across slices
 
 The structural check follows **event names** from successful ordinary change
 examples with known triggers. Once all Given names for one such example have
@@ -346,6 +395,11 @@ for the selection and assertion API and `probe.rs` for real execution.
   the root directory. No nested or symlinked includes. Allow at most 64 files
   including the root, 1 MiB per file and 4 MiB total. The revision covers the
   original UTF-8 contents and include labels in declaration order.
+- The design pass caps findings at 500 plus an overflow notice and samples
+  up to 500 sources independently (`sources_truncated`). A shared comparison
+  budget limits fan-out and nested comparisons. Treat any limit finding as
+  incomplete analysis. Names and scenario labels appear in diagnostics; use
+  synthetic labels too.
 - Run only trusted bindings with synthetic data, no production credentials
   and no live integrations. Fresh in-memory stores and projector contexts
   do not sandbox Rust code. Constructors, selectors and projectors can still
