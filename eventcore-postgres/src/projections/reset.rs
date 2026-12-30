@@ -1,9 +1,10 @@
 use eventcore_types::{DeliverySourceId, ProjectionSelectionId, ProjectionSource, ProjectorName};
 
 use super::{
-    PostgresProjectionConfig, PostgresProjectionReset, PostgresProjectionStore, PostgresProjector,
-    ProjectionLeader, ProjectionResetAndReplayError, ProjectionResetError, ProjectionRunOutcome,
-    TransactionalProjectionError, runner::run_transactional_projection_with_leader,
+    Postgres, PostgresProjectionConfig, PostgresProjectionReset, PostgresProjectionStore,
+    PostgresProjector, ProjectionLeader, ProjectionResetAndReplayError, ProjectionResetError,
+    ProjectionRunOutcome, Transaction, TransactionalProjectionError,
+    runner::run_transactional_projection_with_leader,
 };
 
 /// Reinitializes a projection and deletes matching progress under named leadership.
@@ -139,7 +140,7 @@ where
 }
 
 async fn rollback_preserving_reset_error(
-    transaction: sqlx::Transaction<'_, sqlx::Postgres>,
+    transaction: Transaction<'_, Postgres>,
     error: ProjectionResetError,
 ) -> ProjectionResetError {
     match transaction.rollback().await {

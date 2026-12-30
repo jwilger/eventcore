@@ -31,6 +31,12 @@
 //! # }
 //! ```
 
+// The migration macro expands to absolute `::sqlx::migrate` paths. Point
+// those at the same SQLx core without enabling the facade's cross-driver
+// migration feature (which resolves a conflicting SQLite library).
+extern crate sqlx as sqlx_facade;
+extern crate sqlx_core as sqlx;
+
 use std::{collections::HashMap, time::Duration};
 
 use eventcore_types::{
@@ -44,10 +50,14 @@ use nutype::nutype;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sqlx::types::Json;
-use sqlx::{Pool, Postgres, QueryBuilder, Row, postgres::PgPoolOptions, query};
+use sqlx_facade::{
+    Pool, Postgres, QueryBuilder, Row, Transaction, postgres::PgPoolOptions, query, query_scalar,
+};
 use thiserror::Error;
 use tracing::{error, info, instrument, warn};
 use uuid::Uuid;
+
+static MIGRATOR: sqlx::migrate::Migrator = sqlx_macros::migrate!("./migrations");
 
 pub mod projections;
 pub use projections::{
@@ -198,10 +208,10 @@ impl PostgresEventStore {
     /// Returns the SQLx migration error if acquiring a connection, validating the
     /// migration history, or applying a migration fails.
     pub async fn try_migrate(&self) -> Result<(), sqlx::migrate::MigrateError> {
-        sqlx::migrate!("./migrations").run(&self.pool).await
+        MIGRATOR.run(&self.pool).await
     }
 
-    /// Apply the bundled schema migrations via `sqlx::migrate!("./migrations")`.
+    /// Apply the bundled schema migrations via SQLx.
     ///
     /// This creates the tables EventCore requires, including the
     /// `eventcore_subscription_versions` table used by [`PostgresCheckpointStore`].
@@ -527,7 +537,7 @@ impl CheckpointStore for PostgresEventStore {
 /// commits. The existing trigger remains responsible for gap-free version
 /// assignment within each emitted stream.
 async fn validate_expected_versions(
-    tx: &mut sqlx::Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, Postgres>,
     expected_versions: &HashMap<StreamId, StreamVersion>,
 ) -> Result<(), EventStoreError> {
     let mut expected_streams: Vec<_> = expected_versions.iter().collect();
@@ -542,7 +552,7 @@ async fn validate_expected_versions(
     }
 
     for (stream_id, expected_version) in expected_streams {
-        let current_version: i64 = sqlx::query_scalar(
+        let current_version: i64 = query_scalar(
             "SELECT COALESCE(MAX(stream_version), 0) FROM eventcore_events WHERE stream_id = $1",
         )
         .bind(stream_id.as_ref())
@@ -841,12 +851,9 @@ impl PostgresCheckpointStore {
             .map_err(PostgresCheckpointError::ConnectionFailed)?;
 
         // Run migrations to ensure table exists
-        sqlx::migrate!("./migrations")
-            .run(&pool)
-            .await
-            .map_err(|e| {
-                PostgresCheckpointError::DatabaseError(sqlx::Error::Migrate(Box::new(e)))
-            })?;
+        MIGRATOR.run(&pool).await.map_err(|e| {
+            PostgresCheckpointError::DatabaseError(sqlx::Error::Migrate(Box::new(e)))
+        })?;
 
         Ok(Self { pool })
     }

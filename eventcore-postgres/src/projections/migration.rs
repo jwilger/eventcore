@@ -1,4 +1,4 @@
-use sqlx::{Pool, Postgres, query, query_scalar, raw_sql};
+use sqlx_facade::{Pool, Postgres, query, query_scalar, raw_sql};
 
 const PROJECTION_MIGRATION_LOCK: i64 = 3_720_066_808_599_939_109;
 

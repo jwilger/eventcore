@@ -10,6 +10,18 @@ use eventcore_sqlite::{SqliteCheckpointStore, SqliteEventStore};
 use eventcore_types::{CheckpointStore, StreamPosition};
 use uuid::Uuid;
 
+// SQLCipher embeds its own SQLite. Check the linked engine, not just the
+// version of libsqlite3-sys in Cargo.lock (RUSTSEC-2026-0459).
+#[cfg(any(feature = "bundled", feature = "encryption"))]
+#[test]
+fn bundled_engine_includes_the_sqlite_wal_fix() {
+    assert!(
+        rusqlite::version_number() >= 3_054_000,
+        "expected SQLite >= 3.54.0, linked {}",
+        rusqlite::version(),
+    );
+}
+
 #[tokio::test]
 async fn event_store_accepts_externally_constructed_connection() {
     // Given: a connection constructed by the consumer using the re-exported

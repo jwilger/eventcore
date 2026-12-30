@@ -6,9 +6,9 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use super::{
-    AfterCommit, PostgresProjectionConfig, PostgresProjectionMode, PostgresProjectionStore,
-    PostgresProjector, ProjectionFailureContext, ProjectionFailureDecision, ProjectionLeader,
-    TransactionalProjectionError,
+    AfterCommit, Postgres, PostgresProjectionConfig, PostgresProjectionMode,
+    PostgresProjectionStore, PostgresProjector, ProjectionFailureContext,
+    ProjectionFailureDecision, ProjectionLeader, Transaction, TransactionalProjectionError,
 };
 
 enum EnvelopeResult {
@@ -409,7 +409,7 @@ where
 }
 
 async fn rollback_preserving_error(
-    transaction: sqlx::Transaction<'_, sqlx::Postgres>,
+    transaction: Transaction<'_, Postgres>,
     error: TransactionalProjectionError,
 ) -> TransactionalProjectionError {
     match transaction.rollback().await {
@@ -425,7 +425,7 @@ fn leadership_lost(source: sqlx::Error) -> TransactionalProjectionError {
 }
 
 async fn position_is_pending<S>(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    transaction: &mut Transaction<'_, Postgres>,
     projector_name: &eventcore_types::ProjectorName,
     source: &S,
     config: &PostgresProjectionConfig,
