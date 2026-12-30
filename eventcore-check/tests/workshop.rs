@@ -75,6 +75,56 @@ fn cli_separates_clean_findings_and_usage_failures() {
 }
 
 #[test]
+fn grouped_questions_preserve_every_location_and_the_exit_code() {
+    // Given two scenarios with the same workshop question, even a label that looks
+    // like another location must not change how diagnostics are grouped.
+    let file = std::env::temp_dir().join(format!("ec-grouped-{}.yaml", std::process::id()));
+    let source = READINGS
+        .replace(
+            "then: [{ Recorded: { value: 3 } }]",
+            "then: [{ Recorded: { value: 3, change: 3 } }]",
+        )
+        .replace("change: int", "change: int, baseline: int")
+        .replace("change: 2", "change: 2, baseline: 0")
+        .replace(
+            "then: [{ Recorded: { value: 3, change: 3",
+            "then: [{ Recorded: { value: 3, change: 3, baseline: 0",
+        )
+        .replace("first reading", "first reading.specs[3]");
+    fs::write(&file, source).unwrap();
+    let run = |flags: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_eventcore-check"))
+            .args(flags)
+            .arg(&file)
+            .output()
+            .unwrap()
+    };
+    // When switching between raw and grouped output,
+    let raw = run(&[]);
+    let grouped = run(&["--grouped"]);
+    let exact = run(&["--exact-givens", "--grouped"]);
+    fs::remove_file(file).unwrap();
+    // Then report one copy of each question with all occurrences still visible.
+    let question = "Recorded.baseline: no direct source";
+    assert_eq!(raw.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(raw.stderr)
+            .unwrap()
+            .matches(question)
+            .count(),
+        2
+    );
+    for result in [grouped, exact] {
+        assert_eq!(result.status, raw.status);
+        let text = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(text.matches(question).count(), 1);
+        assert!(text.contains(".specs[0] next reading"));
+        assert!(text.contains(".specs[1] first reading.specs[3]"));
+        assert!(text.contains("partial setup"));
+    }
+}
+
+#[test]
 fn concrete_witnesses_cannot_borrow_a_seed_from_another_revision() {
     // Given two correlated histories, only rev-1 has an independent first fact.
     let yaml = include_str!("fixtures/approval.teml.yaml");

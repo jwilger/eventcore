@@ -1,13 +1,22 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitCode;
 
 use eventcore_check::teml::Workflow;
 
 fn main() -> ExitCode {
-    let mut args = std::env::args_os().skip(1).peekable();
-    let exact = args.next_if(|arg| arg == "--exact-givens").is_some();
-    let (Some(path), None) = (args.next(), args.next()) else {
-        eprintln!("usage: eventcore-check [--exact-givens] ROOT.teml.yaml");
+    let mut args = std::env::args_os().skip(1);
+    let mut exact = false;
+    let mut grouped = false;
+    let path = loop {
+        match args.next() {
+            Some(arg) if arg == "--exact-givens" => exact = true,
+            Some(arg) if arg == "--grouped" => grouped = true,
+            other => break other,
+        }
+    };
+    let (Some(path), None) = (path, args.next()) else {
+        eprintln!("usage: eventcore-check [--exact-givens] [--grouped] ROOT.teml.yaml");
         return ExitCode::from(2);
     };
     let model = match Workflow::load(Path::new(&path)) {
@@ -27,8 +36,24 @@ fn main() -> ExitCode {
     } else {
         model.check()
     };
-    for issue in &findings {
-        eprintln!("{:?}: {:?}", issue.at, issue.message);
+    if grouped {
+        // Group only identical text. Locations are untrusted display labels,
+        // not identifiers: never split them or discard repeated occurrences.
+        let mut questions = BTreeMap::<_, Vec<_>>::new();
+        for issue in &findings {
+            questions.entry(&issue.message).or_default().push(&issue.at);
+        }
+        println!("{} distinct messages", questions.len());
+        for (message, locations) in questions {
+            eprintln!("{message:?} ({} occurrences)", locations.len());
+            for location in locations {
+                eprintln!("  {location:?}");
+            }
+        }
+    } else {
+        for issue in &findings {
+            eprintln!("{:?}: {:?}", issue.at, issue.message);
+        }
     }
     println!(
         "{} findings in structural scenario checks; subject identity, joint reachability, undocumented inputs and business rules are not proved",

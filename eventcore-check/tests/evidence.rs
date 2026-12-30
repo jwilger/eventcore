@@ -261,7 +261,7 @@ fn enum_names_cannot_shadow_type_syntax() {
         let source = format!("{APPROVAL}types: [{{'{name}': {{enum: [Open, Closed]}}}}]");
         let error = Workflow::parse(&source).unwrap_err();
         assert!(
-            error.contains(&format!("reserved enum name {name}")),
+            error.contains(&format!("reserved type name {name}")),
             "{error}"
         );
     }
@@ -271,7 +271,7 @@ fn enum_names_cannot_shadow_type_syntax() {
     assert!(messages(&source).is_empty());
     assert!(
         messages(&source.replace("[rev-1, rev-2]", "[rev-1]"))[0]
-            .contains("incompatible or unsupported example type Revision")
+            .contains("incompatible example type Revision")
     );
 }
 
@@ -547,7 +547,7 @@ fn unknown_schema_types_are_previewed_even_without_example_values() {
     // Given six unresolved optional fields and a supported revision.
     let source = APPROVAL.replace("RecordEvidence: {change: s, revision: s}",
         "RecordEvidence: {change: s, revision: s, a: 'A?', b: 'B?', c: 'C?', d: 'D?', e: 'E?', f: 'F?'}");
-    let preview = "RecordEvidence: unresolved types or outside the checking profile: a: A?, b: B?, c: C?, d: D?, e: E?, f: F?";
+    let preview = "RecordEvidence: unresolved types: a: A?, b: B?, c: C?, d: D?, e: E?, f: F?";
     assert_eq!(messages(&source), [preview]);
     // Then a seventh field is indicated, not silently dropped or printed in full.
     let wider = source.replace("f: 'F?'", "f: 'F?', g: 'G?'");
