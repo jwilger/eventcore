@@ -1,0 +1,48 @@
+---
+apiVersion: teml.org/v-beta-001
+metadata:
+  name: Revision approval
+systems:
+  - BuildServer:
+      description: Reports successful checks for a revision.
+  - ReviewService:
+      description: Requests approval of a reviewed revision.
+aggs:
+  - Change: {change: s, revision: s}
+slices:
+  - RecordEvidence:
+      agg: Change
+      trigger: {system: BuildServer}
+      command:
+        RecordEvidence: {change: s, revision: s}
+      events:
+        - EvidenceRecorded: {change: s, revision: s}
+      specs:
+        - name: record passing checks
+          given: []
+          when:
+            RecordEvidence: {change: change-1, revision: rev-1}
+          then:
+            - EvidenceRecorded: {change: change-1, revision: rev-1}
+  - ApproveRevision:
+      agg: Change
+      trigger: {system: ReviewService}
+      command:
+        ApproveRevision: {change: s, revision: s}
+      events:
+        - RevisionApproved: {change: s, revision: s}
+      specs:
+        - name: approve the checked revision
+          given:
+            - EvidenceRecorded: {change: change-1, revision: rev-1}
+          when:
+            ApproveRevision: {change: change-1, revision: rev-1}
+          then:
+            - RevisionApproved: {change: change-1, revision: rev-1}
+        - name: evidence for an earlier revision does not count
+          given:
+            - EvidenceRecorded: {change: change-1, revision: rev-1}
+          when:
+            ApproveRevision: {change: change-1, revision: rev-2}
+          then:
+            - error: MissingEvidence

@@ -94,12 +94,18 @@ execute(&store, command, RetryPolicy::new()).await?;
 
 ## Experimental model checking
 
-EventCore 1.1 introduces an opt-in experiment for runtime-coupled Event
-Modeling checks. Experimental APIs are distributed in standard EventCore
-releases but remain outside the stable API contract while their clearly named
-feature flags retain the `experimental-` prefix. Enable `experimental-modeling`
-to use typed modeled builders and `experimental-model-check` in test targets to
-validate executable field provenance:
+To check workshop scenarios or inspect real commands and projectors, try the
+unpublished [scenario checking tool](docs/manual/05-advanced-topics/07-scenario-model-checking.md)
+from a workspace checkout. TEML is optional. For a design-only check:
+
+```sh
+cargo run -p eventcore-check --features teml -- eventcore-check/tests/fixtures/approval.teml.yaml
+```
+
+Separately, released EventCore crates offer `experimental-modeling` for typed
+builders and `experimental-model-check` for structural checks of registered
+field recipes. A passing graph does not mean the application used those
+recipes. Neither experiment is part of the stable API contract.
 
 ```toml
 [dev-dependencies]
@@ -183,7 +189,7 @@ eventcore-examples/     # Integration test examples
 | `postgres`                 | No      | Re-exports `PostgresEventStore` from `eventcore-postgres`          |
 | `sqlite`                   | No      | Re-exports `SqliteEventStore` from `eventcore-sqlite`              |
 | `experimental-modeling`    | No      | Adds the experimental runtime modeled lane                         |
-| `experimental-model-check` | No      | Adds test-time registration and information-completeness checking  |
+| `experimental-model-check` | No      | Adds field recipe registration and structural graph checks         |
 
 ```toml
 # Default (includes macros)

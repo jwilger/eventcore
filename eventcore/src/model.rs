@@ -495,7 +495,10 @@ pub trait ModelView {
     fn render(&self, model: &Modeled<Self::ReadModel>) -> Modeled<Self::Output>;
 }
 
-/// Options controlling an information-completeness check.
+#[cfg(feature = "experimental-model-check")]
+mod graph;
+
+/// Options controlling a structural check of declared field dependencies.
 #[cfg(feature = "experimental-model-check")]
 #[derive(Debug, Clone, Default)]
 pub struct CheckOptions {
@@ -520,13 +523,16 @@ impl CheckOptions {
     }
 }
 
-/// Final status of a model check.
+/// Structural evidence about the supplied field descriptors only.
+///
+/// Neither status proves whole-owner construction, coverage of the application,
+/// runtime use of a mapping, or correctness of its implementation.
 #[cfg(feature = "experimental-model-check")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckStatus {
-    /// All required modeled fields have a complete executable provenance path.
+    /// The declared field graph passed without assumption boundaries.
     Verified,
-    /// The model is complete only through an accepted explicit assumption.
+    /// The graph passed with at least one explicitly permitted boundary.
     Assumed,
 }
 
@@ -578,7 +584,7 @@ impl std::fmt::Display for CheckDiagnostic {
 #[cfg(feature = "experimental-model-check")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckReport {
-    /// Verification status.
+    /// Structural status of the supplied descriptors.
     pub status: CheckStatus,
     /// Non-fatal diagnostics sorted by code and subject.
     pub warnings: Vec<CheckDiagnostic>,
@@ -602,14 +608,13 @@ impl CheckError {
     }
 }
 
-/// Runs strict information-completeness checking for all linked modeled
-/// descriptors.
+/// Checks all linked field descriptors strictly. See [`CheckStatus`] for scope.
 #[cfg(feature = "experimental-model-check")]
 pub fn check() -> Result<CheckReport, CheckError> {
     check_with(CheckOptions::default())
 }
 
-/// Runs information-completeness checking with explicit options.
+/// Checks linked field descriptors with explicit assumption permissions.
 #[cfg(feature = "experimental-model-check")]
 pub fn check_with(options: CheckOptions) -> Result<CheckReport, CheckError> {
     check_references(inventory::iter::<Descriptor>.into_iter().collect(), options)
@@ -617,9 +622,11 @@ pub fn check_with(options: CheckOptions) -> Result<CheckReport, CheckError> {
 
 /// Checks an explicit descriptor set without using the linked-program registry.
 ///
-/// This is useful for benchmark and checker-unit fixtures. Applications should
-/// normally use [`check`] so registration continues to come from executable
-/// modeled derives and mappings.
+/// Each non-root needs a mapping or permitted assumption. Every mapping is
+/// checked, including updates to roots and assumed fields. Same-step edges
+/// must be acyclic. Each `previous` source must be reachable from roots or
+/// permitted assumptions through recipes using only same-step inputs.
+/// See [`CheckStatus`] for the limits of this evidence.
 #[cfg(feature = "experimental-model-check")]
 pub fn check_descriptors(
     descriptors: &[Descriptor],
@@ -633,7 +640,7 @@ fn check_references(
     mut descriptors: Vec<&Descriptor>,
     options: CheckOptions,
 ) -> Result<CheckReport, CheckError> {
-    descriptors.sort_by_key(|descriptor| descriptor.stable_id());
+    descriptors.sort_by_key(|descriptor| (descriptor.stable_id(), descriptor.location()));
 
     if descriptors.is_empty() {
         return Err(CheckError {
@@ -654,6 +661,15 @@ fn check_references(
     let mut identifiers = BTreeSet::new();
 
     for descriptor in descriptors {
+        if let Some(reason) = graph::invalid_descriptor(descriptor) {
+            errors.push(diagnostic_at(
+                "ECM009",
+                descriptor.stable_id(),
+                reason,
+                "correct the malformed field, mapping or assumption declaration",
+                descriptor.location(),
+            ));
+        }
         if !identifiers.insert(descriptor.stable_id()) {
             errors.push(diagnostic_at(
                 "ECM002",
@@ -676,6 +692,14 @@ fn check_references(
         }
     }
 
+    // Do not evaluate an ambiguous graph or pair sources with an invalid mask.
+    if !errors.is_empty() {
+        sort_diagnostics(&mut errors);
+        return Err(CheckError {
+            diagnostics: errors,
+        });
+    }
+
     for (target, descriptors) in mappings.iter().chain(&assumptions) {
         if fields.contains_key(target) {
             continue;
@@ -691,25 +715,12 @@ fn check_references(
         }
     }
 
-    let graph = CheckerGraph {
-        fields: &fields,
-        mappings: &mappings,
-        assumptions: &assumptions,
-        options: &options,
-    };
-    let mut evaluation = CheckerEvaluation {
-        errors,
-        ..CheckerEvaluation::default()
-    };
-    for (field, descriptor) in &fields {
-        if let DescriptorKind::Field { root, .. } = descriptor.kind
-            && root
-        {
-            let _ = evaluation.memo.insert((*field).to_owned(), true);
-            continue;
-        }
-        evaluation.visiting.clear();
-        let _ = is_complete(field, &graph, &mut evaluation);
+    graph::validate(&fields, &mappings, &assumptions, &options, &mut errors);
+    if !errors.is_empty() {
+        sort_diagnostics(&mut errors);
+        return Err(CheckError {
+            diagnostics: errors,
+        });
     }
 
     let consumed_fields: BTreeSet<&str> = mappings
@@ -757,207 +768,14 @@ fn check_references(
         ));
     }
 
-    sort_diagnostics(&mut evaluation.errors);
     sort_diagnostics(&mut warnings);
-    if evaluation.errors.is_empty() {
-        Ok(CheckReport {
-            status: if evaluation.used_assumption {
-                CheckStatus::Assumed
-            } else {
-                CheckStatus::Verified
-            },
-            warnings,
-        })
-    } else {
-        Err(CheckError {
-            diagnostics: evaluation.errors,
-        })
-    }
-}
-
-#[cfg(feature = "experimental-model-check")]
-struct CheckerGraph<'a> {
-    fields: &'a BTreeMap<&'a str, &'a Descriptor>,
-    mappings: &'a BTreeMap<&'a str, Vec<&'a Descriptor>>,
-    assumptions: &'a BTreeMap<&'a str, Vec<&'a Descriptor>>,
-    options: &'a CheckOptions,
-}
-
-#[cfg(feature = "experimental-model-check")]
-#[derive(Default)]
-struct CheckerEvaluation {
-    used_assumption: bool,
-    memo: BTreeMap<String, bool>,
-    visiting: BTreeSet<String>,
-    errors: Vec<CheckDiagnostic>,
-    path: Vec<String>,
-}
-
-#[cfg(feature = "experimental-model-check")]
-fn is_complete(field: &str, graph: &CheckerGraph<'_>, evaluation: &mut CheckerEvaluation) -> bool {
-    let CheckerGraph {
-        fields,
-        mappings,
-        assumptions,
-        options,
-    } = graph;
-    if let Some(result) = evaluation.memo.get(field) {
-        return *result;
-    }
-    if let Some(descriptor) = fields.get(field)
-        && let DescriptorKind::Field { root, .. } = descriptor.kind
-        && root
-    {
-        let _ = evaluation.memo.insert(field.to_owned(), true);
-        return true;
-    }
-    if !evaluation.visiting.insert(field.to_owned()) {
-        let mut trace = evaluation.path.clone();
-        trace.push(field.to_owned());
-        evaluation.errors.push(diagnostic_with_trace(
-            "ECM006",
-            field,
-            "ordinary provenance cycle has no explicit temporal seed",
-            "use `previous(...)` with a modeled default/absence seed",
-            trace,
-        ));
-        let _ = evaluation.memo.insert(field.to_owned(), false);
-        return false;
-    }
-    evaluation.path.push(field.to_owned());
-
-    if let Some(boundaries) = assumptions.get(field) {
-        let accepted = boundaries.iter().find_map(|boundary| {
-            let DescriptorKind::Assumption { name, .. } = boundary.kind else {
-                return None;
-            };
-            (options.allow_all_assumptions || options.allowed_assumptions.contains(name))
-                .then_some(name)
-        });
-        if accepted.is_some() {
-            evaluation.used_assumption = true;
-            let _ = evaluation.visiting.remove(field);
-            let _ = evaluation.memo.insert(field.to_owned(), true);
-            let _ = evaluation.path.pop();
-            return true;
-        }
-        for boundary in boundaries {
-            let DescriptorKind::Assumption { name, .. } = boundary.kind else {
-                continue;
-            };
-            evaluation.errors.push(diagnostic(
-                "ECM008",
-                name,
-                format!("assumption boundary for `{field}` is not enabled"),
-                format!("use `CheckOptions::default().allow_assumption(\"{name}\")` or replace it with an executable mapping"),
-            ));
-        }
-        let _ = evaluation.visiting.remove(field);
-        let _ = evaluation.memo.insert(field.to_owned(), false);
-        let _ = evaluation.path.pop();
-        return false;
-    }
-
-    let Some(recipes) = mappings.get(field) else {
-        let location = fields
-            .get(field)
-            .map_or("<unknown>", |descriptor| descriptor.location());
-        evaluation.errors.push(diagnostic_with_trace_at(
-            "ECM003",
-            field,
-            "non-root modeled field has no executable producer",
-            "add a mapping, default, absence, or explicit origin",
-            evaluation.path.clone(),
-            location,
-        ));
-        let _ = evaluation.visiting.remove(field);
-        let _ = evaluation.memo.insert(field.to_owned(), false);
-        let _ = evaluation.path.pop();
-        return false;
-    };
-
-    let mut complete = true;
-    for recipe in recipes {
-        let DescriptorKind::Mapping {
-            name,
-            sources,
-            temporal_sources,
-            ..
-        } = recipe.kind
-        else {
-            continue;
-        };
-        for (source, temporal) in sources.iter().zip(temporal_sources.iter()) {
-            if !fields.contains_key(source) {
-                let mut trace = evaluation.path.clone();
-                trace.push((*source).to_owned());
-                evaluation.errors.push(diagnostic_with_trace_at(
-                    "ECM004",
-                    name,
-                    format!("mapping source `{source}` is not a modeled field"),
-                    "derive a modeled component for the source owner or correct the mapping path",
-                    trace,
-                    recipe.location(),
-                ));
-                complete = false;
-                continue;
-            }
-            if evaluation.visiting.contains(*source) && !temporal {
-                evaluation.errors.push(diagnostic(
-                    "ECM006",
-                    name,
-                    format!("mapping closes an ordinary cycle through `{source}`"),
-                    "mark the carried state input as `previous(...)` and provide a default seed",
-                ));
-                complete = false;
-                continue;
-            }
-            if evaluation.visiting.contains(*source) {
-                if !has_non_temporal_seed(source, fields, mappings) {
-                    evaluation.errors.push(diagnostic(
-                        "ECM007",
-                        name,
-                        format!("temporal source `{source}` has no non-temporal seed"),
-                        "add a default, absence, origin, or non-temporal mapping for the carried field",
-                    ));
-                    complete = false;
-                }
-                continue;
-            }
-            if !is_complete(source, graph, evaluation) {
-                complete = false;
-            }
-        }
-    }
-    let _ = evaluation.visiting.remove(field);
-    let _ = evaluation.memo.insert(field.to_owned(), complete);
-    let _ = evaluation.path.pop();
-    complete
-}
-
-#[cfg(feature = "experimental-model-check")]
-fn has_non_temporal_seed(
-    field: &str,
-    fields: &BTreeMap<&str, &Descriptor>,
-    mappings: &BTreeMap<&str, Vec<&Descriptor>>,
-) -> bool {
-    if let Some(descriptor) = fields.get(field)
-        && let DescriptorKind::Field { root, .. } = descriptor.kind
-        && root
-    {
-        return true;
-    }
-
-    mappings.get(field).is_some_and(|recipes| {
-        recipes.iter().any(|recipe| {
-            matches!(
-                recipe.kind,
-                DescriptorKind::Mapping {
-                    temporal_sources,
-                    ..
-                } if temporal_sources.iter().all(|temporal| !temporal)
-            )
-        })
+    Ok(CheckReport {
+        status: if assumptions.is_empty() {
+            CheckStatus::Verified
+        } else {
+            CheckStatus::Assumed
+        },
+        warnings,
     })
 }
 
@@ -997,24 +815,6 @@ fn diagnostic_at(
 }
 
 #[cfg(feature = "experimental-model-check")]
-fn diagnostic_with_trace(
-    code: &'static str,
-    subject: impl Into<String>,
-    message: impl Into<String>,
-    help: impl Into<String>,
-    trace: Vec<String>,
-) -> CheckDiagnostic {
-    CheckDiagnostic {
-        code,
-        subject: subject.into(),
-        message: message.into(),
-        help: help.into(),
-        trace,
-        location: None,
-    }
-}
-
-#[cfg(feature = "experimental-model-check")]
 fn diagnostic_with_trace_at(
     code: &'static str,
     subject: impl Into<String>,
@@ -1039,6 +839,7 @@ fn sort_diagnostics(diagnostics: &mut [CheckDiagnostic]) {
         left.code
             .cmp(right.code)
             .then_with(|| left.subject.cmp(&right.subject))
+            .then_with(|| left.message.cmp(&right.message))
     });
 }
 

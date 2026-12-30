@@ -43,11 +43,8 @@ fn command_macro_multi_stream_should_compile() {
     t.pass("tests/ui/multi_stream_pass.rs");
 }
 
-#[test]
-fn modeled_input_requires_an_explicit_origin_for_raw_values() {
-    let t = TestCases::new();
-    t.compile_fail("tests/ui/modeled_input_without_origin.rs");
-}
+// The raw ModelInput setter is exercised by paired compile/pass and
+// compile_fail doctests on the derive: rustc's secondary spans vary by version.
 
 #[test]
 fn modeled_events_allow_unit_and_single_payload_variants() {
@@ -62,9 +59,22 @@ fn modeled_events_reject_multi_field_tuple_variants() {
 }
 
 #[test]
+fn modeled_input_can_share_stream_fields_with_command() {
+    let t = TestCases::new();
+    t.pass("tests/ui/modeled_command_input_pass.rs");
+}
+
+#[test]
 fn modeled_semantic_streams_and_mappings_compile() {
     let t = TestCases::new();
     t.pass("tests/ui/modeled_semantic_streams_pass.rs");
+}
+
+#[test]
+fn modeled_mapping_rejects_invalid_temporal_references() {
+    let t = TestCases::new();
+    t.compile_fail("tests/ui/modeled_temporal_target.rs");
+    t.compile_fail("tests/ui/modeled_nested_previous.rs");
 }
 
 #[test]
@@ -107,6 +117,12 @@ fn modeled_fallible_mapping_compiles() {
 fn modeled_mapping_rejects_an_incompatible_transform_signature() {
     let t = TestCases::new();
     t.compile_fail("tests/ui/modeled_wrong_transform_signature.rs");
+}
+
+#[test]
+fn modeled_components_reject_invalid_markers() {
+    let t = TestCases::new();
+    t.compile_fail("tests/ui/modeled_invalid_markers.rs");
 }
 
 #[test]

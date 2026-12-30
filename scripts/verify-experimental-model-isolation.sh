@@ -4,18 +4,35 @@ set -euo pipefail
 # The checker dependency is deliberately absent from normal and runtime-only
 # builds. Cargo.lock may still mention it; this verifies the resolved normal
 # dependency graph instead of treating the lockfile as a deployed artifact.
-if cargo tree -p eventcore --no-default-features -e normal | grep --extended-regexp --quiet 'inventory v'; then
+tree=$(cargo tree -p eventcore --no-default-features -e normal)
+if grep -q 'inventory v' <<< "$tree"; then
   echo "inventory leaked into the feature-disabled eventcore dependency graph" >&2
   exit 1
 fi
 
-if cargo tree -p eventcore --features experimental-modeling -e normal | grep --extended-regexp --quiet 'inventory v'; then
+tree=$(cargo tree -p eventcore --features experimental-modeling -e normal)
+if grep -q 'inventory v' <<< "$tree"; then
   echo "inventory leaked into the runtime-only modeled dependency graph" >&2
   exit 1
 fi
 
-if ! cargo tree -p eventcore --features experimental-model-check -e normal | grep --extended-regexp --quiet 'inventory v'; then
+tree=$(cargo tree -p eventcore --features experimental-model-check -e normal)
+if ! grep -q 'inventory v' <<< "$tree"; then
   echo "inventory is missing from the checker-enabled dependency graph" >&2
+  exit 1
+fi
+
+# The companion is a development tool, not a runtime feature. Even its own
+# application probes must work without the optional TEML reader.
+tree=$(cargo tree -p eventcore --all-features -e normal)
+if grep -Eq '(eventcore-check|serde-saphyr) v' <<< "$tree"; then
+  echo "offline scenario checking leaked into the eventcore runtime" >&2
+  exit 1
+fi
+
+tree=$(cargo tree -p eventcore-check -e normal)
+if grep -q 'serde-saphyr v' <<< "$tree"; then
+  echo "TEML parsing leaked into the default application checker" >&2
   exit 1
 fi
 
@@ -30,10 +47,11 @@ assert_artifact_marker() {
   local marker=$1
   local expected=$2
   local description=$3
-  local artifact
-  artifact=$(find "$isolation_target/release/deps" -name 'libeventcore-*.rlib' -print -quit)
+  # Cargo may place intermediates in a separate build directory. Inspect
+  # the final --lib output, not the internal release/deps layout.
+  local artifact="$isolation_target/release/libeventcore.rlib"
 
-  if [ -z "$artifact" ]; then
+  if [ ! -f "$artifact" ]; then
     echo "eventcore release artifact was not produced" >&2
     exit 1
   fi
@@ -94,4 +112,40 @@ if CARGO_TARGET_DIR="$isolation_target" cargo check --manifest-path "$consumer_d
 fi
 
 sed -i 's/default-features = false/default-features = false, features = ["experimental-modeling"]/' "$consumer_dir/Cargo.toml"
+cat > "$consumer_dir/src/main.rs" <<'EOF'
+use eventcore::{ModelInput, ModelOutput, mapping};
+
+#[derive(ModelInput)]
+struct Input {
+    #[model(origin)]
+    value: u64,
+}
+
+#[derive(ModelOutput)]
+struct Output {
+    value: u64,
+}
+
+mapping! { CopyValue: Input.value => Output.value using copy; }
+
+fn main() {
+    let input = Input::model_builder().value(42).build();
+    let output = Output::model_builder().value(CopyValue::apply(input.as_ref())).build();
+    assert_eq!(output.as_ref().value, 42);
+}
+EOF
 CARGO_TARGET_DIR="$isolation_target" cargo check --manifest-path "$consumer_dir/Cargo.toml" --quiet
+
+cat >> "$consumer_dir/src/main.rs" <<'EOF'
+fn checker_probe() {
+    let _ = eventcore::model::check();
+}
+EOF
+if CARGO_TARGET_DIR="$isolation_target" cargo check --manifest-path "$consumer_dir/Cargo.toml" --quiet 2> "$consumer_dir/check.err"; then
+  echo "eventcore::model::check is available without experimental-model-check" >&2
+  exit 1
+fi
+grep -Fq 'cannot find function `check` in module `eventcore::model`' "$consumer_dir/check.err" || {
+  cat "$consumer_dir/check.err" >&2
+  exit 1
+}

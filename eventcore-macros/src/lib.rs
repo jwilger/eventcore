@@ -257,8 +257,28 @@ fn expand_stream_identity(input: &DeriveInput) -> syn::Result<TokenStream2> {
     })
 }
 
+/// Derives a modeled input. A raw value needs an explicit origin:
+///
+/// ```
+/// #[derive(eventcore::ModelInput)]
+/// struct Payload {
+///     #[model(origin = external)]
+///     amount: u64,
+/// }
+/// let _ = Payload::model_builder().amount(42);
+/// ```
+///
+/// Without one the setter requires `IntoFieldValue` for that field:
+///
+/// ```compile_fail,E0277
+/// #[derive(eventcore::ModelInput)]
+/// struct Payload {
+///     amount: u64,
+/// }
+/// let _ = Payload::model_builder().amount(42);
+/// ```
 #[cfg(feature = "experimental-modeling")]
-#[proc_macro_derive(ModelInput, attributes(model, stream))]
+#[proc_macro_derive(ModelInput, attributes(model))]
 pub fn model_input(input: TokenStream) -> TokenStream {
     model_component(input, ModelComponentKind::Input)
 }
@@ -300,6 +320,9 @@ pub fn model_output(input: TokenStream) -> TokenStream {
 }
 
 #[cfg(feature = "experimental-modeling")]
+mod model_marker;
+
+#[cfg(feature = "experimental-modeling")]
 #[derive(Clone, Copy)]
 enum ModelComponentKind {
     Input,
@@ -333,6 +356,9 @@ fn expand_model_component(
         ));
     }
 
+    use model_marker::ModelMarker;
+
+    model_marker::reject_misplaced_markers(&input.attrs)?;
     let marker_trait = match kind {
         ModelComponentKind::Input => quote! { ::eventcore::model::ModelInput },
         ModelComponentKind::Command => quote! { ::eventcore::model::ModelCommand },
@@ -351,6 +377,10 @@ fn expand_model_component(
             && matches!(kind, ModelComponentKind::Event | ModelComponentKind::Effect)
         {
             for variant in &data.variants {
+                model_marker::reject_misplaced_markers(&variant.attrs)?;
+                for field in &variant.fields {
+                    model_marker::reject_misplaced_markers(&field.attrs)?;
+                }
                 if matches!(&variant.fields, Fields::Unit)
                     || matches!(&variant.fields, Fields::Unnamed(fields) if fields.unnamed.len() == 1)
                 {
@@ -388,10 +418,18 @@ fn expand_model_component(
     };
 
     let fields: Vec<&Field> = named.named.iter().collect();
-    let field_idents: Vec<_> = fields
-        .iter()
-        .map(|field| field.ident.clone().expect("named fields"))
-        .collect();
+    let mut markers = Vec::new();
+    let mut stream_fields = Vec::new();
+    let mut field_idents = Vec::new();
+    for field in &fields {
+        let name = field.ident.as_ref().expect("named fields");
+        field_idents.push(name.clone());
+        markers.push(model_marker::parse(field, kind)?);
+        // Other components may share fields with a separate #[derive(Command)].
+        if matches!(kind, ModelComponentKind::Command) && model_marker::is_stream(field)? {
+            stream_fields.push(name);
+        }
+    }
     let field_types: Vec<_> = fields.iter().map(|field| &field.ty).collect();
     let state_idents: Vec<_> = field_idents
         .iter()
@@ -457,27 +495,29 @@ fn expand_model_component(
         state_idents: &state_idents,
         marker_idents: &marker_idents,
         visibility,
-        accepts_raw_values: &fields
+        accepts_raw_values: &markers
             .iter()
-            .map(|field| matches!(kind, ModelComponentKind::Input) && has_model_origin(field))
+            .map(|marker| matches!(marker, Some(ModelMarker::Origin)))
             .collect::<Vec<_>>(),
         is_command: matches!(kind, ModelComponentKind::Command),
     });
 
     let state_initialization = if matches!(kind, ModelComponentKind::State) {
-        let invalid = fields.iter().find(|field| !is_state_root_recipe(field));
-        if let Some(field) = invalid {
-            return Err(Error::new_spanned(
-                field,
-                "EventCore: #[derive(ModelState)] requires #[model(default)], #[model(absence)], or #[model(constant)] on every field",
-            ));
-        }
+        let initial_values = markers
+            .iter()
+            .zip(&field_idents)
+            .map(|(marker, name)| match marker {
+                Some(ModelMarker::Absence) => {
+                    quote::quote_spanned! {name.span()=> ::core::option::Option::None }
+                }
+                _ => quote! { ::core::default::Default::default() },
+            });
 
         quote! {
             impl ::eventcore::model::ModelState for #ident {
                 fn initial() -> ::eventcore::model::Modeled<Self> {
                     ::eventcore::model::Modeled::from_built(Self {
-                        #( #field_idents: ::core::default::Default::default(), )*
+                        #( #field_idents: #initial_values, )*
                     })
                 }
             }
@@ -495,13 +535,12 @@ fn expand_model_component(
         ModelComponentKind::Effect => "effect",
         ModelComponentKind::Output => "output",
     };
-    let roots: Vec<_> = fields
-        .iter()
-        .map(|field| {
-            matches!(kind, ModelComponentKind::Input) && has_model_origin(field)
-                || (matches!(kind, ModelComponentKind::State) && is_state_root_recipe(field))
-        })
-        .collect();
+    let roots = markers.iter().map(|marker| {
+        matches!(
+            marker,
+            Some(ModelMarker::Origin | ModelMarker::Default | ModelMarker::Absence)
+        )
+    });
     let registration = quote! {
         #( ::eventcore::__eventcore_register_model_descriptor!(
             field,
@@ -511,24 +550,24 @@ fn expand_model_component(
             #roots,
         ); )*
     };
-    let assumption_registration = fields.iter().filter_map(|field| {
-        let name = model_assumption_name(field)?;
-        let field = field.ident.as_ref()?;
-        Some(quote! {
-            ::eventcore::__eventcore_register_model_descriptor!(
-                assumption,
-                #name,
-                concat!(stringify!(#ident), ".", stringify!(#field)),
-            );
-        })
-    });
+    let assumption_registration =
+        field_idents
+            .iter()
+            .zip(&markers)
+            .filter_map(|(field, marker)| {
+                let Some(ModelMarker::Assumption(name)) = marker else {
+                    return None;
+                };
+                Some(quote! {
+                    ::eventcore::__eventcore_register_model_descriptor!(
+                        assumption,
+                        #name,
+                        concat!(stringify!(#ident), ".", stringify!(#field)),
+                    );
+                })
+            });
 
     let streams = if matches!(kind, ModelComponentKind::Command) {
-        let stream_fields: Vec<_> = fields
-            .iter()
-            .filter(|field| has_stream_marker(field).unwrap_or(false))
-            .map(|field| field.ident.clone().expect("named fields"))
-            .collect();
         if stream_fields.is_empty() {
             return Err(Error::new_spanned(
                 ident,
@@ -822,65 +861,6 @@ fn marker_visibility(visibility: &syn::Visibility) -> TokenStream2 {
     }
 }
 
-#[cfg(feature = "experimental-modeling")]
-fn has_model_marker(field: &Field, expected: &str) -> bool {
-    field.attrs.iter().any(|attribute| {
-        attribute.path().is_ident("model")
-            && attribute
-                .parse_args::<syn::Ident>()
-                .is_ok_and(|marker| marker == expected)
-    })
-}
-
-#[cfg(feature = "experimental-modeling")]
-fn has_model_origin(field: &Field) -> bool {
-    has_model_marker(field, "origin")
-        || field.attrs.iter().any(|attribute| {
-            if !attribute.path().is_ident("model") {
-                return false;
-            }
-            let mut origin = false;
-            attribute
-                .parse_nested_meta(|meta| {
-                    if meta.path.is_ident("origin") {
-                        origin = true;
-                        if meta.input.peek(Token![=]) {
-                            let _ = meta.value()?.parse::<syn::Ident>()?;
-                        }
-                    }
-                    Ok(())
-                })
-                .is_ok()
-                && origin
-        })
-}
-
-#[cfg(feature = "experimental-modeling")]
-fn is_state_root_recipe(field: &Field) -> bool {
-    has_model_marker(field, "default")
-        || has_model_marker(field, "absence")
-        || has_model_marker(field, "constant")
-}
-
-#[cfg(feature = "experimental-modeling")]
-fn model_assumption_name(field: &Field) -> Option<syn::LitStr> {
-    field.attrs.iter().find_map(|attribute| {
-        if !attribute.path().is_ident("model") {
-            return None;
-        }
-        let mut assumption = None;
-        attribute
-            .parse_nested_meta(|meta| {
-                if meta.path.is_ident("assumption") {
-                    assumption = Some(meta.value()?.parse()?);
-                }
-                Ok(())
-            })
-            .ok()?;
-        assumption
-    })
-}
-
 /// Defines one executable field-to-field mapping for the experimental modeled
 /// lane. The mapping implementation is used both by runtime builders and, when
 /// enabled, the information-completeness checker.
@@ -933,6 +913,11 @@ impl Parse for MappingDefinition {
             vec![input.parse()?]
         };
         let _ = input.parse::<Token![=>]>()?;
+        if input.peek(syn::Ident) && input.peek2(syn::token::Paren) {
+            return Err(
+                input.error("EventCore: `previous(...)` is only allowed on mapping sources")
+            );
+        }
         let target = input.parse()?;
         let using: syn::Ident = input.parse()?;
         if using != "using" {
@@ -955,15 +940,12 @@ impl Parse for MappingDefinition {
             MappingTransform::Fallible { function, error }
         } else {
             let function: Path = input.parse()?;
-            let name = function
-                .segments
-                .last()
-                .map(|segment| segment.ident.to_string())
-                .unwrap_or_default();
-            match name.as_str() {
-                "clone" => MappingTransform::Clone,
-                "copy" => MappingTransform::Copy,
-                _ => MappingTransform::Function(function),
+            if function.is_ident("clone") {
+                MappingTransform::Clone
+            } else if function.is_ident("copy") {
+                MappingTransform::Copy
+            } else {
+                MappingTransform::Function(function)
             }
         };
         let _ = input.parse::<Token![;]>()?;
@@ -997,6 +979,9 @@ impl Parse for MappingField {
             }
             let content;
             syn::parenthesized!(content in input);
+            if content.peek(syn::Ident) && content.peek2(syn::token::Paren) {
+                return Err(content.error("EventCore: nested `previous(...)` is not supported"));
+            }
             let field: MappingField = content.parse()?;
             if !content.is_empty() {
                 return Err(Error::new(

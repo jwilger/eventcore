@@ -9,6 +9,8 @@ This part covers advanced EventCore patterns and techniques for building sophist
 3. **[Long-Running Processes](./03-long-running-processes.md)** - Sagas and process managers
 4. **[Distributed Systems](./04-distributed-systems.md)** - Multi-service event sourcing
 5. **[Performance Optimization](./05-performance-optimization.md)** - Scaling EventCore applications
+6. **[Experimental Model Checking](./06-experimental-model-checking.md)** - Checking registered field recipes
+7. **[Scenario Model Checking](./07-scenario-model-checking.md)** - Checking TEML designs and exercising real application bindings
 
 ## What You'll Learn
 

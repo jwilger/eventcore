@@ -1,0 +1,2 @@
+# The approval test pins the exact bytes reviewed, including line endings.
+*.teml.yaml text eol=lf

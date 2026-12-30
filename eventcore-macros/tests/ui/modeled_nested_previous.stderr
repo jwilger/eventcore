@@ -1,0 +1,5 @@
+error: EventCore: nested `previous(...)` is not supported
+ --> tests/ui/modeled_nested_previous.rs:3:29
+  |
+3 | mapping! { Update: previous(previous(State.value)) => State.value using copy; }
+  |                             ^^^^^^^^

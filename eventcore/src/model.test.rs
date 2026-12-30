@@ -1,8 +1,5 @@
 use super::*;
 
-#[cfg(feature = "experimental-model-check")]
-use std::collections::BTreeMap;
-
 #[derive(Debug)]
 struct InitialState;
 
@@ -31,20 +28,9 @@ fn temporal_recurrence_requires_a_non_temporal_seed() {
         &[true, false],
     );
 
-    let fields = BTreeMap::from([("Input.amount", &INPUT), ("History.balance", &BALANCE)]);
-    let mappings = BTreeMap::from([("History.balance", vec![&RECURRENCE])]);
-    let assumptions = BTreeMap::new();
-    let options = CheckOptions::default();
-    let graph = CheckerGraph {
-        fields: &fields,
-        mappings: &mappings,
-        assumptions: &assumptions,
-        options: &options,
-    };
-    let mut evaluation = CheckerEvaluation::default();
-
-    assert!(!is_complete("History.balance", &graph, &mut evaluation));
-    assert!(evaluation.errors.iter().any(|error| error.code == "ECM007"));
+    let error = check_references(vec![&INPUT, &BALANCE, &RECURRENCE], CheckOptions::default())
+        .expect_err("the recurrence cannot initialize itself");
+    assert!(error.diagnostics.iter().any(|error| error.code == "ECM007"));
 }
 
 #[cfg(feature = "experimental-model-check")]
@@ -65,20 +51,12 @@ fn temporal_recurrence_accepts_a_non_temporal_seed() {
         &[false],
     );
 
-    let fields = BTreeMap::from([("Input.amount", &INPUT), ("History.balance", &BALANCE)]);
-    let mappings = BTreeMap::from([("History.balance", vec![&RECURRENCE, &SEED])]);
-    let assumptions = BTreeMap::new();
-    let options = CheckOptions::default();
-    let graph = CheckerGraph {
-        fields: &fields,
-        mappings: &mappings,
-        assumptions: &assumptions,
-        options: &options,
-    };
-    let mut evaluation = CheckerEvaluation::default();
-
-    assert!(is_complete("History.balance", &graph, &mut evaluation));
-    assert!(evaluation.errors.is_empty());
+    let report = check_references(
+        vec![&INPUT, &BALANCE, &RECURRENCE, &SEED],
+        CheckOptions::default(),
+    )
+    .expect("the independent seed grounds the recurrence");
+    assert_eq!(report.status, CheckStatus::Verified);
 }
 
 #[cfg(feature = "experimental-model-check")]

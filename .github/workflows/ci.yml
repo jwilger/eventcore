@@ -36,6 +36,8 @@ jobs:
               - '**/*.rs'
               - '**/Cargo.toml'
               - '**/Cargo.lock'
+              - 'eventcore-check/tests/fixtures/**'
+              - 'scripts/verify-experimental-model-isolation.sh'
               - 'docs/**'
               - 'ARCHITECTURE.md'
               - 'README.md'
@@ -184,8 +186,17 @@ jobs:
           POSTGRES_PORT: "5432"
         run: >-
           cargo mutants -p eventcore --file eventcore/src/model.rs
-          --re 'check_references|is_complete|has_non_temporal_seed'
-          --features experimental-model-check -- --lib model::tests
+          --file eventcore/src/model/graph.rs
+          --re 'check_references|model/graph.rs'
+          --features experimental-model-check --test-tool cargo
+          -- --lib --test modeled_graph_soundness_test
+
+      - name: Verify offline checker mutations including TEML
+        env:
+          CARGO_PROFILE_TEST_DEBUG: 0
+        run: >-
+          cargo mutants -p eventcore-check --features teml --test-tool cargo
+          -- --lib --tests
 
       - name: Run mutation testing
         id: mutants
@@ -199,15 +210,17 @@ jobs:
           MUTANTS_EXIT=${PIPESTATUS[0]}
           set -e
 
-          if grep -q '^SURVIVED' mutation-output.txt; then
+          # Exit 2 means missed mutants, not an incomplete baseline.
+          if [ -s mutants.out/missed.txt ] || [ "$MUTANTS_EXIT" -eq 2 ]; then
             echo "has_survivors=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_survivors=false" >> "$GITHUB_OUTPUT"
           fi
 
-          if [ "$MUTANTS_EXIT" -ne 0 ]; then
+          if [ "$MUTANTS_EXIT" -ne 0 ] && [ "$MUTANTS_EXIT" -ne 2 ]; then
             echo "mutation_run_failed=true" >> "$GITHUB_OUTPUT"
-            echo "::warning::Workspace mutation baseline did not complete; see the uploaded report."
+            echo "::warning::Workspace mutation baseline did not complete;" \
+              "see the uploaded report."
           else
             echo "mutation_run_failed=false" >> "$GITHUB_OUTPUT"
           fi
@@ -225,7 +238,8 @@ jobs:
       - name: Report incomplete workspace mutation run
         if: steps.mutants.outputs.mutation_run_failed == 'true'
         run: |
-          echo "::warning::The advisory workspace mutation run did not complete; the strict modeled-checker mutation gate remains required."
+          echo "::warning::The advisory workspace mutation run did not" \
+            "complete; the modeled-checker mutation gate remains required."
 
       - name: Create issues for surviving mutants
         if: steps.mutants.outputs.has_survivors == 'true'
@@ -235,13 +249,13 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Group SURVIVED lines by source file
+          # Read cargo-mutants' report, not its human console output.
           declare -A by_file=()
           while IFS= read -r line; do
-            file=$(printf '%s\n' "$line" | sed -n 's/^SURVIVED:[[:space:]]\+\(.*\.rs\):[0-9].*/\1/p')
-            [ -z "$file" ] && continue
+            file=${line%%:*}
+            [[ "$file" =~ ^[a-zA-Z0-9_./-]+\.rs$ ]] || continue
             by_file["$file"]+="${line}"$'\n'
-          done < <(grep '^SURVIVED' mutation-output.txt || true)
+          done < mutants.out/missed.txt
 
           if [ "${#by_file[@]}" -eq 0 ]; then
             echo "No surviving mutants parsed from output"
@@ -250,38 +264,45 @@ jobs:
 
           for file in "${!by_file[@]}"; do
             mutants="${by_file[$file]}"
-            count=$(printf '%s' "$mutants" | grep -c '^SURVIVED' || true)
+            count=$(printf '%s' "$mutants" | wc -l)
 
-            mutant_list=$(printf '%s' "$mutants" | sed -e 's/^/- `/' -e 's/$/`/')
+            mutant_list=$(printf '%s' "$mutants" |
+              sed -e 's/^/- `/' -e 's/$/`/')
 
             title="mutant: surviving mutants in ${file}"
 
             body=""
             body+="## Surviving Mutants"$'\n\n'
-            body+="Mutation testing found **${count} surviving mutant(s)** in "'`'"${file}"'`'"."$'\n'
+            body+="Mutation testing found **${count} surviving mutant(s)**"
+            body+=" in \`${file}\`."$'\n'
             body+="Detected during release PR #${PR_NUMBER}."$'\n\n'
             body+="### Mutants"$'\n\n'
             body+="${mutant_list}"$'\n\n'
             body+="### What This Means"$'\n\n'
-            body+="Each surviving mutant represents a code change that no test caught."$'\n'
-            body+="This indicates a gap in test coverage that could allow bugs to ship undetected."$'\n\n'
+            body+="Each surviving mutant represents a code change that"
+            body+=" no test caught."$'\n'
+            body+="This indicates a gap in test coverage that could allow"
+            body+=" bugs to ship undetected."$'\n\n'
             body+="### How to Fix"$'\n\n'
-            body+="1. For each mutant, write a test that fails when the mutation is applied"$'\n'
-            body+="2. Run "'`'"cargo mutants --file ${file}"'`'" locally to verify the fix"$'\n'
+            body+="1. For each mutant, write a test that fails when the"
+            body+=" mutation is applied"$'\n'
+            body+="2. Run \`cargo mutants --file ${file}\` locally to"
+            body+=" verify the fix"$'\n'
             body+="3. All mutants must be killed before the next release"$'\n\n'
             body+="### Context"$'\n\n'
             body+="- Release PR: #${PR_NUMBER}"$'\n'
             body+="- Full mutation report: see workflow artifacts"$'\n'
 
-            gh issue create --title "$title" --body "$body" --label "P0-critical" --label "bug"
+            gh issue create --title "$title" --body "$body" \
+              --label "P0-critical" --label "bug"
 
             echo "Created issue for ${count} surviving mutants in ${file}"
           done
 
       - name: Fail if mutants survived
-        if: steps.mutants.outputs.has_survivors == 'true'
+        if: always() && steps.mutants.outputs.has_survivors == 'true'
         run: |
-          echo "::error::Mutation testing found surviving mutants. Issues have been created."
+          echo "::error::Mutation testing found surviving mutants."
           echo "All mutants must be killed before this release can proceed."
           exit 1
 
@@ -308,7 +329,13 @@ jobs:
     name: CI Gate
     if: always()
     needs:
-      [changes, test, format, clippy, experimental-model-isolation, mutation, security-audit]
+      - changes
+      - test
+      - format
+      - clippy
+      - experimental-model-isolation
+      - mutation
+      - security-audit
     runs-on: ubuntu-latest
     steps:
       - name: Check job results
@@ -317,7 +344,8 @@ jobs:
           echo "test: ${{ needs.test.result }}"
           echo "format: ${{ needs.format.result }}"
           echo "clippy: ${{ needs.clippy.result }}"
-          echo "experimental-model-isolation: ${{ needs.experimental-model-isolation.result }}"
+          echo "experimental-model-isolation:" \
+            "${{ needs.experimental-model-isolation.result }}"
           echo "mutation: ${{ needs.mutation.result }}"
           echo "security-audit: ${{ needs.security-audit.result }}"
 
