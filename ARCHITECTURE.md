@@ -16,9 +16,9 @@ recipes. Use it on test dependencies. It checks registration, grounding and
 cycles, not whole-object construction or whether a command calls a recipe.
 See [ADR-033](docs/adr/ADR-033-experimental-runtime-coupled-model-checking.md).
 
-The experimental `eventcore-check` workspace tool depends on the runtime,
-never the reverse. Its application bindings exercise real decisions and
-projectors against fresh in-memory histories. The optional `teml` feature
+The `eventcore-check` companion's `experimental-check` feature depends on
+the runtime, never the reverse. Its bindings exercise real decisions and
+projectors against fresh in-memory histories. `experimental-teml` also
 checks design examples without application code, compares the selected
 bindings with the workflow and runs its scenarios against an independently
 pinned revision. These are separate results: there is no whole-program

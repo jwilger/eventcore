@@ -1,5 +1,5 @@
 //! Workshop checks concern the source examples, not whether an application passes them.
-#![cfg(feature = "teml")]
+#![cfg(feature = "experimental-teml")]
 
 use std::fs;
 

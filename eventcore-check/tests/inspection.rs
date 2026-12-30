@@ -1,3 +1,5 @@
+#![cfg(feature = "experimental-check")]
+
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 

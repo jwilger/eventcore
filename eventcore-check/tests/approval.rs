@@ -1,3 +1,5 @@
+#![cfg(feature = "experimental-check")]
+
 use eventcore_check::{Application, Binding, Example, Fact, Outcome, Scope};
 use eventcore_types::{
     CommandError, CommandLogic, CommandStreams, Event, NewEvents, StreamDeclarations, StreamId,
@@ -208,7 +210,7 @@ async fn even_ignored_history_must_be_in_scope() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(feature = "teml")]
+#[cfg(feature = "experimental-teml")]
 #[tokio::test]
 async fn approval_specs_detect_wrong_revision() -> Result<(), String> {
     use eventcore_check::teml::Workflow;

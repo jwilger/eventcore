@@ -1,4 +1,4 @@
-#![cfg(feature = "teml")]
+#![cfg(feature = "experimental-teml")]
 
 use std::sync::LazyLock;
 

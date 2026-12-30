@@ -1,9 +1,11 @@
 //! Experimental offline checks of a **selected** application boundary. No global
 //! registry, production hooks or inference of Rust function purity.
 //!
-//! Compose [`Application`] from real commands and projectors, then inspect its
-//! contracts, check wiring and run isolated examples. Enable `teml` only in the
-//! checking tool to run a pinned workflow's own scenarios.
+//! Enable `experimental-check` to compose [`Application`] from real commands
+//! and projectors, inspect contracts, check wiring and run isolated examples.
+//! `experimental-teml` includes those APIs plus pinned workflow scenarios.
+
+#![cfg(feature = "experimental-check")]
 
 mod application;
 pub mod probe;
@@ -97,9 +99,9 @@ impl Finding {
     }
 }
 
-#[cfg(feature = "teml")]
+#[cfg(feature = "experimental-teml")]
 mod input;
-#[cfg(feature = "teml")]
+#[cfg(feature = "experimental-teml")]
 pub mod teml;
 
 #[cfg(test)]
