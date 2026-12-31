@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v1.0.1
 
 ## [Unreleased]
 
+## [3.1.0](https://github.com/jwilger/eventcore/compare/eventcore-fs-v3.0.0...eventcore-fs-v3.1.0) - 2026-12-31
+
+### Dependencies
+
+- Version bump for workspace lockstep with EventCore 3.1.0. No crate-specific source changes.
+
 ## [3.0.0](https://github.com/jwilger/eventcore/compare/eventcore-fs-v2.2.0...eventcore-fs-v3.0.0) - 2026-12-30
 
 ### Dependencies
