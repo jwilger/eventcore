@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.1.0](https://github.com/jwilger/eventcore/compare/eventcore-check-v3.0.0...eventcore-check-v3.1.0) - 2026-12-31
+
+### Features
+
+- *(check)* validate named records and expose pinned scenarios for private adapters ([#52](https://github.com/jwilger/eventcore/pull/52))
+- *(check)* distinguish missing paths from possible transformations in TEML scenarios ([#54](https://github.com/jwilger/eventcore/pull/54))
+
 ## [3.0.0](https://github.com/jwilger/eventcore/releases/tag/eventcore-check-v3.0.0) - 2026-12-30
 
 ### First release
