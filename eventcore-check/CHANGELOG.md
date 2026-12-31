@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.1.0](https://github.com/jwilger/eventcore/compare/eventcore-check-v3.0.0...eventcore-check-v3.1.0) - 2026-12-31
+
+### Experimental TEML checker
+
+- Validate named records, group repeated diagnostics with `--grouped`, and select revision-pinned scenarios for private adapters with `Workflow::scenarios` ([#52](https://github.com/jwilger/eventcore/pull/52)).
+- Distinguish missing information paths from plausible transformations. Use `--sources` or `Workflow::design_report` to see direct candidates separately from open questions ([#54](https://github.com/jwilger/eventcore/pull/54)).
+- A matching field name and type alone no longer suffice. Expect additional questions when example values or context disagree. Candidates are not proof of use or correctness.
+
 ## [3.0.0](https://github.com/jwilger/eventcore/releases/tag/eventcore-check-v3.0.0) - 2026-12-30
 
 ### First release
