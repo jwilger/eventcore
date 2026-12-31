@@ -6,10 +6,12 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::input::Source;
+mod availability;
 mod conformance;
 mod design;
 use crate::{Example, Fact, Fields, Kind, Messages, Outcome};
 pub use conformance::{Coverage, Report};
+pub use design::DesignReport;
 
 type Names = BTreeSet<String>;
 const PRIMITIVES: &[&str] = &["s", "bool", "int", "date", "dt", "g"];

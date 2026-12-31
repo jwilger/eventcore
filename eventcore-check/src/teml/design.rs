@@ -3,6 +3,7 @@ use std::hash::Hash;
 
 use serde_json::Value;
 
+use super::availability::{Assertion, Boundary, Contrast, Evidence, Input, candidates};
 use super::{Scenario, Slice, Workflow};
 use crate::{Example, Fact, Fields, Finding, Kind, Outcome};
 
@@ -56,23 +57,23 @@ fn grounded<'a, K: Hash + Eq + ?Sized>(
 type Readers<'a> = BTreeMap<&'a str, BTreeSet<&'a str>>;
 // Per example, index observable candidates rather than treating access to
 // a view (or its underlying raw events) as access to every property.
-type Candidates<'a> = BTreeSet<(&'a str, &'a str, bool)>;
-type Observations<'a> = HashMap<&'a Example, BTreeMap<&'a str, Candidates<'a>>>;
+type Observations<'a> = HashMap<&'a Example, BTreeMap<&'a str, Vec<Input<'a>>>>;
 
-fn collect_inputs<'a>(inputs: &mut Candidates<'a>, fact: &'a Fact, fields: &'a Fields) {
-    if let Some(data) = fact.data.as_object() {
-        for (key, value) in data {
-            if let Some(ty) = fields.get(key) {
-                let _ = inputs.insert((key, ty, value.is_null()));
-            }
-        }
-    }
+/// Structural questions and a bounded sample of local input witnesses.
+/// Witnesses do not establish actual use, identity, or correct business rules.
+#[derive(Debug)]
+pub struct DesignReport {
+    pub findings: Vec<Finding>,
+    /// Up to 500 direct candidates or explicit initial observations.
+    pub sources: Vec<Finding>,
+    pub sources_truncated: bool,
 }
 
 // Bound work and diagnostic amplification when many examples share one large schema.
 struct Audit<'a> {
-    findings: Vec<Finding>,
+    report: DesignReport,
     remaining: usize,
+    hints: usize,
     observations: Observations<'a>,
 }
 
@@ -127,10 +128,10 @@ impl<'m> Audit<'m> {
     }
 
     fn issue(&mut self, at: &str, message: impl Into<String>) {
-        if self.findings.len() < 500 {
-            self.findings.push(Finding::new(at, message));
-        } else if self.findings.len() == 500 {
-            self.findings.push(Finding::new(
+        if self.report.findings.len() < 500 {
+            self.report.findings.push(Finding::new(at, message));
+        } else if self.report.findings.len() == 500 {
+            self.report.findings.push(Finding::new(
                 "workflow",
                 "diagnostic limit exceeded; additional findings omitted",
             ));
@@ -356,118 +357,128 @@ impl<'m> Audit<'m> {
         }
     }
 
-    // A §12.4 update permits touching a property, including as a lookup key.
-    // Ask separately about direct input candidates. This is not a requirement
-    // to copy a field: calculations and initial values need behavioral review.
-    fn view_assertions(
+    fn support(&mut self, at: &str, target: &str, source: &str) {
+        if self.report.sources.len() < 500 {
+            self.report
+                .sources
+                .push(Finding::new(at, format!("{target}: candidate in {source}")));
+        } else {
+            self.report.sources_truncated = true;
+        }
+    }
+
+    // Index only properties with local evidence. Initial views are explicit
+    // observations, never inferred from an arbitrary empty-history command.
+    fn assertions(
         &mut self,
         model: &'m Workflow,
         slice: &'m Slice,
         case: &'m Scenario,
-        view: &'m Fact,
-        known: &HashSet<&str>,
+        items: &'m [Fact],
+        inputs: &[Input<'m>],
+        contrasts: &[Contrast<'_>],
     ) -> Option<()> {
-        let mut touched = BTreeSet::new();
-        let mut unspecified = false;
-        let mut supplied = BTreeSet::new();
-        for event in &case.example.given {
-            let Some(update) = model
-                .producers
-                .get(&event.name)
-                .and_then(|producer| model.slices[producer].updates.get(&view.name))
-            else {
-                continue; // history_path reports missing edges separately.
+        let mut seen = BTreeSet::new();
+        let repeated: BTreeSet<_> = items
+            .iter()
+            .map(|f| &f.name)
+            .filter(|name| !seen.insert(*name))
+            .collect();
+        for (index, fact) in items.iter().enumerate() {
+            let fields = match slice.kind {
+                Kind::View => model.views.get(&fact.name),
+                Kind::Change => slice.events.get(&fact.name),
+                Kind::Automation => slice.command.as_ref(),
             };
-            if let Some(keys) = update {
-                self.remaining = self.remaining.checked_sub(keys.len())?;
-                touched.extend(keys);
-            } else {
-                unspecified = true;
-            }
-            if !known.contains(event.name.as_str()) {
-                continue;
-            }
-            let schema = model.event(&event.name)?;
-            for (key, value) in event.data.as_object()? {
-                if update.as_ref().is_some_and(|keys| !keys.contains(key)) {
-                    continue;
+            let Some(fields) = fields else { continue };
+            self.record(model, &case.at, &fact.name, &fact.data, fields, false)?;
+            let candidates = candidates(inputs, case, fact, &mut self.remaining)?;
+            let mut supported = BTreeSet::new();
+            for (key, value) in fact.data.as_object()? {
+                let Some(ty) = fields.get(key) else { continue };
+                let target = if repeated.contains(&fact.name) {
+                    format!("Then[{index}] {}.{key}", fact.name)
+                } else {
+                    format!("{}.{key}", fact.name)
+                };
+                if slice.kind == Kind::View && case.example.given.is_empty() {
+                    self.support(&case.at, &target, "explicit initial observation");
+                } else {
+                    let assertion = Assertion {
+                        kind: slice.kind,
+                        output: fact,
+                        index,
+                        key,
+                        ty,
+                        value,
+                    };
+                    match assertion.examine(
+                        &candidates,
+                        contrasts,
+                        &mut self.remaining,
+                        &mut self.hints,
+                    )? {
+                        Evidence::Supplied(source) => self.support(&case.at, &target, &source),
+                        Evidence::Open(reason) => {
+                            let source = match slice.kind {
+                                Kind::Change => "When or grounded Given events".to_owned(),
+                                Kind::View => "grounded Given updates".to_owned(),
+                                Kind::Automation => format!(
+                                    "{}'s input views for this Given",
+                                    slice.triggers.first()?
+                                ),
+                            };
+                            self.issue(
+                                &case.at,
+                                format!("{target}: no direct source in {source}; {reason}"),
+                            );
+                            continue;
+                        }
+                    }
                 }
-                if let Some(ty) = schema.get(key)
-                    && model.views[&view.name].get(key) == Some(ty)
-                {
-                    let _ = supplied.insert((key, value.is_null()));
-                }
+                let _ = supported.insert(key.as_str());
             }
-        }
-        let mut candidates = Candidates::new();
-        for (key, value) in view.data.as_object()? {
-            if !case.example.given.is_empty() {
-                if !unspecified && !touched.contains(key) {
-                    self.issue(&case.at, format!("{}.{}: no declared update in this Given touches the asserted property; initial value or missing path?", view.name, key));
-                    continue;
+            if slice.kind == Kind::View {
+                let observation = Input {
+                    fact,
+                    fields,
+                    boundary: Boundary::Observation(std::rc::Rc::new(supported)),
+                    update: None,
+                };
+                let readers = self.observations.entry(&case.example).or_default();
+                for reader in &slice.readers {
+                    if reader.starts_with("automation:") {
+                        readers.entry(reader).or_default().push(observation.clone());
+                    }
                 }
-                if !supplied.contains(&(key, value.is_null())) {
-                    self.issue(&case.at, format!("{}.{}: no direct source in the grounded Given updates; how is this value calculated or initialized?", view.name, key));
-                    continue;
-                }
-            }
-            // An empty-history observation explicitly establishes initial values.
-            if let Some(ty) = model.views[&view.name].get(key) {
-                let _ = candidates.insert((key.as_str(), ty.as_str(), value.is_null()));
-            }
-        }
-        let readers = self.observations.entry(&case.example).or_default();
-        for reader in &slice.readers {
-            if reader.starts_with("automation:") {
-                readers.entry(reader).or_default().extend(&candidates);
             }
         }
         Some(())
     }
 
-    // No Then can supply its own inputs. Keep calculations possible and ask
-    // for evidence rather than guessing formulas or banning a renamed field.
-    fn output_sources(
+    // At most eight earlier successes per command. Optional hints have
+    // their own budget; exhaustion must never hide a required question.
+    fn sample_contrasts(
         &mut self,
-        slice: &Slice,
-        case: &Scenario,
+        slice: &'m Slice,
+        case: &'m Scenario,
         items: &[Fact],
-        command_inputs: &Candidates<'_>,
-    ) -> Option<()> {
-        let (inputs, source) = match slice.kind {
-            Kind::View => return Some(()),
-            Kind::Change => (
-                Some(command_inputs),
-                "When or grounded Given events".to_owned(),
-            ),
-            Kind::Automation => {
-                let reader = slice.triggers.first()?;
-                let observed = self
-                    .observations
-                    .get(&case.example)
-                    .and_then(|r| r.get(reader.as_str()));
-                (observed, format!("{reader}'s input views for this Given"))
-            }
-        };
-        let mut missing = BTreeSet::new();
-        for fact in items {
-            let fields = match slice.kind {
-                Kind::Change => slice.events.get(&fact.name),
-                _ => slice.command.as_ref(),
-            };
-            for (key, value) in fact.data.as_object()? {
-                if let Some(ty) = fields.and_then(|f| f.get(key))
-                    && !inputs
-                        .is_some_and(|available| available.contains(&(key, ty, value.is_null())))
+        anchors: &mut Vec<&'m Scenario>,
+    ) -> Vec<Contrast<'m>> {
+        let mut contrasts = Vec::new();
+        if let Some(fields) = &slice.command {
+            for anchor in anchors.iter() {
+                if let Some(Some(contrast)) =
+                    Contrast::between(anchor, case, fields, &mut self.hints)
                 {
-                    let _ = missing.insert((&fact.name, key));
+                    contrasts.push(contrast);
                 }
             }
+            if !items.is_empty() && anchors.len() < 8 {
+                anchors.push(case);
+            }
         }
-        for (name, key) in missing {
-            self.issue(&case.at, format!("{name}.{key}: no direct source in {source}; how is this value calculated or initialized?"));
-        }
-        Some(())
+        contrasts
     }
 
     fn scenarios(
@@ -478,10 +489,11 @@ impl<'m> Audit<'m> {
         readers: &Readers<'_>,
     ) -> Option<()> {
         let mut asserted = BTreeSet::new();
+        let mut anchors: Vec<&Scenario> = Vec::new();
         for case in &slice.scenarios {
             let at = &case.at;
-            let mut inputs = Candidates::new();
-            for fact in &case.example.given {
+            let mut inputs = Vec::new();
+            for (i, fact) in case.example.given.iter().enumerate() {
                 if let Some(fields) = model.event(&fact.name) {
                     self.record(model, at, &fact.name, &fact.data, fields, true)?;
                     self.history_path(model, slice, readers, at, &fact.name)?;
@@ -493,8 +505,39 @@ impl<'m> Audit<'m> {
                             "has no grounded scenario path"
                         };
                         self.issue(at, format!("Given {} {reason} via {producer}", fact.name));
-                    } else if slice.kind == Kind::Change {
-                        collect_inputs(&mut inputs, fact, fields);
+                        inputs.push(Input {
+                            fact,
+                            fields,
+                            boundary: Boundary::Excluded(i, format!("{reason} via {producer}")),
+                            update: None,
+                        });
+                    } else {
+                        let update = match slice.kind {
+                            Kind::Change => None,
+                            Kind::Automation => continue,
+                            Kind::View => {
+                                let producer = &model.slices[&model.producers[&fact.name]];
+                                let Some(keys) = producer.updates.get(&slice.subject) else {
+                                    inputs.push(Input {
+                                        fact,
+                                        fields,
+                                        boundary: Boundary::Excluded(
+                                            i,
+                                            format!("has no declared update to {}", slice.subject),
+                                        ),
+                                        update: None,
+                                    });
+                                    continue;
+                                };
+                                keys.as_ref()
+                            }
+                        };
+                        inputs.push(Input {
+                            fact,
+                            fields,
+                            boundary: Boundary::Given(i),
+                            update,
+                        });
                     }
                 } else {
                     self.issue(
@@ -508,22 +551,31 @@ impl<'m> Audit<'m> {
             }
             if let (Some(input), Some(fields)) = (&case.example.when, &slice.command) {
                 self.record(model, at, &input.name, &input.data, fields, true)?;
-                collect_inputs(&mut inputs, input, fields);
+                inputs.insert(
+                    0,
+                    Input {
+                        fact: input,
+                        fields,
+                        boundary: Boundary::When,
+                        update: None,
+                    },
+                );
             }
             if let Outcome::Success(items) = &case.expected {
-                self.output_sources(slice, case, items, &inputs)?;
-                for fact in items {
-                    let fields = match slice.kind {
-                        Kind::View => model.views.get(&fact.name),
-                        Kind::Change => slice.events.get(&fact.name),
-                        Kind::Automation => slice.command.as_ref(),
-                    };
-                    if let Some(fields) = fields {
-                        self.record(model, at, &fact.name, &fact.data, fields, false)?;
-                        if slice.kind == Kind::View {
-                            self.view_assertions(model, slice, case, fact, known)?;
-                        }
+                if slice.kind == Kind::Automation {
+                    let reader = slice.triggers.first()?;
+                    if let Some(observed) = self
+                        .observations
+                        .get(&case.example)
+                        .and_then(|r| r.get(reader.as_str()))
+                    {
+                        self.remaining = self.remaining.checked_sub(observed.len())?;
+                        inputs.extend_from_slice(observed);
                     }
+                }
+                let contrasts = self.sample_contrasts(slice, case, items, &mut anchors);
+                self.assertions(model, slice, case, items, &inputs, &contrasts)?;
+                for fact in items {
                     if let Some(data) = fact.data.as_object() {
                         for key in data.keys() {
                             let _ = asserted.insert((&fact.name, key));
@@ -605,7 +657,7 @@ impl Workflow {
     /// Check event-type grounding and example coverage. Empty findings do NOT
     /// imply reachable combinations, correct identities or sufficient business rules.
     pub fn check(&self) -> Vec<Finding> {
-        self.audit().findings
+        self.audit().report.findings
     }
 
     /// Also ask for an example chain witnessing each individual Given, comparing
@@ -613,7 +665,16 @@ impl Workflow {
     /// deliberately reuse identifiers. A gap can just mean different sample data.
     /// This does not establish that facts coexist, occur in order or are unique.
     pub fn check_exact_givens(&self) -> Vec<Finding> {
+        self.design_report(true).findings
+    }
+
+    /// Include direct witnesses without turning them into findings. With
+    /// `exact_givens`, also run the whole-record grounding pass.
+    pub fn design_report(&self, exact_givens: bool) -> DesignReport {
         let mut audit = self.audit();
+        if !exact_givens {
+            return audit.report;
+        }
         let known = grounded(self, |fact| fact);
         for case in self.slices.values().flat_map(|s| &s.scenarios) {
             for (i, fact) in case.example.given.iter().enumerate() {
@@ -625,14 +686,19 @@ impl Workflow {
                 }
             }
         }
-        audit.findings
+        audit.report
     }
 
     fn audit(&self) -> Audit<'_> {
         let known = grounded(self, |f| f.name.as_str());
         let mut audit = Audit {
-            findings: Vec::new(),
+            report: DesignReport {
+                findings: Vec::new(),
+                sources: Vec::new(),
+                sources_truncated: false,
+            },
             remaining: 1_000_000,
+            hints: 100_000,
             observations: Observations::new(),
         };
         for (name, (at, fields)) in &self.records {

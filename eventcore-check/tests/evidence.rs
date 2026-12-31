@@ -193,6 +193,29 @@ fn a_declared_field_is_not_evidence_of_a_non_null_grounded_input() {
 }
 
 #[test]
+fn a_conflicting_timestamp_blocks_even_a_matching_release() {
+    // Given the right release but a different deployment time in the view,
+    let source = release_view().replace(
+        ", deployed_at: '2026-11-30T10:00:00Z'",
+        ", deployed_at: '2026-11-30T11:00:00Z'",
+    );
+    let report = Workflow::parse(&source).unwrap().design_report(false);
+    // Then even a non-identity field can rule out the entire candidate.
+    assert!(!report.sources.iter().any(|f| f.at.contains("ShowRelease")));
+    assert_eq!(report.findings.len(), 2, "{:?}", report.findings);
+    assert!(report.findings.iter().any(|f| {
+        f.message
+            .starts_with("LatestRelease.deployed_at: no direct source")
+    }));
+    assert!(report.findings.iter().any(|f| {
+        f.message
+            .starts_with("LatestRelease.release: no direct source")
+            && f.message.contains("conflict")
+            && f.message.contains("ReleaseRecorded.deployed_at")
+    }));
+}
+
+#[test]
 fn view_examples_share_assertions_across_slices_with_overlapping_readers() {
     // Given another slice describing the same observation.
     let specs = release_view().split_once("  - ShowRelease:").unwrap().1;
@@ -209,48 +232,60 @@ fn view_examples_share_assertions_across_slices_with_overlapping_readers() {
 
     // When the second slice disagrees, both checks identify both examples.
     let conflicting = second.replace("LatestRelease: {release: v1", "LatestRelease: {release: v2");
-    let workflow = Workflow::parse(&model(&conflicting)).unwrap();
-    for findings in [workflow.check(), workflow.check_exact_givens()] {
-        assert_eq!(findings.len(), 1, "{findings:?}");
-        assert!(
-            findings[0]
-                .at
-                .ends_with("show deployment time rather than commit time")
-        );
-        assert!(
-            findings[0]
-                .message
-                .contains("also show release, conflicting Then")
-        );
-    }
+    let check_disagreement = |source: &str, comparable: bool| {
+        let workflow = Workflow::parse(source).unwrap();
+        for findings in [workflow.check(), workflow.check_exact_givens()] {
+            assert_eq!(
+                findings.len(),
+                if comparable { 3 } else { 2 },
+                "{findings:?}"
+            );
+            // The timestamp matches, but the conflicting release blocks borrowing it.
+            for field in ["release", "deployed_at"] {
+                assert!(
+                    findings.iter().any(|f| {
+                        f.at.ends_with("also show release")
+                            && f.message
+                                .starts_with(&format!("LatestRelease.{field}: no direct source"))
+                            && (field == "release"
+                                || (f.message.contains("conflict")
+                                    && f.message.contains("ReleaseRecorded.release")))
+                    }),
+                    "{findings:?}"
+                );
+            }
+            if comparable {
+                assert!(
+                    findings.iter().any(|f| {
+                        f.at.ends_with("show deployment time rather than commit time")
+                            && f.message.contains("also show release, conflicting Then")
+                    }),
+                    "{findings:?}"
+                );
+            }
+        }
+    };
+    check_disagreement(&model(&conflicting), true);
     // Adding a second reader cannot hide a contradiction for Announcer.
     let overlap = conflicting.replace(
         "{automation: Announcer}",
         "{automation: Announcer}, {screen: Console}",
     );
     let source = model(&overlap) + "screens: [Console]\n";
-    let shared = Workflow::parse(&source).unwrap();
-    for findings in [shared.check(), shared.check_exact_givens()] {
-        assert_eq!(findings.len(), 1, "{findings:?}");
-        assert!(
-            findings[0]
-                .message
-                .contains("also show release, conflicting Then")
-        );
-    }
+    check_disagreement(&source, true);
     // Multiple shared readers witnessing the same pair need only one diagnostic.
     let both = source.replace(
         "readBy: [{automation: Announcer}]",
         "readBy: [{automation: Announcer}, {screen: Console}]",
     );
-    assert_eq!(messages(&both).len(), 1);
+    check_disagreement(&both, true);
     // Empty reader lists still describe comparable initial observations.
     let anonymous = model(&conflicting).replace("readBy: [{automation: Announcer}]", "readBy: []");
-    assert!(messages(&anonymous)[0].contains("conflicting Then"));
+    check_disagreement(&anonymous, true);
     // A different reader is a different boundary.
     let other = conflicting.replace("automation: Announcer", "screen: Console");
     let source = model(&other) + "screens: [Console]\n";
-    assert!(messages(&source).is_empty());
+    check_disagreement(&source, false);
 }
 
 #[test]

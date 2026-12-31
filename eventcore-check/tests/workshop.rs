@@ -164,9 +164,21 @@ fn concrete_witnesses_cannot_borrow_a_seed_from_another_revision() {
 #[test]
 fn empty_history_grounds_recursive_alternative_and_partial_thens_cover_both_fields() {
     // Given separate first and subsequent readings, not a union of their histories.
-    let findings = check(READINGS);
-    // Then each output field has evidence, though neither Then asserts both.
-    assert!(findings.is_empty(), "{findings:#?}");
+    let report = Workflow::parse(READINGS).unwrap().design_report(false);
+    // Then both fields are covered, but only the first value is copied directly.
+    assert_eq!(report.sources.len(), 1);
+    expect_finding(
+        &report.sources,
+        "first reading",
+        &["Recorded.value", "When Record.value"],
+    );
+    // The change (5 - 3) is calculated, not copied from the previous change.
+    assert_eq!(report.findings.len(), 1, "{:#?}", report.findings);
+    expect_finding(
+        &report.findings,
+        "next reading",
+        &["Recorded.change: no direct source", "calculat"],
+    );
 }
 
 #[test]
@@ -319,9 +331,15 @@ slices:
     let workflow = Workflow::load(&path);
     fs::remove_dir_all(dir).unwrap();
 
-    // Then the merged source supplies the missing history.
+    // Then the merged source supplies the missing history. Only the included
+    // slice's calculation question remains.
     let findings = workflow.unwrap().check();
-    assert!(findings.is_empty(), "{findings:#?}");
+    assert_eq!(findings.len(), 1, "{findings:#?}");
+    expect_finding(
+        &findings,
+        "readings.yaml:slices.Record.specs[0] next reading",
+        &["Recorded.change: no direct source"],
+    );
 }
 
 #[test]
