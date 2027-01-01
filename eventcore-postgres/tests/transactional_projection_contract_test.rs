@@ -221,6 +221,7 @@ struct CommitObservation {
 }
 
 struct CommitAcknowledgementProxy {
+    backend_pid: i32,
     store: PostgresProjectionStore,
     confirmation: tokio::sync::Mutex<Option<oneshot::Receiver<Result<(), String>>>>,
     task: AbortOnDrop<()>,
@@ -260,7 +261,11 @@ impl CommitAcknowledgementProxy {
             ))
             .await?;
 
+        let backend_pid = query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&pool)
+            .await?;
         Ok(Self {
+            backend_pid,
             store: PostgresProjectionStore::from_pool(pool),
             confirmation: tokio::sync::Mutex::new(Some(confirmation_receiver)),
             task,
@@ -287,6 +292,27 @@ impl CommitAcknowledgementProxy {
     async fn shutdown(mut self) {
         self.task.abort_and_join().await;
     }
+}
+
+// Closing the proxy's socket does not synchronously release the server's
+// session advisory lock. Observe the single proxied backend from a direct
+// connection before attempting recovery, without retrying the runner.
+async fn wait_for_disconnect(
+    observer: &Pool<Postgres>,
+    backend_pid: i32,
+) -> Result<(), FixtureError> {
+    timeout(RUN_TIMEOUT, async {
+        while query_scalar::<_, bool>("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pid = $1)")
+            .bind(backend_pid)
+            .fetch_one(observer)
+            .await?
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| FixtureError::TimedOut)?
 }
 
 async fn run_commit_acknowledgement_proxy(
@@ -1093,7 +1119,9 @@ impl TransactionalProjectionFixture for PostgresAtomicFixture {
         &mut self,
     ) -> Result<ContractRunOutcome, Self::Error> {
         if let Some(proxy) = self.commit_acknowledgement_proxy.take() {
+            let backend_pid = proxy.backend_pid;
             proxy.shutdown().await;
+            wait_for_disconnect(self.database.pool(), backend_pid).await?;
         }
         self.run_batch().await
     }
@@ -1835,6 +1863,33 @@ async fn source_identity_mismatch_stops_before_application_code() {
 async fn selection_identity_mismatch_stops_before_application_code() {
     assert_fixture_contract(|fixture| Box::pin(selection_identity_mismatch_contract(fixture)))
         .await;
+}
+
+#[tokio::test]
+async fn recovery_waits_for_the_failed_session_but_not_other_connections() {
+    assert_fixture_contract(|fixture| {
+        Box::pin(async move {
+            // Given a backend still alive on the server and an independent observer
+            let pool = fixture.database.pool();
+            let mut session = pool.acquire().await?;
+            let pid = query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *session)
+                .await?;
+            let mut recovery = std::pin::pin!(wait_for_disconnect(pool, pid));
+
+            // When the runner is ready before PostgreSQL notices the disconnect
+            assert!(
+                timeout(Duration::from_millis(50), &mut recovery)
+                    .await
+                    .is_err()
+            );
+            session.close().await?;
+
+            // Then recovery can proceed even though the observer is still connected
+            recovery.await
+        })
+    })
+    .await;
 }
 
 // Break caught: treating a failed commit acknowledgement as a proven rollback can cause an

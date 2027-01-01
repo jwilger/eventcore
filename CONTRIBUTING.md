@@ -224,6 +224,12 @@ Check membership with `cargo nextest show-config test-groups --workspace`.
 The PostgreSQL backend contracts use a separate schema per test, not a new
 physical database. The fixture drops its schema on return or panic. Older
 checkouts left `test_<uuid>` databases behind; the suite never deletes those.
+
+The transactional projection tests simulate a lost commit acknowledgement
+by disconnecting a proxy. Closing the socket does not mean PostgreSQL has
+released the session's advisory lock. Before starting recovery, the fixture
+checks `pg_stat_activity` for that backend PID and fails if it does not go
+away within two seconds. Do not retry the projection to hide a busy lock.
 For a disposable Compose volume, use the [reset instructions](#postgresql-tests-fail-with-versionmissing).
 
 ### Writing Tests
