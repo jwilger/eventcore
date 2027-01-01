@@ -91,7 +91,9 @@ None of these can be configured.
 | --- | --- |
 | Page size | 1,000 events |
 | Event filter | Events matching `Event::event_type_name()` or any of `Event::PREVIOUS_EVENT_TYPE_NAMES` (empty by default) |
-| Checkpoint save failure | Retry the same position without reapplying or moving on. Exhaustion returns `ProjectionError::Failed` |
+| Leadership acquisition | One attempt. Confirmed contention returns `ProjectionError::LeadershipBusy`; other acquisition errors return `ProjectionError::CoordinationFailed` |
+| Leadership check | After each read, checkpoint operation or sleep, before resuming. Failure returns `ProjectionError::LeadershipLost` without retrying |
+| Checkpoint save failure | While leadership holds, retry the same position without reapplying or moving on. Exhaustion returns `ProjectionError::Failed` |
 | Checkpoint reset | No API ([#74](https://github.com/jwilger/eventcore/issues/74)) |
 
 ### Value types

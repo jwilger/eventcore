@@ -4,12 +4,12 @@
 //! [`Projector`], [`ProjectionConfig`] holds its
 //! settings, and [`ProjectionError`] is what it returns when a run ends in
 //! failure. The crate root re-exports all three. The private
-//! `ProjectionRunner` connects the pure state machine in
+//! `run_as_leader` connects the pure state machine in
 //! `projection_pipeline` to the backend traits.
 
 use eventcore_types::{
     BackoffMultiplier, CheckpointStore, Event, EventReader, MaxConsecutiveFailures,
-    MaxRetryAttempts, Projector, StreamPosition,
+    MaxRetryAttempts, Projector, ProjectorCoordinator,
 };
 use std::time::Duration;
 
@@ -79,176 +79,75 @@ pub(crate) enum PollMode {
     Continuous,
 }
 
-/// Drives a `ProjectionPipeline` for one projector, dispatching the effects it
-/// yields to an event reader and an optional checkpoint store.
-///
-/// [`run_projection`] is the public entry point. It acquires leadership and
-/// then builds and runs one of these.
-pub(crate) struct ProjectionRunner<E, R, P, C>
-where
-    E: Event,
-    R: EventReader,
-    P: Projector<Event = E>,
-    C: CheckpointStore,
-{
+/// Keep the guard with the backend that owns both the lock and the checkpoint.
+async fn run_as_leader<P, B>(
     projector: P,
-    store: R,
-    checkpoint_store: Option<C>,
-    poll_mode: PollMode,
-    poll_config: PollConfig,
-    event_retry_config: EventRetryConfig,
-    _event: std::marker::PhantomData<E>,
-}
-
-/// A checkpoint store that loads nothing and saves nothing.
-///
-/// It is the type parameter of a runner built without a checkpoint store.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct NoCheckpointStore;
-
-/// The error type of [`NoCheckpointStore`], which never returns it.
-#[derive(Debug, Clone, Copy, thiserror::Error)]
-#[error("no checkpoint store configured")]
-pub(crate) struct NoCheckpointError;
-
-impl CheckpointStore for NoCheckpointStore {
-    type Error = NoCheckpointError;
-
-    async fn load(&self, _name: &str) -> Result<Option<StreamPosition>, Self::Error> {
-        Ok(None)
-    }
-
-    async fn save(&self, _name: &str, _position: StreamPosition) -> Result<(), Self::Error> {
-        Ok(())
-    }
-}
-
-impl<P, R> ProjectionRunner<P::Event, R, P, NoCheckpointStore>
+    backend: &B,
+    guard: &mut B::Guard,
+    config: ProjectionConfig,
+) -> Result<(), ProjectionError>
 where
     P: Projector,
     P::Event: Event + Clone,
     P::Context: Default,
-    R: EventReader,
+    P::Error: std::fmt::Debug,
+    B: EventReader + CheckpointStore + ProjectorCoordinator,
+    <B as EventReader>::Error: std::fmt::Display,
 {
-    /// Creates a batch-mode runner with default settings and no checkpoint
-    /// store.
-    pub(crate) fn new(projector: P, store: R) -> Self {
-        Self {
-            projector,
-            store,
-            checkpoint_store: None,
-            poll_mode: PollMode::Batch,
-            poll_config: PollConfig::default(),
-            event_retry_config: EventRetryConfig::default(),
-            _event: std::marker::PhantomData,
-        }
-    }
+    use crate::projection_pipeline::{
+        ProjectionEffect, ProjectionEffectResult, ProjectionPipeline, ProjectionStep,
+    };
 
-    /// Adds a checkpoint store, so the run resumes after the stored position
-    /// and saves a position after each event.
-    pub(crate) fn with_checkpoint_store<C: CheckpointStore>(
-        self,
-        checkpoint_store: C,
-    ) -> ProjectionRunner<P::Event, R, P, C> {
-        ProjectionRunner {
-            projector: self.projector,
-            store: self.store,
-            checkpoint_store: Some(checkpoint_store),
-            poll_mode: self.poll_mode,
-            poll_config: self.poll_config,
-            event_retry_config: self.event_retry_config,
-            _event: std::marker::PhantomData,
-        }
-    }
-}
-
-impl<E, R, P, C> ProjectionRunner<E, R, P, C>
-where
-    E: Event + Clone,
-    R: EventReader,
-    P: Projector<Event = E>,
-    P::Context: Default,
-    C: CheckpointStore,
-{
-    /// Sets whether the run ends on an empty page or keeps polling.
-    pub(crate) fn with_poll_mode(mut self, mode: PollMode) -> Self {
-        self.poll_mode = mode;
-        self
-    }
-
-    /// Sets the polling delays and the tolerance for failed reads.
-    pub(crate) fn with_poll_config(mut self, config: PollConfig) -> Self {
-        self.poll_config = config;
-        self
-    }
-
-    /// Sets how an event is retried after the projector answers `Retry`.
-    pub(crate) fn with_event_retry_config(mut self, config: EventRetryConfig) -> Self {
-        self.event_retry_config = config;
-        self
-    }
-
-    /// Runs the projection until the pipeline finishes.
-    ///
-    /// The pipeline yields effects (load or save a checkpoint, read a page,
-    /// sleep) and this loop performs them. [`run_projection`] documents the
-    /// behavior and the errors.
-    pub(crate) async fn run(self) -> Result<(), ProjectionError>
-    where
-        P::Error: std::fmt::Debug,
-        R::Error: std::fmt::Display,
-    {
-        use crate::projection_pipeline::{
-            ProjectionEffect, ProjectionEffectResult, ProjectionPipeline, ProjectionStep,
-        };
-
-        let mut pipeline = ProjectionPipeline::new(
-            self.projector,
-            self.poll_mode,
-            self.poll_config,
-            self.event_retry_config,
-        );
-        let mut step = pipeline.step();
-
-        loop {
-            match step {
-                ProjectionStep::Done(result) => return result,
-                ProjectionStep::Yield(ProjectionEffect::LoadCheckpoint { name }) => {
-                    let result = match &self.checkpoint_store {
-                        Some(cs) => cs.load(&name).await.map_err(|e| e.to_string()),
-                        None => Ok(None),
-                    };
-                    step = pipeline.resume(ProjectionEffectResult::CheckpointLoaded(result));
-                }
-                ProjectionStep::Yield(ProjectionEffect::ReadEvents { filter, page }) => {
-                    let result = self
-                        .store
+    let mut pipeline = ProjectionPipeline::new(
+        projector,
+        config.to_poll_mode(),
+        config.to_poll_config(),
+        config.to_event_retry_config(),
+    );
+    let mut step = pipeline.step();
+    loop {
+        let result = match step {
+            ProjectionStep::Done(result) => return result,
+            ProjectionStep::Yield(ProjectionEffect::LoadCheckpoint { name }) => {
+                ProjectionEffectResult::CheckpointLoaded(
+                    backend.load(&name).await.map_err(|e| e.to_string()),
+                )
+            }
+            ProjectionStep::Yield(ProjectionEffect::ReadEvents { filter, page }) => {
+                ProjectionEffectResult::EventsRead(
+                    backend
                         .read_event_results(filter, page)
                         .await
-                        .map_err(|e| e.to_string());
-                    step = pipeline.resume(ProjectionEffectResult::EventsRead(result));
-                }
-                ProjectionStep::Yield(ProjectionEffect::SaveCheckpoint { name, position }) => {
-                    let result = match &self.checkpoint_store {
-                        Some(cs) => cs.save(&name, position).await.map_err(|e| e.to_string()),
-                        None => Ok(()),
-                    };
-                    step = pipeline.resume(ProjectionEffectResult::CheckpointSaved(result));
-                }
-                ProjectionStep::Yield(ProjectionEffect::Sleep { duration }) => {
-                    tokio::time::sleep(duration).await;
-                    step = pipeline.resume(ProjectionEffectResult::Slept);
-                }
+                        .map_err(|e| e.to_string()),
+                )
             }
-        }
+            ProjectionStep::Yield(ProjectionEffect::SaveCheckpoint { name, position }) => {
+                ProjectionEffectResult::CheckpointSaved(
+                    backend
+                        .save_checkpoint_as_leader(guard, &name, position)
+                        .await
+                        .map_err(|e| e.to_string()),
+                )
+            }
+            ProjectionStep::Yield(ProjectionEffect::Sleep { duration }) => {
+                tokio::time::sleep(duration).await;
+                ProjectionEffectResult::Slept
+            }
+        };
+        // Resuming can synchronously apply the next event (including retries).
+        backend
+            .check_leadership(guard)
+            .await
+            .map_err(|e| ProjectionError::LeadershipLost(Box::new(e)))?;
+        step = pipeline.resume(result);
     }
 }
 
 /// Why a call to [`run_projection`] ended in failure.
 ///
-/// Both variants carry a message for a person to read. Neither carries a
-/// structured cause, so a caller that must tell causes apart has only the
-/// variant and the message text.
+/// When upgrading from 3.1.0, replace `LeadershipError` matches with
+/// [`LeadershipBusy`](Self::LeadershipBusy) for standby retries. Report
+/// coordination failures and lost leadership separately.
 #[derive(thiserror::Error, Debug)]
 pub enum ProjectionError {
     /// The run stopped after leadership was acquired.
@@ -281,19 +180,20 @@ pub enum ProjectionError {
     #[error("projection failed: {0}")]
     Failed(String),
 
-    /// Leadership for the projector's name was not acquired, so nothing was
-    /// read or applied.
-    ///
-    /// Usually another runner with the same name holds the lock, which is
-    /// the expected result for a standby instance: exit and let a supervisor
-    /// restart the process, or sleep and call [`run_projection`] again. A
-    /// lock request that failed for another reason, such as a database
-    /// error, is reported as this variant too, with only the message to tell
-    /// them apart
-    /// ([#94](https://github.com/jwilger/eventcore/issues/94)). Do not treat
-    /// it as proof that a leader exists.
+    /// Another runner held the lock. No events were read or applied.
+    #[error("another runner leads projector '{projector}'")]
+    LeadershipBusy {
+        /// The name requested by the standby.
+        projector: String,
+    },
+
+    /// The lock request failed before reading or applying any events.
     #[error("failed to acquire leadership: {0}")]
-    LeadershipError(String),
+    CoordinationFailed(#[source] Box<dyn std::error::Error + Send + Sync>),
+
+    /// Leadership could no longer be confirmed. An event may be replayed.
+    #[error("lost projection leadership: {0}")]
+    LeadershipLost(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 /// Settings for one call to [`run_projection`]: the mode, the polling delays,
@@ -520,7 +420,7 @@ impl ProjectionConfig {
 /// This polling runner takes the projector by value and borrows a backend that can read events
 /// across streams ([`EventReader`]), store checkpoints ([`CheckpointStore`])
 /// and grant leadership
-/// ([`ProjectorCoordinator`](eventcore_types::ProjectorCoordinator)). The
+/// ([`ProjectorCoordinator`]). The
 /// in-memory, SQLite and PostgreSQL stores each provide all three, so the
 /// store itself is the backend. The filesystem backend splits them across
 /// three types, which an application wraps in one struct that forwards to
@@ -531,12 +431,12 @@ impl ProjectionConfig {
 /// # One run
 ///
 /// 1. **Acquire leadership.** The backend is asked for the lock named by
-///    [`Projector::name`]. If it is not granted, the function returns
-///    [`ProjectionError::LeadershipError`] at once; it does not wait. The
-///    lock is held until the function returns or its future is dropped, so
-///    at most one runner per name applies events at a time. How far the lock
-///    reaches (one store value, one machine, or every process on a database)
-///    depends on the backend.
+///    [`Projector::name`]. The runner does not wait for another leader to
+///    finish. The lock's scope depends on the backend. The runner checks
+///    leadership after every read, checkpoint operation and sleep. PostgreSQL
+///    uses the lock session for these checks and checkpoint writes. A lost
+///    session cannot write progress through another connection, but the check
+///    cannot fence application code or undo effects already in flight.
 /// 2. **Load the checkpoint** stored under the projector's name. With no
 ///    checkpoint the run starts before the first event. The projector's
 ///    `Context` is created with `Default::default()` here and the same value
@@ -635,11 +535,10 @@ impl ProjectionConfig {
 ///
 /// # Errors
 ///
-/// Returns [`ProjectionError::LeadershipError`] when leadership was not
-/// acquired. Nothing was read or applied. The cause is usually another
-/// runner with the same name, but any failure of the lock request is
-/// reported the same way
-/// ([#94](https://github.com/jwilger/eventcore/issues/94)).
+/// Returns [`ProjectionError::LeadershipBusy`] for confirmed contention or
+/// [`ProjectionError::CoordinationFailed`] for any other acquisition error.
+/// Neither reads nor applies events. [`ProjectionError::LeadershipLost`]
+/// stops an active run as soon as a leadership check fails.
 ///
 /// Returns [`ProjectionError::Failed`] when:
 ///
@@ -777,27 +676,26 @@ where
     P::Event: Event + Clone,
     P::Context: Default,
     P::Error: std::fmt::Debug,
-    B: EventReader + CheckpointStore + eventcore_types::ProjectorCoordinator,
+    B: EventReader + CheckpointStore + ProjectorCoordinator,
     <B as EventReader>::Error: std::fmt::Display,
 {
     if let Some(warning) = B::PROJECTION_DEPRECATION {
         tracing::warn!(projector = projector.name(), "{warning}");
     }
 
-    // Acquire leadership for this projector
-    let guard = backend
+    let mut guard = backend
         .try_acquire(projector.name())
         .await
-        .map_err(|e| ProjectionError::LeadershipError(e.to_string()))?;
-
-    // Build and run the projection using the internal ProjectionRunner
-    let runner = ProjectionRunner::new(projector, backend)
-        .with_checkpoint_store(backend)
-        .with_poll_mode(config.to_poll_mode())
-        .with_poll_config(config.to_poll_config())
-        .with_event_retry_config(config.to_event_retry_config());
-
-    let outcome = runner.run().await;
+        .map_err(|error| {
+            if B::is_contention(&error) {
+                ProjectionError::LeadershipBusy {
+                    projector: projector.name().to_owned(),
+                }
+            } else {
+                ProjectionError::CoordinationFailed(Box::new(error))
+            }
+        })?;
+    let outcome = run_as_leader(projector, backend, &mut guard, config).await;
     if let Err(error) = backend.release(guard).await {
         tracing::warn!(error = %error, "failed to release projection leadership");
     }

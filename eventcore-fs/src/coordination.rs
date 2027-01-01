@@ -231,6 +231,10 @@ impl ProjectorCoordinator for FileProjectorCoordinator {
     type Error = FsCoordinationError;
     type Guard = FileLeadershipGuard;
 
+    fn is_contention(error: &Self::Error) -> bool {
+        matches!(error, FsCoordinationError::LeadershipNotAcquired { .. })
+    }
+
     /// Takes leadership for `subscription_name` if nobody holds its lock file,
     /// without waiting.
     ///

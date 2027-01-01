@@ -171,15 +171,19 @@ error type that describes the input, and keeps `handle` about business rules.
 ## `ProjectionError`
 
 `run_projection` returns
-[`ProjectionError`](https://docs.rs/eventcore/latest/eventcore/enum.ProjectionError.html),
-which has two variants, each carrying a message.
+[`ProjectionError`](../reference/errors.md#projectionerror). Three variants
+concern [leadership](projections.md#leadership):
 
-`LeadershipError` means leadership was not acquired, and nothing was read or
-applied. Usually another runner holds the lock for this projector's name,
-which is the normal result for a standby instance. A failed lock request, such
-as a database error, is reported as the same variant, a known defect ([#94]),
-so do not treat it as proof that a leader exists. See
-[Leadership](projections.md#leadership).
+- `LeadershipBusy { projector }` means another holder has the named lock.
+  This is the normal result for a standby. Try again later.
+- `CoordinationFailed(source)` means acquisition failed for a reason the
+  coordinator did not identify as contention. As with `LeadershipBusy`,
+  the runner has not read or applied any events.
+- `LeadershipLost(source)` means a leadership check failed during the run.
+  The runner stops. Work already done may be repeated on restart.
+
+The last two preserve the coordinator error through `std::error::Error::source`.
+Report it rather than treating an outage as a reason to stand by.
 
 A failure to *release* leadership is different. `run_projection` awaits
 release and [logs a warning](../how-to/observability.md#projections) on
@@ -197,7 +201,7 @@ a human which operation failed:
   the last error. Treat these diagnostics as application data, not text to
   show a client.
 - A failed checkpoint load ends the run immediately. A page read or a
-  checkpoint save ends the run only after exhausting its own retries. If a
+  checkpoint save has its own retries while leadership holds. If a
   save failed after the read model changed, a restart can repeat the update.
   See [Checkpoints](projections.md#checkpoints-and-the-delivery-guarantee).
 
@@ -207,6 +211,5 @@ error will stop at the same place.
 
 [#64]: https://github.com/jwilger/eventcore/issues/64
 [#88]: https://github.com/jwilger/eventcore/issues/88
-[#94]: https://github.com/jwilger/eventcore/issues/94
 [#95]: https://github.com/jwilger/eventcore/issues/95
 [#105]: https://github.com/jwilger/eventcore/issues/105

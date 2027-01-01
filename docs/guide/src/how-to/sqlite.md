@@ -200,9 +200,9 @@ does not mean a projector is running.
 return `SqliteCoordinationError::Io`; the store never falls back to a lock
 in memory. Use a database path SQLite can report as UTF-8. A non-UTF-8
 Unix path can work for writes but fails leadership acquisition with `Io`.
-`run_projection` reports either error as
-`ProjectionError::LeadershipError`, so check the message before assuming
-another runner is active.
+`run_projection` reports `LeadershipNotAcquired` as
+`ProjectionError::LeadershipBusy`. It returns `ProjectionError::CoordinationFailed`
+for `Io`, preserving the coordinator error as the source.
 
 Private in-memory and temporary databases keep a set of names in the store
 value instead. The standalone `SqliteProjectorCoordinator::new()` also

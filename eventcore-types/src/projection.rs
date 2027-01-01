@@ -373,8 +373,10 @@ pub trait Projector: Send + 'static {
     ///
     /// The runner stores the checkpoint under this name and takes the
     /// leadership lock under it. Two projectors with the same name on the
-    /// same store share one checkpoint and exclude each other, whatever their
-    /// types. A projector whose name changes finds no checkpoint and starts
+    /// same store share one checkpoint, whatever their types. Leadership is
+    /// exclusive only while the lock remains valid. After session loss a
+    /// successor can start before an in-flight callback finishes.
+    /// A projector whose name changes finds no checkpoint and starts
     /// again from the first event. That is the only way to rebuild a read
     /// model today ([#74](https://github.com/jwilger/eventcore/issues/74)), and
     /// the checkpoint stored under the old name stays behind.
@@ -1073,7 +1075,7 @@ impl<T: CheckpointStore + Sync> CheckpointStore for &T {
 ///
 /// # What an implementation must guarantee
 ///
-/// - **Mutual exclusion.** While a guard for a name exists,
+/// - **Mutual exclusion.** While a guard for a name remains valid,
 ///   [`try_acquire`](Self::try_acquire) for that name fails. Different names
 ///   do not affect each other.
 /// - **No waiting.** `try_acquire` answers at once whether or not the name is
@@ -1138,6 +1140,8 @@ impl<T: CheckpointStore + Sync> CheckpointStore for &T {
 ///     type Error = AlreadyLed;
 ///     type Guard = Leadership;
 ///
+///     fn is_contention(_: &AlreadyLed) -> bool { true }
+///
 ///     async fn try_acquire(&self, subscription_name: &str) -> Result<Self::Guard, Self::Error> {
 ///         let mut leaders = self.leaders.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 ///         if !leaders.insert(subscription_name.to_string()) {
@@ -1169,8 +1173,7 @@ pub trait ProjectorCoordinator {
     /// An implementation should let a caller tell "another runner holds the
     /// lock" from "the lock could not be requested", for example with two
     /// variants, since only the first is a normal outcome for a standby.
-    /// `run_projection` reports both as one variant that carries this error's
-    /// message ([#94](https://github.com/jwilger/eventcore/issues/94)).
+    /// Implement [`is_contention`](Self::is_contention) to identify the first.
     type Error: std::error::Error + Send + Sync + 'static;
 
     /// The proof of leadership, which ends leadership when it is dropped.
@@ -1193,6 +1196,48 @@ pub trait ProjectorCoordinator {
         &self,
         subscription_name: &str,
     ) -> impl Future<Output = Result<Self::Guard, Self::Error>> + Send;
+
+    /// Returns true only when another holder prevented acquisition. Unknown
+    /// failures default to an operational error, never a healthy standby.
+    fn is_contention(_error: &Self::Error) -> bool {
+        false
+    }
+
+    /// Confirms that this guard is still valid. The runner calls this after
+    /// each read, checkpoint operation and sleep, before processing its result.
+    /// The default suits locks that cannot expire while the guard lives.
+    /// Wrappers around session-based coordinators must forward this check.
+    ///
+    /// # Errors
+    ///
+    /// Return an error if leadership can no longer be confirmed. This ends the
+    /// run without retrying. It cannot undo a projector's external effects.
+    fn check_leadership(
+        &self,
+        _guard: &mut Self::Guard,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    /// Saves progress while holding leadership of `name`. The default calls
+    /// [`CheckpointStore::save`]. If leadership can expire independently,
+    /// override this to write through the owning session or otherwise fence
+    /// stale writers. Forward it when wrapping such a backend.
+    ///
+    /// # Errors
+    ///
+    /// A failed save is retryable only while leadership is still confirmed.
+    fn save_checkpoint_as_leader(
+        &self,
+        _guard: &mut Self::Guard,
+        name: &str,
+        position: StreamPosition,
+    ) -> impl Future<Output = Result<(), <Self as CheckpointStore>::Error>> + Send
+    where
+        Self: CheckpointStore,
+    {
+        self.save(name, position)
+    }
 
     /// Relinquishes leadership before the runner returns, even on an error.
     ///

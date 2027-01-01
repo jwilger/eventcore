@@ -108,9 +108,20 @@ mod fs_contract_suite {
         type Error = <FileProjectorCoordinator as ProjectorCoordinator>::Error;
         type Guard = <FileProjectorCoordinator as ProjectorCoordinator>::Guard;
 
+        fn is_contention(error: &Self::Error) -> bool {
+            FileProjectorCoordinator::is_contention(error)
+        }
+
         async fn try_acquire(&self, subscription_name: &str) -> Result<Self::Guard, Self::Error> {
             self.inner.try_acquire(subscription_name).await
         }
+    }
+
+    #[test]
+    fn coordination_io_errors_are_not_contention() {
+        // Given an unavailable lock directory, the caller must not stand by.
+        let error = eventcore_fs::FsCoordinationError::Io(std::io::ErrorKind::NotFound.into());
+        assert!(!FileProjectorCoordinator::is_contention(&error));
     }
 
     fn make_store() -> TempStore {

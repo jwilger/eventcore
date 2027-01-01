@@ -291,8 +291,11 @@ async fn a_second_runner_with_the_same_name_is_refused() {
     )
     .await;
 
-    // Then it returns at once with a leadership error and applies nothing
-    assert!(matches!(result, Err(ProjectionError::LeadershipError(_))));
+    // Then it reports contention at once and applies nothing
+    assert!(matches!(
+        result,
+        Err(ProjectionError::LeadershipBusy { .. })
+    ));
 
     // And the only way to stop the continuous runner is to drop its future
     leader.abort();

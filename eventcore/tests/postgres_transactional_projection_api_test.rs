@@ -10,11 +10,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
-use eventcore::postgres::{PostgresEventStore, projections::*};
+use eventcore::postgres::{
+    CoordinationError, PostgresEventStore, PostgresProjectorCoordinator, projections::*,
+};
 use eventcore::{
     CommandError, CommandLogic, CommandStreams, Event, NewEvents, ProjectionConfig, Projector,
     RetryPolicy, StreamDeclarations, StreamId, StreamPosition, execute, run_projection,
 };
+use eventcore_types::{CheckpointStore, ProjectorCoordinator};
 use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, postgres::PgPoolOptions, query, query_scalar};
@@ -72,7 +75,7 @@ impl IsolatedSchema {
                 .after_connect(move |connection, _metadata| {
                     let schema = pool_schema.clone();
                     Box::pin(async move {
-                        let _ = query("SELECT set_config('search_path', $1, false)")
+                        let _ = query("SELECT set_config('search_path', $1, false), set_config('application_name', $1, false)")
                             .bind(schema)
                             .execute(connection)
                             .await?;
@@ -299,6 +302,151 @@ impl Projector for LegacyAccountProjector {
     fn name(&self) -> &str {
         "legacy-account-total"
     }
+}
+
+#[tokio::test]
+async fn a_closed_pool_is_a_coordination_failure_with_a_source() -> TestResult {
+    // Given a failed lock request, not an existing leader,
+    let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+    pool.close().await;
+    let store = PostgresEventStore::from_pool(pool);
+    // When leadership is requested,
+    let error = run_projection(
+        LegacyAccountProjector {
+            total: Arc::default(),
+        },
+        &store,
+        ProjectionConfig::default(),
+    )
+    .await
+    .unwrap_err();
+    // Then a supervisor can inspect the actual cause without parsing text.
+    assert!(matches!(
+        error,
+        eventcore::ProjectionError::CoordinationFailed(_)
+    ));
+    assert!(matches!(
+        error
+            .source()
+            .and_then(|e| e.downcast_ref::<CoordinationError>()),
+        Some(CoordinationError::DatabaseError(sqlx::Error::PoolClosed))
+    ));
+    Ok(())
+}
+
+struct InterruptedLeader {
+    pool: PgPool,
+    name: String,
+    calls: Arc<AtomicI64>,
+    successor: Arc<std::sync::Mutex<Option<eventcore::postgres::CoordinationGuard>>>,
+    successor_position: StreamPosition,
+}
+
+impl Projector for InterruptedLeader {
+    type Event = AccountCredited;
+    type Error = std::convert::Infallible;
+    type Context = ();
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn apply(
+        &mut self,
+        _: AccountCredited,
+        _: StreamPosition,
+        _: &mut (),
+    ) -> Result<(), Self::Error> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            // Interrupt the owning session *during* the first callback, after
+            // any pre-apply check. Only target this fixture's own lock holder.
+            let successor = tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(async {
+                    let pid: i32 = query_scalar(
+                        "SELECT a.pid FROM pg_stat_activity a JOIN pg_locks l USING (pid)
+                    WHERE a.application_name = $1 AND l.locktype = 'advisory' AND l.granted",
+                    )
+                    .bind(&self.name)
+                    .fetch_one(&self.pool)
+                    .await
+                    .unwrap();
+                    let terminated: bool = query_scalar("SELECT pg_terminate_backend($1, 2000)")
+                        .bind(pid)
+                        .fetch_one(&self.pool)
+                        .await
+                        .unwrap();
+                    assert!(terminated);
+                    let coordinator = PostgresProjectorCoordinator::from_pool(self.pool.clone());
+                    let guard = coordinator.try_acquire(&self.name).await.unwrap();
+                    PostgresEventStore::from_pool(self.pool.clone())
+                        .save(&self.name, self.successor_position)
+                        .await
+                        .unwrap();
+                    guard
+                })
+            });
+            *self.successor.lock().unwrap() = Some(successor);
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_leader_cannot_overwrite_its_successor_or_apply_the_rest_of_the_page() -> TestResult
+{
+    let db = IsolatedSchema::create("lost").await?;
+    let outcome = AssertUnwindSafe(timeout(RUN_TIMEOUT, async {
+        // Given two events in one page and a leader whose session will end,
+        let store = PostgresEventStore::from_pool(db.pool.clone());
+        store.try_migrate().await?;
+        for amount in [1, 2] {
+            let _ = execute(
+                &store,
+                CreditAccount {
+                    account_id: StreamId::try_new("account")?,
+                    amount,
+                },
+                RetryPolicy::new(),
+            )
+            .await?;
+        }
+        let calls = Arc::new(AtomicI64::new(0));
+        let successor = Arc::new(std::sync::Mutex::new(None));
+        let successor_position = StreamPosition::new(Uuid::now_v7());
+        // When a second owner takes over before the first callback returns,
+        let result = run_projection(
+            InterruptedLeader {
+                pool: db.pool.clone(),
+                name: db.schema.clone(),
+                calls: calls.clone(),
+                successor: successor.clone(),
+                successor_position,
+            },
+            &store,
+            ProjectionConfig::default(),
+        )
+        .await;
+        // Then the old runner stops and the new owner's checkpoint survives.
+        let guard = successor.lock().unwrap().take().unwrap();
+        guard.release().await?;
+        assert_eq!(store.load(&db.schema).await?, Some(successor_position));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let error = result.unwrap_err();
+        assert!(matches!(
+            error,
+            eventcore::ProjectionError::LeadershipLost(_)
+        ));
+        assert!(
+            error
+                .source()
+                .is_some_and(|cause| cause.is::<CoordinationError>())
+        );
+        TestResult::Ok(())
+    }))
+    .catch_unwind()
+    .await;
+    db.cleanup().await?;
+    outcome.unwrap_or_else(|panic| resume_unwind(panic))?
 }
 
 // Break caught: hiding facade vocabulary or SQLx signature types forces consumers to depend on

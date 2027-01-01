@@ -97,14 +97,23 @@ constructor enforces.
 
 ### `ProjectionError`
 
-[`ProjectionError`](https://docs.rs/eventcore/3.1.0/eventcore/enum.ProjectionError.html) is returned by
-`run_projection`. It is defined in `eventcore`. A failure to release
-leadership is not a `ProjectionError`: the runner [logs a warning](../how-to/observability.md#projections)
-and returns the original result.
+`run_projection` returns `eventcore::ProjectionError`. The
+[3.1.0 enum](https://docs.rs/eventcore/3.1.0/eventcore/enum.ProjectionError.html)
+had a single `LeadershipError(String)` variant for acquisition errors.
+[Update matches](../how-to/projections-in-production.md#supervise-the-task)
+to handle the three leadership variants below. `Failed(String)` is unchanged.
+
+`CoordinationFailed` and `LeadershipLost` each hold the coordinator error
+as a `Box<dyn Error + Send + Sync>` and expose it through `Error::source`.
+A failure to release leadership is not a `ProjectionError`: the runner
+[logs a warning](../how-to/observability.md#projections) and returns the
+original result.
 
 | Variant | Occurs when | Retried | What to do |
 | --- | --- | --- | --- |
-| `LeadershipError(String)` | The coordinator returned an error from `try_acquire`. That covers another instance holding leadership and a failed lock request, such as a database error, and the variant does not distinguish them ([#94]) | No | Read the message. Treat "not acquired" as normal on a standby instance and call `run_projection` again later |
+| `LeadershipBusy { projector: String }` | `is_contention` confirmed another holder has the named lock | No | Stand by and call `run_projection` again later |
+| `CoordinationFailed(source)` | `try_acquire` failed without confirmed contention | No | Inspect the source and restore coordination before restarting |
+| `LeadershipLost(source)` | `check_leadership` failed during the run | No | Inspect the source. A new run must acquire leadership and may repeat work since the last checkpoint |
 | `Failed("projector apply failed for projector ...")` | `Projector::on_error` returned `FailureStrategy::Fatal` | No | Inspect the projector name, position and error, fix the cause and restart |
 | `Failed("projector apply failed after max retries ...")` | `on_error` returned `Retry` more times than `event_retry_max_attempts` allows | Already retried | Fix the cause before restarting |
 | `Failed("projector '...': cannot decode ...")` | A selected row could not be decoded and `on_decode_error` returned `Fatal` (the default) | No | Check the stream, position and event type. Restore schema compatibility. Choose `DecodeFailureStrategy::Skip` only if the model can safely omit this event |
@@ -142,7 +151,7 @@ schema's older word for a projector's checkpoint.
 | [`PostgresCheckpointError`](https://docs.rs/eventcore-postgres/3.1.0/eventcore_postgres/enum.PostgresCheckpointError.html) | `ConnectionFailed(sqlx::Error)` | `PostgresCheckpointStore::new` or `with_config` could not create the pool | No | Check the connection string and that the server is reachable |
 | `PostgresCheckpointError` | `DatabaseError(sqlx::Error)` | A checkpoint query failed, a stored position could not be decoded as a UUID, or the constructor failed to run the EventCore migrations. The constructor runs all of them, not a checkpoint-only migration ([#90]) | No | Read the wrapped error |
 | [`CoordinationError`](https://docs.rs/eventcore-postgres/3.1.0/eventcore_postgres/enum.CoordinationError.html) | `LeadershipNotAcquired { subscription_name }` | Another session holds the advisory lock for this projector | No | Treat as normal on a standby instance |
-| `CoordinationError` | `DatabaseError(sqlx::Error)` | Pool creation, connection acquisition, the lock query or explicit guard release failed. `run_projection` maps `try_acquire` errors to `ProjectionError::LeadershipError` ([#94]) but only warns on release errors | No | Read the wrapped error |
+| `CoordinationError` | `DatabaseError(sqlx::Error)` | Pool creation, connection acquisition, the lock query, a leadership ping or explicit guard release failed | No | Inspect the wrapped error. `run_projection` reports acquisition errors as `CoordinationFailed`, failed pings as `LeadershipLost` and release errors as warnings |
 
 `PostgresEventStore::migrate` and `ping` panic on failure; `try_migrate` and
 `try_ping` return the error. `eventcore-postgres` does not re-export `sqlx`,
@@ -308,7 +317,6 @@ covered in
 [#87]: https://github.com/jwilger/eventcore/issues/87
 [#88]: https://github.com/jwilger/eventcore/issues/88
 [#90]: https://github.com/jwilger/eventcore/issues/90
-[#94]: https://github.com/jwilger/eventcore/issues/94
 [#95]: https://github.com/jwilger/eventcore/issues/95
 [#100]: https://github.com/jwilger/eventcore/issues/100
 [#101]: https://github.com/jwilger/eventcore/issues/101

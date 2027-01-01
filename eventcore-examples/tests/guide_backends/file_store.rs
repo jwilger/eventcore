@@ -84,8 +84,20 @@ impl ProjectorCoordinator for FileBackend {
     type Error = FsCoordinationError;
     type Guard = FileLeadershipGuard;
 
+    fn is_contention(error: &Self::Error) -> bool {
+        FileProjectorCoordinator::is_contention(error)
+    }
+
     async fn try_acquire(&self, subscription_name: &str) -> Result<Self::Guard, Self::Error> {
         self.leadership.try_acquire(subscription_name).await
+    }
+
+    async fn check_leadership(&self, guard: &mut Self::Guard) -> Result<(), Self::Error> {
+        self.leadership.check_leadership(guard).await
+    }
+
+    async fn release(&self, guard: Self::Guard) -> Result<(), Self::Error> {
+        self.leadership.release(guard).await
     }
 }
 // ANCHOR_END: projection_backend

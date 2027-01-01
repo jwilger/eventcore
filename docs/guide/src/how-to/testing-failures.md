@@ -237,12 +237,21 @@ stays at the first event and a restart fails at the same position. If you
 opt into `DecodeFailureStrategy::Skip`, assert that the last event is
 applied and a restart does not revisit the skipped row.
 
-For a checkpoint failure, wrap `CheckpointStore::save` to fail its first
-call and record each position it receives. Assert that the runner saves the
-same position twice but calls `apply` only once. Then fail every save: with
+For a checkpoint failure, wrap `ProjectorCoordinator::save_checkpoint_as_leader`
+to fail its first call and record each position it receives. Pass the guard
+on later calls and [forward the other coordinator hooks](custom-backend.md#implement-projectorcoordinator).
+Wrapping only `CheckpointStore::save` misses backends that write directly
+through the guard.
+
+Assert that the runner tries to save the same position twice but calls
+`apply` only once. Then fail every save: with
 the defaults, the initial attempt and five retries must end in
 `ProjectionError::Failed` before the next event is applied. Restart against
 the working store to check that redelivery leaves the read model correct.
+
+Test leadership loss separately. Have `check_leadership` fail after a retry
+sleep. Expect `ProjectionError::LeadershipLost` with the original source
+and no further attempt, even with retries left.
 
 ## Test an automation's crash windows
 

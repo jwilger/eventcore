@@ -68,7 +68,7 @@ pub(crate) async fn run_catalog_when_leader(
     loop {
         let projector = CatalogProjector::new("catalog", Arc::clone(&catalog));
         match run_projection(projector, store, catalog_config()).await {
-            Err(ProjectionError::LeadershipError(_)) => tokio::time::sleep(retry_every).await,
+            Err(ProjectionError::LeadershipBusy { .. }) => tokio::time::sleep(retry_every).await,
             finished => return finished,
         }
     }
@@ -306,7 +306,10 @@ async fn a_second_instance_is_turned_away_while_the_first_leads() {
     .await;
 
     // Then: it returns at once with a leadership error and processes nothing
-    assert!(matches!(second, Err(ProjectionError::LeadershipError(_))));
+    assert!(matches!(
+        second,
+        Err(ProjectionError::LeadershipBusy { .. })
+    ));
 
     stop.send(true).expect("leader is listening");
     assert!(leader.await.expect("leader joins").is_ok());

@@ -172,9 +172,11 @@ between two connections is reported
 longer deserializes, and repeats on every command over that stream.
 
 Have the [task supervisor](projections-in-production.md#supervise-the-task)
-count and alert on failed runs. Not every stop emits an ERROR: a failed
-initial checkpoint load, for example, is only returned by the runner. If
-your alerts watched for the old checkpoint warnings, switch them to
+count and alert on failed runs. Count `ProjectionError::LeadershipBusy`
+separately: a standby expects it. Report `CoordinationFailed` and
+`LeadershipLost` with their source errors. Not every stop emits an ERROR:
+a failed initial checkpoint load, for example, is only returned by the
+runner. If your alerts watched for the old checkpoint warnings, switch them to
 `Retrying checkpoint save` and `Checkpoint save retries exhausted`. Watch
 both skip warnings too: a projection can catch up while omitting work.
 

@@ -16,7 +16,7 @@ Builds read models by consuming the global event stream. Projections are poll-ba
 
 ## Overview
 
-The projection system implements the "Q" side of CQRS. Projectors consume events from the global stream, apply them to read models, and checkpoint their progress. A coordination layer ensures only one instance of each projector runs at a time in distributed deployments.
+The projection system implements the "Q" side of CQRS. Projectors consume events from the global stream, apply them to read models, and checkpoint their progress. A coordinator grants one leader per projector name within its lock scope. Session loss can overlap an in-flight callback with a successor; external effects must tolerate replay.
 
 ## Architecture
 
@@ -60,7 +60,8 @@ run_projection(projector, &backend, config)
 **ProjectorCoordinator** — Leader election:
 
 - `try_acquire(subscription_name)` → Guard or error
-- Non-blocking (ADR-028): returns immediately, caller decides what to do on failure
+- Non-blocking (ADR-028): `is_contention` distinguishes `LeadershipBusy` from `CoordinationFailed`. Only contention is normal for a standby.
+- `check_leadership` after each read, checkpoint operation or sleep; stop with `LeadershipLost` on failure. PostgreSQL checks and `save_checkpoint_as_leader` use the session that owns the lock.
 - `release(guard).await` before returning success or error; a release failure warns without replacing the result. Guard drop is the cancellation fallback and can take time to reach a remote server.
 
 ### Subscription Filtering (EventFilter)
@@ -145,10 +146,9 @@ run_projection(my_projector, &backend, config).await?;
 Handles leadership acquisition automatically. Both batch and continuous
 modes are supported.
 
-**Internal implementation**: `ProjectionRunner` is a crate-internal struct
-used by `run_projection()`. It is not part of the public API.
-`PollConfig`, `PollMode`, `EventRetryConfig`, and `NoCheckpointStore` are
-also internal types.
+**Internal implementation**: `run_as_leader` dispatches `ProjectionPipeline`
+effects with the acquired guard. `PollConfig`, `PollMode` and
+`EventRetryConfig` are internal types.
 
 ## Related Systems
 

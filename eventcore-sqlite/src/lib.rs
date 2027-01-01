@@ -1331,6 +1331,10 @@ impl ProjectorCoordinator for SqliteEventStore {
     type Error = SqliteCoordinationError;
     type Guard = SqliteCoordinationGuard;
 
+    fn is_contention(error: &Self::Error) -> bool {
+        SqliteProjectorCoordinator::is_contention(error)
+    }
+
     /// Tries once without waiting for another leader. File stores use Tokio's
     /// blocking pool to open and lock a sidecar, not a SQLite transaction.
     ///
@@ -1622,6 +1626,10 @@ impl SqliteProjectorCoordinator {
 impl ProjectorCoordinator for SqliteProjectorCoordinator {
     type Error = SqliteCoordinationError;
     type Guard = SqliteCoordinationGuard;
+
+    fn is_contention(error: &Self::Error) -> bool {
+        matches!(error, SqliteCoordinationError::LeadershipNotAcquired { .. })
+    }
 
     /// Takes leadership for `subscription_name` if nobody holds it, without
     /// waiting.

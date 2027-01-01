@@ -242,16 +242,39 @@ the run; a restart resumes from whatever `load` returns.
 ```
 
 `try_acquire` returns a guard or an error. Do not wait for another holder to
-let go. The runner tries once and maps both contention and a failed lock
-request to `ProjectionError::LeadershipError` ([#94]).
+let go. The runner tries once. Implement the following hooks to tell it
+what happened and how to keep working under the guard:
+
+- `is_contention(error: &Self::Error) -> bool` defaults to `false`. Return
+  `true` only when the error confirms another holder has the lock. The runner
+  then returns `ProjectionError::LeadershipBusy { projector }`. Otherwise it
+  returns `ProjectionError::CoordinationFailed` with the error as its source.
+  If you keep the default, even a busy lock looks like a failure to a standby.
+- `check_leadership(&self, guard: &mut Self::Guard)` defaults to `Ok(())`.
+  Override it if leadership can lapse while the guard lives. The runner
+  checks after each read, checkpoint operation or sleep, before resuming
+  the pipeline. An error stops the run with `ProjectionError::LeadershipLost`
+  and preserves the error as its source.
+- `save_checkpoint_as_leader(&self, guard: &mut Self::Guard, name: &str, position: StreamPosition)`
+  is available when `Self: CheckpointStore`. It defaults to `CheckpointStore::save`.
+  If leadership can lapse, tie the write itself to the guard, including on
+  retries. For example, PostgreSQL writes through the session holding the
+  lock. A check followed by a write on a different session leaves a window
+  for another runner to take over. Return the checkpoint store's error for
+  a failed save. The runner retries the save only if the leadership check
+  succeeds.
 
 After acquiring leadership, `run_projection` awaits `backend.release(guard)`
 before returning either success or failure. The default implementation drops
 the guard synchronously, which is enough for `LedgerStore`. Override
 `ProjectorCoordinator::release` if unlocking takes asynchronous work. Return
 any error to the runner: it [logs a warning](observability.md#projections)
-without changing the run result. Forward `release` as well as `try_acquire`
-if you wrap such a coordinator.
+without changing the run result.
+
+**Upgrading a wrapper:** Forward `try_acquire`, `is_contention`,
+`check_leadership`, `save_checkpoint_as_leader` and `release` to the wrapped
+backend. The defaults let an old wrapper compile while silently dropping
+its backend's contention classification, session checks or guarded writes.
 
 Cancellation can drop the guard without finishing `release`. Make `Drop`
 safe without a runtime or a spawned task. For example, [PostgreSQL](postgres.md#projector-leadership)
@@ -354,7 +377,6 @@ Last, run your application's commands and a projection on the store through
 [#67]: https://github.com/jwilger/eventcore/issues/67
 [#77]: https://github.com/jwilger/eventcore/issues/77
 [#88]: https://github.com/jwilger/eventcore/issues/88
-[#94]: https://github.com/jwilger/eventcore/issues/94
 [#95]: https://github.com/jwilger/eventcore/issues/95
 [#105]: https://github.com/jwilger/eventcore/issues/105
 [#107]: https://github.com/jwilger/eventcore/issues/107

@@ -558,6 +558,10 @@ impl ProjectorCoordinator for InMemoryEventStore {
     type Error = InMemoryCoordinationError;
     type Guard = InMemoryCoordinationGuard;
 
+    fn is_contention(error: &Self::Error) -> bool {
+        InMemoryProjectorCoordinator::is_contention(error)
+    }
+
     /// Takes leadership for `subscription_name` if nobody holds it, without
     /// waiting.
     ///
@@ -745,6 +749,13 @@ impl InMemoryProjectorCoordinator {
 impl ProjectorCoordinator for InMemoryProjectorCoordinator {
     type Error = InMemoryCoordinationError;
     type Guard = InMemoryCoordinationGuard;
+
+    fn is_contention(error: &Self::Error) -> bool {
+        matches!(
+            error,
+            InMemoryCoordinationError::LeadershipNotAcquired { .. }
+        )
+    }
 
     /// Takes leadership for `subscription_name` if nobody holds it, without
     /// waiting.

@@ -154,7 +154,8 @@ connection.
 A running projector holds more. Its leadership is a session-scoped advisory
 lock, which PostgreSQL ties to the connection that took it, so the store
 keeps one connection out of the pool for as long as the projection runs, in
-addition to the connections it borrows to read events and save checkpoints.
+addition to the connections the legacy runner borrows to load the checkpoint
+and read events. It saves checkpoints on the connection that owns the lock.
 
 Size `max_connections` as the number of projectors the process runs, plus
 the number of commands you want in flight at once, plus headroom for
@@ -195,19 +196,19 @@ until it sees an empty page. With sustained writes that may never happen.
 
 The checkpoint is a row in `eventcore_subscription_versions` keyed by the
 projector's name. A legacy runner that finds the name locked returns
-`ProjectionError::LeadershipError` at once.
+`ProjectionError::LeadershipBusy { projector }` without waiting for the holder.
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_backends/postgres.rs:leadership}}
 ```
 
-The same error comes back, after `acquire_timeout`, when the pool had no
-connection to take the lock on. The variant does not distinguish these
-cases ([#94]). When several instances each start every projector, all but one get
-this error and must try again later, or the projector stops for good when the
-leader exits;
-[Run projections in production](projections-in-production.md#run-more-than-one-instance)
-shows the standby loop. If the leader crashes, PostgreSQL releases the lock
+Only `LeadershipBusy` belongs in the
+[standby loop](projections-in-production.md#run-more-than-one-instance).
+If no connection becomes available within `acquire_timeout`, or the lock
+query fails, the runner returns `ProjectionError::CoordinationFailed` with
+the coordinator error as its source. Report that failure.
+
+If the leader crashes, PostgreSQL releases the lock
 when it ends the dead session, which after a network partition depends on the
 server's TCP keepalive settings.
 
@@ -223,14 +224,31 @@ source is not enough. Use a direct connection or a
 [session-mode pooler](#size-it-for-what-holds-connections).
 
 The lock prevents a second acquisition only while the owning session lives.
-The legacy runner reads and saves checkpoints on other connections, so it
-can keep working if its leadership session dies and another runner takes
-its place ([#204](https://github.com/jwilger/eventcore/issues/204)). The
-transactional runner writes through the lock-owning session instead.
+With `PostgresEventStore`, `run_projection` pings that session after each
+checkpoint load or save, page read and sleep, before resuming the pipeline.
+That includes before applying the next event and before retrying work. If
+the ping fails, the run stops with `ProjectionError::LeadershipLost`. Every
+checkpoint write, including a retry, uses the lock-owning session. A runner
+that loses it cannot advance the checkpoint through a fresh connection.
+
+A ping does not make `apply` atomic with the checkpoint. The session can
+end just after a successful check. A callback can still run while a new
+leader takes over, and an external effect can succeed without its position
+being saved. Make updates safe to replay and deduplicate external effects.
+For atomic read-model changes and progress, use the
+[transactional runner](postgres-transactional-projections.md).
 
 **Stop all old legacy runners before upgrading.** In 3.1.0 they hashed the
 name without the prefix, so an old and a new runner could both take
-leadership. The transactional key has not changed. Sharing a lock does not
+leadership. Older runners also saved checkpoints on other connections and
+could continue after losing the session. If you wrap `PostgresEventStore`,
+[forward the coordinator hooks](custom-backend.md#implement-projectorcoordinator)
+to preserve the checks and session-bound writes. `save_checkpoint_as_leader`
+accepts only a guard acquired for that name by the same store or one of its
+clones. A standalone coordinator or another store, even one built from the
+same pool, cannot supply that guard.
+
+The transactional key has not changed. Sharing a lock does not
 share progress: [switching runners still requires replay](postgres-transactional-projections.md#move-from-run_projection).
 
 After acquiring leadership, `run_projection` awaits release before returning
@@ -303,7 +321,9 @@ the server's log second.
 | The same on every event insert, with "permission denied for table" in the log | The role lacks a grant, most often `UPDATE` on `eventcore_events` ([#106]). | Grant it, as [described above](#give-the-application-a-restricted-role). |
 | The same on every command, right after deployment | The migrations have not run. The log says `relation "eventcore_events" does not exist`. | Run `try_migrate`. |
 | `CommandError::ConcurrencyError` on every execution of a command | A trigger or unique index of your own on `eventcore_events` refused the row. The store reports every SQLSTATE `23505` and `P0001` as `VersionConflict`, which `execute` retries until the policy is exhausted, a known defect ([#105]). | Read the `error` field of the logged `[postgres.version_conflict]` warning, which holds the database's message. |
-| `ProjectionError::LeadershipError` | Another session holds the lock, the pool was exhausted, or the lock request failed. | Retry later; check the message, connectivity and pool size. |
+| `ProjectionError::LeadershipBusy` | Another session holds the lock. | Try again later. |
+| `ProjectionError::CoordinationFailed` | The pool was exhausted or the lock request failed. | Inspect the source, connectivity and pool size. |
+| `ProjectionError::LeadershipLost` | The leadership session failed a check during the run. | Inspect the source and restore connectivity. Expect possible replay when a runner takes over. |
 | Commands time out while projectors run | Projectors hold their leadership connections and the pool is exhausted. | Raise `max_connections` or give projectors their own pool. |
 | SQLSTATE `P0002` from your own SQL | Something tried to `UPDATE` or `DELETE` an event. | Record a compensating event instead. |
 
@@ -319,7 +339,6 @@ and metrics, as [Observe execution](observability.md) shows.
 [#85]: https://github.com/jwilger/eventcore/issues/85
 [#86]: https://github.com/jwilger/eventcore/issues/86
 [#90]: https://github.com/jwilger/eventcore/issues/90
-[#94]: https://github.com/jwilger/eventcore/issues/94
 [#95]: https://github.com/jwilger/eventcore/issues/95
 [#105]: https://github.com/jwilger/eventcore/issues/105
 [#106]: https://github.com/jwilger/eventcore/issues/106

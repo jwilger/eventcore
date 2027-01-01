@@ -363,6 +363,13 @@ and to the merge methods. If you already have a wrapper, forward
 payload fails the whole poll and your projector's `on_decode_error` cannot
 decide what to do at that position.
 
+Forward `try_acquire`, `is_contention`, `check_leadership` and `release` to
+`FileProjectorCoordinator`. Without `is_contention`, a busy lock looks like
+`CoordinationFailed` rather than `LeadershipBusy`. Because the file coordinator
+is separate from the checkpoint store, the wrapper can use the default
+[`save_checkpoint_as_leader`](custom-backend.md#implement-projectorcoordinator),
+which calls the wrapper's `CheckpointStore::save`.
+
 `FileCheckpointStore::open` flushes each checkpoint before replacing the old
 file and flushes `checkpoints/` afterwards. A directory flush error means the
 new value is visible but might not survive a crash. Retry the same position.

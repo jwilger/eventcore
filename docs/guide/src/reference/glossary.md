@@ -250,8 +250,9 @@ has no counterpart. See
 
 **Leadership.** The right to run a projector under its name, which
 `run_projection` acquires through a leadership lock before it reads anything.
-A competing `run_projection` gets `ProjectionError::LeadershipError`. How
-far the lock reaches depends on the [backend](../concepts/projections.md#leadership).
+`LeadershipBusy` means another holder has the lock, `CoordinationFailed`
+means the request failed, and `LeadershipLost` means a check failed during
+the run. How far the lock reaches depends on the [backend](../concepts/projections.md#leadership).
 On PostgreSQL the transactional runner and resets share that lock in the
 same database, but not the legacy checkpoint.
 

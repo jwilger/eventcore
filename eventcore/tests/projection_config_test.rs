@@ -91,6 +91,9 @@ struct TestBackend {
     event_store: InMemoryEventStore,
     checkpoint_store: InMemoryCheckpointStore,
     coordinator: InMemoryProjectorCoordinator,
+    expire_on_read: bool,
+    expires_at: Option<tokio::time::Instant>,
+    expired: std::sync::atomic::AtomicBool,
 }
 
 impl TestBackend {
@@ -99,6 +102,9 @@ impl TestBackend {
             event_store: InMemoryEventStore::new(),
             checkpoint_store: InMemoryCheckpointStore::new(),
             coordinator: InMemoryProjectorCoordinator::new(),
+            expire_on_read: false,
+            expires_at: None,
+            expired: false.into(),
         }
     }
 }
@@ -106,12 +112,16 @@ impl TestBackend {
 impl EventReader for TestBackend {
     type Error = eventcore_types::EventStoreError;
 
-    fn read_events<E: Event>(
+    async fn read_events<E: Event>(
         &self,
         filter: EventFilter,
         page: EventPage,
-    ) -> impl Future<Output = Result<Vec<(E, StreamPosition)>, Self::Error>> + Send {
-        self.event_store.read_events(filter, page)
+    ) -> Result<Vec<(E, StreamPosition)>, Self::Error> {
+        let rows = self.event_store.read_events(filter, page).await?;
+        if self.expire_on_read {
+            self.expired.store(true, Ordering::SeqCst);
+        }
+        Ok(rows)
     }
 }
 
@@ -137,6 +147,23 @@ impl CheckpointStore for TestBackend {
 impl ProjectorCoordinator for TestBackend {
     type Error = eventcore_memory::InMemoryCoordinationError;
     type Guard = eventcore_memory::InMemoryCoordinationGuard;
+
+    fn is_contention(error: &Self::Error) -> bool {
+        InMemoryProjectorCoordinator::is_contention(error)
+    }
+
+    async fn check_leadership(&self, _: &mut Self::Guard) -> Result<(), Self::Error> {
+        if self.expired.load(Ordering::SeqCst)
+            || self
+                .expires_at
+                .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        {
+            return Err(Self::Error::LockPoisoned {
+                message: "lost test lock".into(),
+            });
+        }
+        Ok(())
+    }
 
     fn try_acquire(
         &self,
@@ -356,6 +383,46 @@ impl Projector for AlwaysFailRetryProjector {
 }
 
 #[tokio::test(start_paused = true)]
+async fn leadership_loss_during_read_or_retry_sleep_stops_before_the_next_apply() {
+    use std::error::Error;
+
+    for expire_on_read in [true, false] {
+        // Given one event and a lock lost during the read or halfway through backoff,
+        let backend = TestBackend {
+            expire_on_read,
+            expires_at: (!expire_on_read)
+                .then(|| tokio::time::Instant::now() + Duration::from_millis(50)),
+            ..TestBackend::new()
+        };
+        let counter_id = StreamId::try_new("counter-1").unwrap();
+        let writes = StreamWrites::new()
+            .register_stream(counter_id.clone(), StreamVersion::new(0))
+            .unwrap()
+            .append(CounterIncremented { counter_id })
+            .unwrap();
+        let _ = backend.append_events(writes).await.unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        // When every application requests a retry after 100 ms,
+        let error = run_projection(
+            AlwaysFailRetryProjector::new(calls.clone()),
+            &backend,
+            ProjectionConfig::default().event_retry_delay(Duration::from_millis(100)),
+        )
+        .await
+        .unwrap_err();
+
+        // Then no callback starts after expiry, and the original cause is inspectable.
+        assert_eq!(calls.load(Ordering::SeqCst), usize::from(!expire_on_read));
+        assert!(matches!(error, ProjectionError::LeadershipLost(_)));
+        assert!(
+            matches!(error.source().and_then(|e| e.downcast_ref::<eventcore_memory::InMemoryCoordinationError>()),
+            Some(eventcore_memory::InMemoryCoordinationError::LockPoisoned { message }) if message == "lost test lock")
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn event_retry_max_attempts_limits_retries_via_config() {
     // Given: A backend with one seeded event
     let backend = TestBackend::new();
@@ -526,14 +593,8 @@ async fn max_consecutive_poll_failures_stops_projection_via_config() {
 // Leadership coordination tests (migrated from projection_runner_test)
 // ============================================================================
 
-/// Integration test for ADR-029: run_projection returns LeadershipError when lock held
-///
-/// Scenario: run_projection returns LeadershipError when leadership cannot be acquired
-/// - Given a backend where leadership is already held by another process
-/// - When run_projection is called
-/// - Then it should return ProjectionError::LeadershipError
 #[tokio::test]
-async fn run_projection_returns_leadership_error_when_lock_already_held() {
+async fn run_projection_names_the_busy_projector_when_lock_already_held() {
     // Given: A backend with leadership already held for the projector's subscription
     let backend = TestBackend::new();
 
@@ -551,11 +612,9 @@ async fn run_projection_returns_leadership_error_when_lock_already_held() {
     // When: run_projection is called
     let result = run_projection(projector, &backend, ProjectionConfig::default()).await;
 
-    // Then: It should return a LeadershipError
+    // Then: the caller can stand by without parsing the backend's message.
     assert!(
-        matches!(result, Err(ProjectionError::LeadershipError(_))),
-        "expected LeadershipError, got {:?}",
-        result
+        matches!(result, Err(ProjectionError::LeadershipBusy { projector }) if projector == "event-counter")
     );
 }
 

@@ -280,13 +280,15 @@ async fn contend_for_leadership(database_url: String) -> Result<(), Box<dyn Erro
     )
     .await;
 
-    if let Err(ProjectionError::LeadershipError(reason)) = &outcome {
-        eprintln!("another instance is projecting the catalog: {reason}");
+    if let Err(ProjectionError::LeadershipBusy { projector }) = &outcome {
+        eprintln!("another instance is projecting {projector}");
     }
     // ANCHOR_END: leadership
 
     // Then: it is refused at once and applies nothing
-    assert!(matches!(outcome, Err(ProjectionError::LeadershipError(_))));
+    assert!(
+        matches!(outcome, Err(ProjectionError::LeadershipBusy { projector }) if projector == "catalog")
+    );
     assert_eq!(*applied.lock().expect("counter lock"), 0);
 
     // And: once the leader lets go, the projector runs here

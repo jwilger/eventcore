@@ -141,6 +141,8 @@ async fn lock_directory_failure_must_not_grant_local_leadership() {
     // When acquisition fails, it is neither contention nor a local success.
     let error = store.try_acquire(NAME).await.unwrap_err();
     assert!(matches!(error, SqliteCoordinationError::Io(_)));
+    assert!(!SqliteEventStore::is_contention(&error));
+    assert!(!eventcore_sqlite::SqliteProjectorCoordinator::is_contention(&error));
 
     // Then correcting the directory permits a retry.
     std::fs::remove_file(obstruction).unwrap();

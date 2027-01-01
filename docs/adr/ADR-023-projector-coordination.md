@@ -75,9 +75,18 @@ errors warn without replacing the run result. The default drops a synchronous
 guard. PostgreSQL explicitly unlocks and closes the owning session; fallback
 discards the session without returning it to the pool. Both PostgreSQL
 runners and reset now use the transactional runner's namespaced key in the
-destination database. This prevents overlap there, not sequential processing
+destination database. This excludes simultaneous lock holders, not sequential processing
 from independent checkpoints. Stop pre-change legacy processes before
 upgrading; see [migration guidance](../guide/src/how-to/postgres-transactional-projections.md#move-from-run_projection).
+
+**Session validity and contention (#94, #204).** Only confirmed contention
+means a standby should wait. Other acquisition errors retain their source.
+After each read, checkpoint operation or sleep the polling runner checks the
+guard before applying another event or retrying. A check alone would leave a
+race between checking and saving. PostgreSQL therefore writes the checkpoint
+on the advisory-lock session itself, never on a replacement connection. A
+failed check stops the run, but cannot revoke a callback already in progress.
+For atomic read-model writes and progress use ADR-0050 instead.
 
 ## Rationale
 

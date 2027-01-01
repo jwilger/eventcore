@@ -66,8 +66,9 @@ shows how to combine them.
 ## One run, step by step
 
 1. **Acquire leadership.** `run_projection` asks the store for the lock named
-   after the projector. If it does not get the lock, it returns
-   `ProjectionError::LeadershipError` at once. It does not wait.
+   after the projector. It returns `ProjectionError::LeadershipBusy` rather
+   than waiting for another holder. If the request itself fails, it returns
+   `ProjectionError::CoordinationFailed`.
 2. **Load the checkpoint** stored under the projector's name. If there is
    none, the run starts before the first event.
 3. **Read a page.** It asks the store for up to 1,000 events of the
@@ -174,9 +175,10 @@ or the projector explicitly skips the event. This relies on the store not
 adding events behind a saved position. On PostgreSQL a late commit or clock skew can break
 that assumption ([#67], [below](#ordering-and-the-postgresql-caveat)).
 
-If a checkpoint save fails, the runner retries **only the save**, at the same
-position. It does not repeat `apply`, reconsider a skip or process the next
-event while it waits. Each save gets its own `max_consecutive_poll_failures`
+If a checkpoint save fails and [leadership](#leadership) still holds, the
+runner retries **only the save**, at the same position. It does not repeat
+`apply`, reconsider a skip or process the next event while it waits.
+Each save gets its own `max_consecutive_poll_failures`
 retries, spaced by `poll_failure_backoff`, independent of read failures and
 previous saves. By default that is one attempt and five retries, 100 ms apart.
 If the last attempt fails, the runner logs an error and returns
@@ -275,20 +277,19 @@ between `Fatal` and `Skip`.
 
 Events must be applied in order by one runner at a time, or two processes
 would interleave updates and overwrite each other's checkpoints, so
-`run_projection` holds a lock named after the projector for as long as it
-runs. A second runner with the same name is turned away:
+`run_projection` takes a lock named after the projector. While the lock is
+held, a second runner with the same name is turned away:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_concepts/projections.rs:leadership}}
 ```
 
-The caller decides what being turned away means: exit and let a supervisor
-restart the process later, or sleep and try again to act as a standby. `LeadershipError` does not always mean that another runner holds
-the lock. Every failure to acquire it is reported as this variant, including a
-failed database call, and only the message text differs, a known defect
-([#94]). A standby loop that treats `LeadershipError` as "someone else is
-leading" will wait quietly through a database outage, so log the message and
-how long the loop has been waiting.
+Only `LeadershipBusy { projector }` confirms that someone else holds the
+lock. A [standby](../how-to/projections-in-production.md#run-more-than-one-instance)
+can sleep and try again. `CoordinationFailed` means the request failed, and
+`LeadershipLost` means the coordinator could no longer confirm leadership
+once the run had started. Both carry the original error. The runner stops
+on a failed leadership check even if it has retries left.
 
 How far the lock reaches depends on the backend:
 
@@ -305,7 +306,13 @@ system may take time to release the lock. It excludes another runner of the same
 another writer. [Run on SQLite](../how-to/sqlite.md#projector-leadership)
 explains where the lock files live and how to upgrade existing runners.
 
-On PostgreSQL the two runners [share a lock](../how-to/postgres.md#projector-leadership),
+On PostgreSQL the legacy runner checks the lock-owning session after each
+read, checkpoint operation or sleep, before resuming work. It saves
+checkpoints only on that session. The session can die during `apply`, so
+a successor can start while the old callback is still running and repeat
+an update that was never checkpointed.
+
+The two PostgreSQL runners [share a lock](../how-to/postgres.md#projector-leadership),
 not a checkpoint. Stop old legacy runners before upgrading: in 3.1.0 they
 used a different key. Switching to the transactional runner still requires
 [replay](../how-to/postgres-transactional-projections.md#move-from-run_projection).
@@ -418,5 +425,4 @@ after the append, on its own schedule.
 [#67]: https://github.com/jwilger/eventcore/issues/67
 [#74]: https://github.com/jwilger/eventcore/issues/74
 [#80]: https://github.com/jwilger/eventcore/issues/80
-[#94]: https://github.com/jwilger/eventcore/issues/94
 [#96]: https://github.com/jwilger/eventcore/issues/96

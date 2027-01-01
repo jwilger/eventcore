@@ -231,6 +231,10 @@ impl ProjectorCoordinator for LedgerStore {
     type Error = LeadershipTaken;
     type Guard = Leadership;
 
+    fn is_contention(_: &LeadershipTaken) -> bool {
+        true // This coordinator can only fail because another runner leads.
+    }
+
     async fn try_acquire(&self, subscription_name: &str) -> Result<Self::Guard, Self::Error> {
         if !self.lock().leaders.insert(subscription_name.to_string()) {
             return Err(LeadershipTaken(subscription_name.to_string()));

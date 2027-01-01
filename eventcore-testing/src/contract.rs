@@ -2589,8 +2589,8 @@ where
     Ok(())
 }
 
-/// Checks that `try_acquire` returns an error while another guard for the same
-/// name is alive.
+/// Checks that `try_acquire` reports contention, not an operational error,
+/// while another guard for the same name is alive.
 ///
 /// Both attempts go through one coordinator value in one process. The call
 /// must return: a `try_acquire` that waits for the holder hangs this test. The
@@ -2621,11 +2621,11 @@ where
     // When: Second instance attempts to acquire leadership while first holds it
     let second_result = coordinator.try_acquire(&subscription_name).await;
 
-    // Then: Second attempt returns an error (leadership unavailable)
-    if second_result.is_ok() {
+    // Then: Standby is distinguishable from an unavailable coordinator.
+    if !second_result.is_err_and(|error| C::is_contention(&error)) {
         return Err(ContractTestFailure::assertion(
             SCENARIO,
-            "expected second instance to be blocked but try_acquire succeeded",
+            "expected the coordinator to report another leader via is_contention",
         ));
     }
 

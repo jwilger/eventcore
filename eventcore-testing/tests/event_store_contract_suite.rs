@@ -54,6 +54,26 @@ async fn coordination_contract_allows_a_delayed_disconnect() {
         .expect("the next retry should acquire leadership");
 }
 
+#[tokio::test]
+async fn coordination_contract_rejects_an_unclassified_failure_instead_of_contention() {
+    // Given a coordinator that fails on the second acquisition without
+    // classifying the error, the contract must not assume a healthy standby.
+    let factory = || DelayedDisconnect(std::sync::atomic::AtomicUsize::new(1));
+    let result =
+        eventcore_testing::contract::test_coordination_second_instance_blocked(factory).await;
+    assert!(result.is_err());
+}
+
+#[test]
+fn a_poisoned_lock_is_not_leadership_contention() {
+    // Given a lock failure, both memory coordinators must report an outage.
+    let error = eventcore_memory::InMemoryCoordinationError::LockPoisoned {
+        message: "another instance holds the lock".into(),
+    };
+    assert!(!InMemoryEventStore::is_contention(&error));
+    assert!(!eventcore_memory::InMemoryProjectorCoordinator::is_contention(&error));
+}
+
 struct ReversedConflict(InMemoryEventStore);
 
 impl EventStore for ReversedConflict {

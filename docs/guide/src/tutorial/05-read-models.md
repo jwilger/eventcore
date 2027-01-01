@@ -100,11 +100,9 @@ Start `src/read_models_test.rs` with the imports and a first test:
 The default configuration is *batch mode*. Here is how a batch catches up:
 
 1. It acquires leadership for the projector's name on the store. If another
-   run with the same name is active, this run ends at once with
-   `ProjectionError::LeadershipError`, so two runs never feed one read model
-   at the same time. (A lock request that fails for any other reason is
-   reported the same way,
-   [#94](https://github.com/jwilger/eventcore/issues/94).)
+   run holds the lock, this run returns `ProjectionError::LeadershipBusy`
+   without waiting. If the lock request itself fails, it returns
+   `ProjectionError::CoordinationFailed`.
 2. It loads the
    [*checkpoint*](../concepts/projections.md#checkpoints-and-the-delivery-guarantee)
    stored under that name: the position of the last event this projector

@@ -119,12 +119,12 @@ Let events, and nothing else, take items off the list.
 ## Run more than one instance
 
 The observing half is covered by projector
-[leadership](../concepts/projections.md#leadership): a second instance's
-`run_projection` returns `ProjectionError::LeadershipError`, and because
-`run_reservations` ends when either half ends, that instance stops acting
-too. Wrap the call in the same
-[standby loop](projections-in-production.md#run-more-than-one-instance) you
-use for projections and one instance takes over when another stops.
+[leadership](../concepts/projections.md#leadership): when another instance
+holds the lock, `run_projection` returns `ProjectionError::LeadershipBusy`.
+Because `run_reservations` ends when either half ends, the instance that
+failed to acquire the lock stops acting too. Retry only `LeadershipBusy` in the
+[standby loop](projections-in-production.md#run-more-than-one-instance).
+Report `CoordinationFailed` and `LeadershipLost` to the supervisor.
 
 The acting half has no coordination of its own. Nothing in EventCore stops
 two processes from reading one to-do table and issuing the same commands, and

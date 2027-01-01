@@ -274,13 +274,15 @@ async fn leadership_release_reports_a_lost_session_through_both_coordinators() {
         let coordinator = PostgresProjectorCoordinator::from_pool(pool.clone());
         let store = eventcore_postgres::PostgresEventStore::from_pool(pool.clone());
         let name = format!("lost-session-{}", Uuid::now_v7());
-        let guard = if standalone {
+        let mut guard = if standalone {
             coordinator.try_acquire(&name).await
         } else {
             store.try_acquire(&name).await
         }
         .unwrap();
 
+        coordinator.check_leadership(&mut guard).await.unwrap();
+        store.check_leadership(&mut guard).await.unwrap();
         // When the server closes this session before the explicit handoff,
         let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1, 2000)")
             .bind(pid)
@@ -288,6 +290,16 @@ async fn leadership_release_reports_a_lost_session_through_both_coordinators() {
             .await
             .unwrap();
         assert!(terminated);
+        let failure = if standalone {
+            coordinator.check_leadership(&mut guard).await.unwrap_err()
+        } else {
+            store.check_leadership(&mut guard).await.unwrap_err()
+        };
+        // Then neither coordinator mistakes a broken session for contention.
+        assert!(!PostgresProjectorCoordinator::is_contention(&failure));
+        assert!(!eventcore_postgres::PostgresEventStore::is_contention(
+            &failure
+        ));
         let result = if standalone {
             coordinator.release(guard).await
         } else {
@@ -301,6 +313,40 @@ async fn leadership_release_reports_a_lost_session_through_both_coordinators() {
         ));
         assert_eq!(pool.size(), 0);
     }
+}
+
+#[tokio::test]
+async fn leadership_only_authorizes_its_own_checkpoint() {
+    use eventcore_types::CheckpointStore;
+    // Given one projector's live guard,
+    let store = common::create_test_store().await;
+    let name = format!("own-{}", Uuid::now_v7());
+    let other = format!("other-{}", Uuid::now_v7());
+    let position = StreamPosition::new(Uuid::now_v7());
+    let mut guard = store.try_acquire(&name).await.unwrap();
+    // When another store attempts to route a write through that guard,
+    let other_store = common::create_test_store().await;
+    assert!(
+        other_store
+            .save_checkpoint_as_leader(&mut guard, &name, position)
+            .await
+            .is_err()
+    );
+    assert_eq!(store.load(&name).await.unwrap(), None);
+    // And a clone of the original store saves both names,
+    store
+        .clone()
+        .save_checkpoint_as_leader(&mut guard, &name, position)
+        .await
+        .unwrap();
+    let rejected = store
+        .save_checkpoint_as_leader(&mut guard, &other, position)
+        .await;
+    guard.release().await.unwrap();
+    // Then progress is recorded only for the guarded name.
+    assert!(rejected.is_err());
+    assert_eq!(store.load(&name).await.unwrap(), Some(position));
+    assert_eq!(store.load(&other).await.unwrap(), None);
 }
 
 #[tokio::test]

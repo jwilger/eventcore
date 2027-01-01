@@ -9,8 +9,8 @@ progress.
 
 Choose this backend for a service that runs as more than one process.
 Commands on different streams commit concurrently, commands on the same
-stream queue inside the server, and only one process at a time runs a given
-projector. Installing the transactional projection source changes the first
+stream queue inside the server, and only one session at a time holds the
+lock for a given projector. Installing the transactional projection source changes the first
 of these: every append then queues briefly on one shared row.
 [Choose a backend](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/choose-a-backend.md)
 compares it with the other stores.
@@ -67,8 +67,11 @@ instead of copying a legacy checkpoint.
 Stop legacy 3.1.0 runners before upgrading: they use a different advisory
 lock. Both runners now exclude each other for a given projector name when
 legacy coordination uses the transactional **destination** database and
-the leader session is alive. Losing that session does not stop legacy work
-on other connections ([#204](https://github.com/jwilger/eventcore/issues/204)).
+the leader session is alive. The legacy runner checks that session after
+reads, checkpoint operations and sleeps, and writes checkpoints only on it.
+`LeadershipLost` stops the run, but cannot undo a callback's external effects.
+On startup, retry `LeadershipBusy` as a standby; `CoordinationFailed` is an
+operational error, not evidence of another leader.
 Use direct connections or session pooling. Checkpoints remain independent.
 If you acquire leadership yourself, await `guard.release()` for a confirmed
 handoff. Dropping the guard closes the session; a successor may have to

@@ -20,8 +20,8 @@ guide applies.
 ## Treat the projector's name as its identity
 
 `Projector::name` is the key of the projector's checkpoint and of its
-leadership lock. Two projectors with one name share a checkpoint and cannot
-run at the same time, whatever they build, so give every read model its own
+leadership lock. Two projectors with one name share a checkpoint and compete
+for the same lock, whatever they build, so give every read model its own
 name. Changing a name abandons the old checkpoint and starts again from the
 first event, which is how you [rebuild](#rebuild-a-read-model) on purpose and
 by accident. Use a constant that is the same in every process and release,
@@ -68,34 +68,37 @@ it sleeps for `poll_interval` (100 ms by default), and after
 a poll that returned none it sleeps for `empty_poll_backoff` (50 ms by
 default). The second replaces the first where its name suggests it adds to
 it, a known defect ([#96](https://github.com/jwilger/eventcore/issues/96)),
-so with the defaults ten idle projections on one PostgreSQL database issue
-two hundred queries a second. Set both values yourself. `empty_poll_backoff`
-is the worst-case delay before a new event reaches an idle read model, and
-`poll_interval` caps a projection that is behind at one page per interval, so
-lower it to work through a backlog. The other settings are in
+so with the defaults ten idle projections can make about two hundred page
+reads a second, plus leadership checks on PostgreSQL. Set both values
+yourself. `empty_poll_backoff` controls the delay before an idle runner polls
+again. `poll_interval` caps a projection that is behind at one page per
+interval, so lower it to work through a backlog. The other settings are in
 [Configuration and defaults](../concepts/projections.md#configuration-and-defaults).
 
 ## Supervise the task
 
-A continuous `run_projection` returns only when something went wrong. The
-value is a
-[`ProjectionError`](https://docs.rs/eventcore/latest/eventcore/enum.ProjectionError.html)
-whose variants carry a message and no structured cause.
+A continuous `run_projection` returns only with a
+[`ProjectionError`](../reference/errors.md#projectionerror). Decide what to
+do by matching the variant:
 
 | Returned | Meaning | What to do |
 | --- | --- | --- |
-| `LeadershipError` | Another instance leads this projector, or the lock could not be requested | Retry later; see [the next section](#run-more-than-one-instance) |
+| `LeadershipBusy { projector }` | Another holder has the named lock | [Stand by and retry later](#run-more-than-one-instance) |
+| `CoordinationFailed(source)` | The coordinator could not acquire leadership | Report the source and check the coordinator before restarting |
+| `LeadershipLost(source)` | A leadership check failed during the run | Report the source. Restart only by acquiring leadership again; expect possible replay |
 | `Failed` during decoding | `on_decode_error` answered `Fatal` | Fix the decoder before restarting |
 | `Failed` during `apply` | `on_error` answered `Fatal` or exhausted its retries | Inspect the projector error at the reported position |
 | `Failed` during storage access | The initial checkpoint load failed, or a poll or checkpoint save exhausted its retries | Check the store and restart with a delay |
 
-Treat the messages as diagnostics, not a protocol. In particular, a terminal
-`apply` failure now includes the projector name, position and `Debug` output
-of the error, both in the `Failed` message and in an ERROR log. Remove any
-exact matches on the old fixed strings. `LeadershipError` still does not say
-which of its two causes occurred
-([#94](https://github.com/jwilger/eventcore/issues/94)). Back off between
-automatic restarts and alert on repeated failures at the same position.
+**Upgrading from 3.1.0:** `ProjectionError::LeadershipError(String)` was
+removed. Replace matches on that variant or its message with the three
+leadership cases above. Only `LeadershipBusy` is normal on a standby.
+
+`Failed(String)` remains a diagnostic, not a protocol. A terminal `apply`
+failure now includes the projector name, position and `Debug` output of the
+error, both in the message and in an ERROR log. Remove exact matches on the
+old fixed strings. Back off between automatic restarts and alert on repeated
+failures at the same position.
 
 Nothing in EventCore watches the task. If its `JoinHandle` is dropped and
 never awaited, a stopped projection looks like an idle one, and the service
@@ -108,8 +111,9 @@ failure from outside.
 
 Each instance of a service starts the same projections, and
 [leadership](../concepts/projections.md#leadership) lets one of them run
-each. The others get `ProjectionError::LeadershipError` at once and, left
-alone, never take over when the leader dies. Make them stand by:
+each. A contender gets `ProjectionError::LeadershipBusy` and, left alone,
+never takes over when the leader dies. Retry only that variant in the
+standby loop and return other errors to the supervisor:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_howto/projections.rs:standby}}
@@ -134,6 +138,11 @@ session pooling. [Stop old legacy runners before upgrading](postgres.md#projecto
 their lock key changed to match the transactional runner's. The lock is
 shared only in the same database, not across a source and a separate
 destination.
+
+The legacy runner checks the session after reads, saves and sleeps, and
+writes checkpoints only on that session. A failed check stops the run even
+if it has retries left. Losing the session cannot interrupt `apply` or undo
+an external effect, so [make replay safe](#make-apply-idempotent).
 
 ## Keep the read model and the checkpoint together
 

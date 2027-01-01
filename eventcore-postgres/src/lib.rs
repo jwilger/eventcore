@@ -220,7 +220,7 @@
 extern crate sqlx as sqlx_facade;
 extern crate sqlx_core as sqlx;
 
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use eventcore_types::{
     CheckpointStore, CommandStateReplayCheckpoint, CommandStateSnapshot, CommandStateSnapshotId,
@@ -234,7 +234,7 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sqlx::types::Json;
 use sqlx_facade::{
-    Connection, PgConnection, Pool, Postgres, QueryBuilder, Row, Transaction,
+    Connection, Executor, PgConnection, Pool, Postgres, QueryBuilder, Row, Transaction,
     postgres::PgPoolOptions, query, query_scalar,
 };
 use thiserror::Error;
@@ -359,6 +359,8 @@ impl Default for PostgresConfig {
 #[derive(Debug, Clone)]
 pub struct PostgresEventStore {
     pool: Pool<Postgres>,
+    // Only this store and its clones may write through a guard it issued.
+    checkpoint_owner: Arc<()>,
 }
 
 impl PostgresEventStore {
@@ -420,7 +422,7 @@ impl PostgresEventStore {
             .connect(&connection_string)
             .await
             .map_err(PostgresEventStoreError::ConnectionFailed)?;
-        Ok(Self { pool })
+        Ok(Self::from_pool(pool))
     }
 
     /// Wraps an `sqlx` pool that you built.
@@ -446,7 +448,10 @@ impl PostgresEventStore {
     /// # }
     /// ```
     pub fn from_pool(pool: Pool<Postgres>) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            checkpoint_owner: Arc::new(()),
+        }
     }
 
     /// Runs `SELECT 1` through the pool to check that the server answers.
@@ -843,6 +848,24 @@ impl EventStore for PostgresEventStore {
     }
 }
 
+async fn save_checkpoint<'c>(
+    executor: impl Executor<'c, Database = Postgres>,
+    name: &str,
+    position: StreamPosition,
+) -> Result<(), PostgresCheckpointError> {
+    let _ = query(
+        "INSERT INTO eventcore_subscription_versions (subscription_name, last_position, updated_at)
+         VALUES ($1, $2, NOW())
+         ON CONFLICT (subscription_name) DO UPDATE SET last_position = $2, updated_at = NOW()",
+    )
+    .bind(name)
+    .bind(position.into_inner())
+    .execute(executor)
+    .await
+    .map_err(PostgresCheckpointError::DatabaseError)?;
+    Ok(())
+}
+
 async fn load_checkpoint(
     pool: &Pool<Postgres>,
     name: &str,
@@ -884,19 +907,7 @@ impl CheckpointStore for PostgresEventStore {
     /// Returns [`PostgresCheckpointError::DatabaseError`] if the statement
     /// fails.
     async fn save(&self, name: &str, position: StreamPosition) -> Result<(), Self::Error> {
-        let position_uuid: Uuid = position.into_inner();
-        let _ = query(
-            "INSERT INTO eventcore_subscription_versions (subscription_name, last_position, updated_at)
-             VALUES ($1, $2, NOW())
-             ON CONFLICT (subscription_name) DO UPDATE SET last_position = $2, updated_at = NOW()",
-        )
-        .bind(name)
-        .bind(position_uuid)
-        .execute(&self.pool)
-        .await
-        .map_err(PostgresCheckpointError::DatabaseError)?;
-
-        Ok(())
+        save_checkpoint(&self.pool, name, position).await
     }
 }
 
@@ -1341,19 +1352,7 @@ impl CheckpointStore for PostgresCheckpointStore {
     /// Returns [`PostgresCheckpointError::DatabaseError`] if the statement
     /// fails.
     async fn save(&self, name: &str, position: StreamPosition) -> Result<(), Self::Error> {
-        let position_uuid: Uuid = position.into_inner();
-        let _ = query(
-            "INSERT INTO eventcore_subscription_versions (subscription_name, last_position, updated_at)
-             VALUES ($1, $2, NOW())
-             ON CONFLICT (subscription_name) DO UPDATE SET last_position = $2, updated_at = NOW()",
-        )
-        .bind(name)
-        .bind(position_uuid)
-        .execute(&self.pool)
-        .await
-        .map_err(PostgresCheckpointError::DatabaseError)?;
-
-        Ok(())
+        save_checkpoint(&self.pool, name, position).await
     }
 }
 
@@ -1364,9 +1363,9 @@ impl CheckpointStore for PostgresCheckpointStore {
 /// Error returned by the PostgreSQL [`ProjectorCoordinator`] implementations
 /// and by the constructors of [`PostgresProjectorCoordinator`].
 ///
-/// On acquisition `eventcore::run_projection` reports both variants as
-/// `ProjectionError::LeadershipError`, so a busy lock and a failed request
-/// cannot be told apart ([#94](https://github.com/jwilger/eventcore/issues/94)).
+/// On acquisition `eventcore::run_projection` reports a busy lock as
+/// `ProjectionError::LeadershipBusy` and other failures as `CoordinationFailed`.
+/// A failed session check ends the run with `LeadershipLost`.
 /// On release the runner logs a warning and preserves the run result.
 #[derive(Debug, Error)]
 pub enum CoordinationError {
@@ -1383,7 +1382,7 @@ pub enum CoordinationError {
         subscription_name: String,
     },
 
-    /// A database operation failed during setup, acquisition or release.
+    /// A database operation failed during setup, acquisition, a check or release.
     ///
     /// [`PostgresProjectorCoordinator::new`] or `with_config` could not open
     /// its pool, no connection became free within the pool's acquire timeout,
@@ -1408,6 +1407,8 @@ pub enum CoordinationError {
 /// locked session to the pool would **not** release its lock.
 pub struct CoordinationGuard {
     lock_key: i64,
+    checkpoint_owner: Option<Arc<()>>,
+    subscription_name: String,
     connection: Option<sqlx::pool::PoolConnection<Postgres>>,
     runtime: tokio::runtime::Handle,
 }
@@ -1421,6 +1422,13 @@ impl std::fmt::Debug for CoordinationGuard {
 }
 
 impl CoordinationGuard {
+    fn session(&mut self) -> &mut PgConnection {
+        // Only consuming release and Drop can take the connection.
+        self.connection
+            .as_deref_mut()
+            .expect("live guard owns its session")
+    }
+
     /// Unlocks on the owning session, then closes it.
     ///
     /// # Errors
@@ -1481,9 +1489,10 @@ impl Drop for CoordinationGuard {
 /// `eventcore:transactional-projection:` followed by the projector name.
 /// Stop 3.1.0 legacy runners before upgrading: they omit this prefix. Locks
 /// are shared with transactional runs and resets on the same destination
-/// database, not their progress. The legacy runner uses other connections
-/// for reads and checkpoints. Losing the lock session does not by itself
-/// stop that work ([#204](https://github.com/jwilger/eventcore/issues/204)).
+/// database, not their progress. The legacy runner with [`PostgresEventStore`]
+/// checks the owning session after each read, checkpoint operation or sleep,
+/// and writes checkpoints on that session. A disconnect stops the run when
+/// detected but cannot undo or prevent a concurrent application effect.
 /// Keys use the single-`bigint` advisory lock
 /// space; an application taking its own locks should use the two-integer form, which
 /// cannot collide with it.
@@ -1564,6 +1573,7 @@ fn advisory_lock_key(subscription_name: &str) -> i64 {
 async fn try_acquire_advisory_lock(
     pool: &Pool<Postgres>,
     subscription_name: &str,
+    checkpoint_owner: Option<Arc<()>>,
 ) -> Result<CoordinationGuard, CoordinationError> {
     let lock_key = advisory_lock_key(subscription_name);
 
@@ -1578,12 +1588,14 @@ async fn try_acquire_advisory_lock(
     // happen after PostgreSQL grants the lock but before we see its answer.
     let mut guard = CoordinationGuard {
         lock_key,
+        subscription_name: subscription_name.to_owned(),
+        checkpoint_owner,
         connection: Some(connection),
         runtime: tokio::runtime::Handle::current(),
     };
     let acquired: bool = query_scalar("SELECT pg_try_advisory_lock($1)")
         .bind(lock_key)
-        .fetch_one(guard.connection.as_deref_mut().expect("just acquired"))
+        .fetch_one(guard.session())
         .await
         .map_err(CoordinationError::DatabaseError)?;
 
@@ -1601,6 +1613,18 @@ impl ProjectorCoordinator for PostgresProjectorCoordinator {
     type Error = CoordinationError;
     type Guard = CoordinationGuard;
 
+    fn is_contention(error: &Self::Error) -> bool {
+        matches!(error, CoordinationError::LeadershipNotAcquired { .. })
+    }
+
+    async fn check_leadership(&self, guard: &mut Self::Guard) -> Result<(), Self::Error> {
+        guard
+            .session()
+            .ping()
+            .await
+            .map_err(CoordinationError::DatabaseError)
+    }
+
     /// Takes leadership for `subscription_name` if no session holds it.
     ///
     /// The call takes a connection from the pool, waiting up to the pool's
@@ -1615,7 +1639,7 @@ impl ProjectorCoordinator for PostgresProjectorCoordinator {
     /// [`CoordinationError::DatabaseError`] if no connection could be acquired
     /// or the query failed.
     async fn try_acquire(&self, subscription_name: &str) -> Result<Self::Guard, Self::Error> {
-        try_acquire_advisory_lock(&self.pool, subscription_name).await
+        try_acquire_advisory_lock(&self.pool, subscription_name, None).await
     }
 
     async fn release(&self, guard: Self::Guard) -> Result<(), Self::Error> {
@@ -1633,6 +1657,43 @@ impl ProjectorCoordinator for PostgresEventStore {
     type Error = CoordinationError;
     type Guard = CoordinationGuard;
 
+    fn is_contention(error: &Self::Error) -> bool {
+        PostgresProjectorCoordinator::is_contention(error)
+    }
+
+    async fn check_leadership(&self, guard: &mut Self::Guard) -> Result<(), Self::Error> {
+        guard
+            .session()
+            .ping()
+            .await
+            .map_err(CoordinationError::DatabaseError)
+    }
+
+    /// Writes on the lock-owning session, never a replacement connection:
+    /// a successor may already own the lock. Rejects guards acquired for
+    /// another name, from a standalone coordinator or from a different store.
+    /// Clones of this store share the same identity.
+    async fn save_checkpoint_as_leader(
+        &self,
+        guard: &mut Self::Guard,
+        name: &str,
+        position: StreamPosition,
+    ) -> Result<(), PostgresCheckpointError> {
+        if guard.subscription_name != name
+            || guard
+                .checkpoint_owner
+                .as_ref()
+                .is_none_or(|owner| !Arc::ptr_eq(owner, &self.checkpoint_owner))
+        {
+            return Err(PostgresCheckpointError::DatabaseError(
+                sqlx::Error::Protocol(
+                    "checkpoint store or name does not match projector lock".into(),
+                ),
+            ));
+        }
+        save_checkpoint(guard.session(), name, position).await
+    }
+
     /// Takes leadership for `subscription_name` if no session holds it.
     ///
     /// Behaves as
@@ -1645,7 +1706,12 @@ impl ProjectorCoordinator for PostgresEventStore {
     /// the lock, and [`CoordinationError::DatabaseError`] if no connection
     /// could be acquired or the query failed.
     async fn try_acquire(&self, subscription_name: &str) -> Result<Self::Guard, Self::Error> {
-        try_acquire_advisory_lock(&self.pool, subscription_name).await
+        try_acquire_advisory_lock(
+            &self.pool,
+            subscription_name,
+            Some(self.checkpoint_owner.clone()),
+        )
+        .await
     }
 
     async fn release(&self, guard: Self::Guard) -> Result<(), Self::Error> {
