@@ -63,6 +63,83 @@ async fn a_database_file_keeps_the_history_between_runs() -> Result<(), Box<dyn 
 }
 
 #[tokio::test]
+async fn migration_protects_existing_events_on_other_connections()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Given a pre-trigger database, with an event already stored.
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("library.db");
+    let editor = rusqlite::Connection::open(&path)?;
+    editor.execute_batch(
+        "CREATE TABLE eventcore_events (
+        event_id TEXT PRIMARY KEY, stream_id TEXT NOT NULL, stream_version INTEGER NOT NULL,
+        event_type TEXT NOT NULL, event_data TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+        INSERT INTO eventcore_events (rowid, event_id, stream_id, stream_version, event_type, event_data)
+        VALUES (1, 'original', 'copy', 1, 'Acquired', 'Dune'),
+               (-1, 'legacy', 'copy', 2, 'Returned', 'Dune');",
+    )?;
+    let store = SqliteEventStore::from_connection(rusqlite::Connection::open(&path)?);
+    store.migrate().await?;
+    store.migrate().await?;
+
+    // When another connection attempts to edit, erase or replace history, even
+    // with recursive triggers disabled, each statement must fail atomically.
+    editor.pragma_update(None, "recursive_triggers", false)?;
+    for sql in [
+        "UPDATE eventcore_events SET event_data = 'changed'",
+        "DELETE FROM eventcore_events",
+        "INSERT OR REPLACE INTO eventcore_events (event_id, stream_id, stream_version, event_type, event_data) VALUES ('original', 'different', 1, 'New', 'changed')",
+        "REPLACE INTO eventcore_events (event_id, stream_id, stream_version, event_type, event_data) VALUES ('new', 'copy', 1, 'New', 'changed')",
+        "REPLACE INTO eventcore_events (rowid, event_id, stream_id, stream_version, event_type, event_data) VALUES (1, 'new', 'different', 1, 'New', 'changed')",
+        "REPLACE INTO eventcore_events (rowid, event_id, stream_id, stream_version, event_type, event_data) VALUES (-1, 'new', 'different', 1, 'New', 'changed')",
+    ] {
+        let error = editor.execute(sql, []).expect_err(sql);
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ConstraintViolation)
+        );
+        assert!(error.to_string().contains("immutable"), "{error}");
+    }
+    // Then the original is intact and an ordinary append still works.
+    let payload: String = editor.query_row(
+        "SELECT event_data FROM eventcore_events WHERE event_id = 'original'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(payload, "Dune");
+    // With a legacy rowid of -1, an unassigned NEW.rowid in a BEFORE
+    // trigger would look like a collision. Exercise the real append path.
+    let _ = execute(
+        &store,
+        JoinLibrary {
+            member: member_stream("12"),
+            name: "Ada".to_owned(),
+        },
+        RetryPolicy::new(),
+    )
+    .await?;
+    // A newly assigned rowid is protected too, not just those at upgrade.
+    let replacement = editor.execute(
+        "REPLACE INTO eventcore_events (rowid, event_id, stream_id, stream_version, event_type, event_data)
+         SELECT max(rowid), 'new', 'different', 1, 'New', 'changed' FROM eventcore_events",
+        [],
+    );
+    assert!(
+        replacement
+            .expect_err("replace appended row")
+            .to_string()
+            .contains("immutable")
+    );
+    drop(store);
+    let readonly =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    SqliteEventStore::from_connection(readonly)
+        .migrate()
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_in_memory_database_needs_no_file() -> Result<(), Box<dyn std::error::Error>> {
     // ANCHOR: open_in_memory
     let store = SqliteEventStore::in_memory()?;

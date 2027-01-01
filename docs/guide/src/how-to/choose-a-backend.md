@@ -23,7 +23,7 @@ write at once, and how much of the projection machinery comes with the store.
 | One projector leader across processes | no | yes, for one database path on one machine | yes, in one database with dedicated sessions | yes, on one machine |
 | Command-state snapshots | yes, lost at exit | yes | yes | yes, local to one clone |
 | Schema setup | none | `migrate()` | `try_migrate()` | none |
-| Stored events protected from edits | not applicable | no ([#89]) | triggers refuse `UPDATE` and `DELETE`, not `TRUNCATE` ([#79]) | content hash checked on read |
+| Stored events protected from edits | not applicable | triggers reject `UPDATE`, `DELETE` and conflicting `INSERT OR REPLACE` | triggers reject `UPDATE`, `DELETE` and `TRUNCATE` | content hash checked on read |
 | Transactional projections | no | no | yes | no |
 | Operational needs | none | a writable path | a PostgreSQL server | a directory, usually in a git repository |
 
@@ -40,6 +40,11 @@ PostgreSQL stores are such a value, but `run_projection` is deprecated on
 PostgreSQL because its UUID checkpoint can miss events. For the file store you
 [combine three types](file-store.md#run-a-projection) in a struct of your
 own.
+
+The SQL protections shown here require the migrations **after 3.1.0**.
+[Run the SQLite migration again](sqlite.md#protect-stored-events) or
+[upgrade PostgreSQL](postgres.md#upgrade-a-310-database) before relying on
+them. Triggers cannot protect against someone who controls the schema.
 
 ## In-memory
 
@@ -145,5 +150,3 @@ shows how to build your own and hold it to the same suite.
 [sqlite-store]: https://docs.rs/eventcore-sqlite/latest/eventcore_sqlite/struct.SqliteEventStore.html
 [postgres-store]: https://docs.rs/eventcore-postgres/latest/eventcore_postgres/struct.PostgresEventStore.html
 [file-store]: https://docs.rs/eventcore-fs/latest/eventcore_fs/struct.FileEventStore.html
-[#79]: https://github.com/jwilger/eventcore/issues/79
-[#89]: https://github.com/jwilger/eventcore/issues/89

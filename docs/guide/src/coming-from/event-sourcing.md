@@ -215,8 +215,8 @@ projections that commit with the append.
 
 ## What EventCore does not have
 
-Each entry is an absence in version 3.1, with the nearest thing the mechanics
-support.
+These features are absent in the development version after 3.1.0. Here is
+what you can do instead.
 
 **Event metadata, correlation and causation IDs.** No API. `execute` takes no
 metadata, and the metadata column in the SQLite and PostgreSQL tables is
@@ -249,9 +249,10 @@ at most once; for delivery that must happen, insert an outbox row in its
 [Run automations in production](../how-to/automations.md) covers the rest.
 
 **Erasure.** There is no deletion, truncation, archiving, retention period,
-tombstone or crypto-shredding. The PostgreSQL backend blocks `UPDATE` and
-`DELETE` with triggers, though not `TRUNCATE` ([#79]), and the SQLite backend
-does not enforce immutability ([#89]). Under an erasure obligation such as
+tombstone or crypto-shredding. With the current migrations, both SQL
+backends reject updates and deletes of event rows. [PostgreSQL](../how-to/postgres.md#what-the-migrations-create)
+also blocks `TRUNCATE` and [SQLite](../how-to/sqlite.md#protect-stored-events)
+blocks conflicting `INSERT OR REPLACE`. Under an erasure obligation such as
 GDPR's, keep personal data out of events, stream IDs and command-state
 snapshots: store a reference to a record you can delete, or encrypt the fields
 yourself with a key you can destroy.
@@ -343,7 +344,6 @@ order projections deliver.
 
 ## How to check its maturity
 
-EventCore is at version 3.1.
 [Experimental features](../experimental/overview.md) are outside the stable
 API's compatibility promise. The `backend_contract_tests!` macro in
 `eventcore-testing` runs the same 32 tests against all four backends
@@ -372,7 +372,5 @@ links the issue wherever it describes the behavior.
 [#64]: https://github.com/jwilger/eventcore/issues/64
 [#67]: https://github.com/jwilger/eventcore/issues/67
 [#69]: https://github.com/jwilger/eventcore/issues/69
-[#79]: https://github.com/jwilger/eventcore/issues/79
-[#89]: https://github.com/jwilger/eventcore/issues/89
 [#108]: https://github.com/jwilger/eventcore/issues/108
 [#109]: https://github.com/jwilger/eventcore/issues/109

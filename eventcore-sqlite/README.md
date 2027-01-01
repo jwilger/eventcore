@@ -117,9 +117,10 @@ included, must agree on the `libsqlite3-sys` version.
   exclusion: 3.1.0 used only a local set. Exhaustive matches on
   `SqliteCoordinationError` must now handle `Io` for lock setup failures.
   The standalone `SqliteProjectorCoordinator` still coordinates only its clones.
-- The schema has no triggers that refuse `UPDATE` or `DELETE` on stored events
-  ([#89](https://github.com/jwilger/eventcore/issues/89)). File permissions,
-  and encryption where it applies, are the only protection against edits.
+- Run `migrate()` on existing databases, including those created by 3.1.0,
+  to install triggers that reject updates, deletes and replacements of stored
+  events, even on other connections. They prevent accidental changes. Anyone
+  who can rewrite the file can remove them, so restrict file access too.
 
 [Run on SQLite](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/sqlite.md)
 covers write-ahead logging and the files on disk, key handling, the

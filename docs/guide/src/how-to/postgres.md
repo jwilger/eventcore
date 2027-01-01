@@ -57,9 +57,11 @@ library. Such a build cannot match on the error's variants ([#85]).
 
 ## What the migrations create
 
-EventCore embeds seven event-store migrations. Put the target schema first
-in `search_path` on **every** connection, both for the migration role and for
-the application. The following objects belong in that schema:
+The development version after 3.1.0 embeds nine event-store migrations.
+The `3.1` requirement above also admits 3.1.0, which has only the first
+seven. Put the target schema first in `search_path` on **every** connection,
+both for the migration role and for the application. The following objects
+belong in that schema:
 
 | Object | Purpose |
 | --- | --- |
@@ -67,15 +69,14 @@ the application. The following objects belong in that schema:
 | `eventcore_events_stream_version_idx`, `eventcore_events_stream_idx` | A unique index on `(stream_id, stream_version)` and an index on `stream_id`. |
 | `eventcore_version_trigger` | Before each insert, assigns the next gap-free version in the stream and raises SQLSTATE `P0001` if the stream is not at the version the writer expected. |
 | `eventcore_prevent_update_trigger`, `eventcore_prevent_delete_trigger` | Raise SQLSTATE `P0002` for any `UPDATE` or `DELETE` of an event row. |
+| `eventcore_prevent_truncate_trigger` | A `BEFORE TRUNCATE` statement trigger. Raises SQLSTATE `P0002` even when `eventcore_events` is empty. |
 | `eventcore_subscription_versions`, with `eventcore_subscription_versions_updated_at_idx` | One row per projector name with its checkpoint. |
 | `eventcore_command_state_snapshots` | Stored [command-state snapshots](../concepts/snapshots.md). |
 | `eventcore_schema_versions` | EventCore's ledger of applied event-store migrations: `version`, `description`, `checksum`, `applied_at`. |
 
-> **Warning:** The triggers do not stop `TRUNCATE`, a known defect ([#79]).
-> A role that owns the table or holds the `TRUNCATE` privilege can empty
-> `eventcore_events` in one statement. Privileges are the only protection:
-> connect the application with the
-> [restricted role](#give-the-application-a-restricted-role).
+The triggers guard against accidental changes, not a table owner who can
+remove them. Use a [restricted role](#give-the-application-a-restricted-role)
+for the application.
 
 Command reads deserialize `event_data` directly from PostgreSQL's JSONB
 representation. If 3.1.0 rejected a stored integer such as `u128::MAX` as a
@@ -108,12 +109,17 @@ or rollback, even if the connection stays in the pool.
    Check that both `eventcore_events` and `_sqlx_migrations` are **in that
    schema**, not just visible farther down the path.
 3. Run the new `try_migrate`. When creating `eventcore_schema_versions`,
-   it checks legacy versions 1 through 7 against the embedded migrations.
-   It copies successful matching entries without rerunning their DDL, then
-   applies any outstanding migrations. A failed legacy entry or a checksum
-   mismatch aborts the upgrade. Verify the new ledger before starting the
-   service. If you relied on a checkpoint constructor for setup, add an
-   explicit migration step now.
+   it adopts **only versions 1 through 7** from `_sqlx_migrations`. It copies
+   successful matching entries without rerunning their DDL, then applies
+   outstanding migrations. A failed legacy entry or a checksum mismatch
+   aborts the upgrade. If you relied on a checkpoint constructor for setup,
+   add an explicit migration step now.
+4. Verify that the new ledger includes versions 8 and 9. Migration 8 blocks
+   `TRUNCATE`, which 3.1.0 allowed. Migration 9 replaces
+   `eventcore_assign_stream_version` so the version trigger reads the latest
+   version without `SELECT ... FOR UPDATE`. Only then remove the old `UPDATE`
+   grant on `eventcore_events` and [check the runtime grants](#give-the-application-a-restricted-role)
+   before restarting the service.
 
 **The old rows remain in `_sqlx_migrations`.** Leave them there unless you
 want to repurpose that ledger for your application's SQLx migrator, which can
@@ -132,15 +138,15 @@ application as a different role. For normal operation it needs these grants:
 {{#include ../../../../eventcore-examples/tests/guide_backends/grants.sql:event_store}}
 ```
 
-Event inserts need `UPDATE` on `eventcore_events` although they update nothing, a
-known defect ([#106]). The version trigger locks the newest row of the stream
-with `SELECT ... FOR UPDATE`, which PostgreSQL allows only to a role that may
-update the table, so with `SELECT` and `INSERT` alone every event insert fails
-with `StoreFailure`. An empty append checks versions without firing the trigger.
-The update trigger still refuses every actual `UPDATE`, and
-withholding `DELETE` and `TRUNCATE` closes the gap the triggers leave. The
-other two tables hold checkpoints and snapshots, which the store inserts and
-overwrites.
+After migration 9 the application needs only `SELECT` and `INSERT` on
+`eventcore_events`. EventCore takes a transaction-scoped advisory lock per
+stream before checking versions. The unique index on
+`(stream_id, stream_version)` also prevents two inserts from claiming the
+same version.
+
+Revoke `UPDATE`, `DELETE` and `TRUNCATE` on **`eventcore_events`** from the
+application role. Check inherited privileges too. Keep `UPDATE` on the
+checkpoint and snapshot tables: the store overwrites those rows.
 
 The role also needs `USAGE` on the schema, granted by default on `public`.
 [Transactional projections](postgres-transactional-projections.md#the-two-sides)
@@ -357,14 +363,15 @@ the server's log second.
 | `try_migrate` returns `MigrateError::VersionMismatch` | A recorded checksum differs from the embedded migration. | Check the deployment and migration history against your backup. Do not overwrite a checksum to force the check to pass. |
 | A migration fails with "permission denied" | The role lacks schema or ledger access, or the schema needs changes. | Check `search_path` and the [startup grants](#give-the-application-a-restricted-role). Apply pending migrations as the owner. |
 | `CommandError::EventStoreError` wrapping `StoreFailure` | Any other database error: pool timeout, lost connection, missing table, insufficient privilege, disk full. | `execute` does not retry these. Read the logged error. |
-| The same on every event insert, with "permission denied for table" in the log | The role lacks a grant, most often `UPDATE` on `eventcore_events` ([#106]). | Grant it, as [described above](#give-the-application-a-restricted-role). |
+| The same on event insert, with "permission denied" (SQLSTATE `42501`) | A grant is missing or the version function still requires `UPDATE` because migration 9 has not run. | Verify migration 9, then check the [runtime grants](#give-the-application-a-restricted-role), including [delivery tables](postgres-transactional-projections.md#the-two-sides) if installed. Do not grant `UPDATE` on the event log. |
 | The same on every command, right after deployment | The migrations have not run. The log says `relation "eventcore_events" does not exist`. | Run `try_migrate`. |
 | `CommandError::ConcurrencyError` on every execution of a command | A trigger or unique index of your own on `eventcore_events` refused the row. The store reports every SQLSTATE `23505` and `P0001` as `VersionConflict`, which `execute` retries until the policy is exhausted, a known defect ([#105]). | Read the `error` field of the logged `[postgres.version_conflict]` warning, which holds the database's message. |
 | `ProjectionError::LeadershipBusy` | Another session holds the lock. | Try again later. |
 | `ProjectionError::CoordinationFailed` | The pool was exhausted or the lock request failed. | Inspect the source, connectivity and pool size. |
 | `ProjectionError::LeadershipLost` | The leadership session failed a check during the run. | Inspect the source and restore connectivity. Expect possible replay when a runner takes over. |
 | Commands time out while projectors run | Projectors hold their leadership connections and the pool is exhausted. | Raise `max_connections` or give projectors their own pool. |
-| SQLSTATE `P0002` from your own SQL | Something tried to `UPDATE` or `DELETE` an event. | Record a compensating event instead. |
+| SQLSTATE `42501` from your own `UPDATE`, `DELETE` or `TRUNCATE` on `eventcore_events` | PostgreSQL refused the restricted role before a trigger ran. | Keep the restriction. Correct mistakes by appending events. |
+| SQLSTATE `P0002` from the same operations | The role had permission, but an append-only trigger rejected the row change or `TRUNCATE` statement. | Leave the trigger in place and check the role's grants. |
 
 Version conflicts that `execute` resolves by retrying appear only in logs
 and metrics, as [Observe execution](observability.md) shows.
@@ -374,8 +381,6 @@ and metrics, as [Observe execution](observability.md) shows.
 [config]: https://docs.rs/eventcore-postgres/latest/eventcore_postgres/struct.PostgresConfig.html
 [run-projection]: https://docs.rs/eventcore/latest/eventcore/fn.run_projection.html
 [#67]: https://github.com/jwilger/eventcore/issues/67
-[#79]: https://github.com/jwilger/eventcore/issues/79
 [#85]: https://github.com/jwilger/eventcore/issues/85
 [#95]: https://github.com/jwilger/eventcore/issues/95
 [#105]: https://github.com/jwilger/eventcore/issues/105
-[#106]: https://github.com/jwilger/eventcore/issues/106

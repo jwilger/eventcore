@@ -22,8 +22,11 @@ use crate::runner::{OperationResult, run_stress_with_correctness};
 /// loop forever looking for a second account, and with 0 they panic and the
 /// scenario reports a pass over zero operations
 /// ([#126](https://github.com/jwilger/eventcore/issues/126)).
-pub async fn run(config: &StressConfig, num_accounts: u32) -> MetricsReport {
-    match config.backend {
+pub async fn run(
+    config: &StressConfig,
+    num_accounts: u32,
+) -> Result<MetricsReport, Box<dyn std::error::Error>> {
+    Ok(match config.backend {
         BackendChoice::Memory => {
             let store = Arc::new(eventcore_memory::InMemoryEventStore::new());
             run_inner(config, store, num_accounts).await
@@ -37,14 +40,14 @@ pub async fn run(config: &StressConfig, num_accounts: u32) -> MetricsReport {
             run_inner(config, store, num_accounts).await
         }
         BackendChoice::Postgres => {
-            let store = Arc::new(
-                crate::backends::postgres_store(sqlx::postgres::PgPoolOptions::new())
-                    .await
-                    .expect("failed to connect to PostgreSQL"),
-            );
-            run_inner(config, store, num_accounts).await
+            let config = config.clone();
+            crate::backends::run_postgres(
+                sqlx::postgres::PgPoolOptions::new(),
+                move |store| async move { run_inner(&config, store, num_accounts).await },
+            )
+            .await?
         }
-    }
+    })
 }
 
 async fn run_inner<S>(config: &StressConfig, store: Arc<S>, num_accounts: u32) -> MetricsReport
@@ -138,15 +141,18 @@ where
                                 }
                             }
                             Err(e) => {
+                                let detail = crate::backends::error_detail(&config.backend, e);
                                 eprintln!(
-                                    "Failed to read stream {} for correctness: {e}",
-                                    account_id
+                                    "Failed to read stream {account_id} for correctness: {detail}"
                                 );
                                 return false;
                             }
                         },
                         Err(e) => {
-                            eprintln!("Failed to read stream {} for correctness: {e}", account_id);
+                            let detail = crate::backends::error_detail(&config.backend, e);
+                            eprintln!(
+                                "Failed to read stream {account_id} for correctness: {detail}"
+                            );
                             return false;
                         }
                     }

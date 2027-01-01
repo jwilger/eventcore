@@ -15,8 +15,8 @@ use crate::runner::{OperationResult, run_stress_with_correctness};
 /// Each command may retry up to 20 times. Afterwards the stream is read back,
 /// and the scenario passes if it holds exactly one event per command that
 /// reported success, which fails on a lost or duplicated write.
-pub async fn run(config: &StressConfig) -> MetricsReport {
-    match config.backend {
+pub async fn run(config: &StressConfig) -> Result<MetricsReport, Box<dyn std::error::Error>> {
+    Ok(match config.backend {
         BackendChoice::Memory => {
             let store = Arc::new(eventcore_memory::InMemoryEventStore::new());
             run_inner(config, store).await
@@ -30,14 +30,14 @@ pub async fn run(config: &StressConfig) -> MetricsReport {
             run_inner(config, store).await
         }
         BackendChoice::Postgres => {
-            let store = Arc::new(
-                crate::backends::postgres_store(sqlx::postgres::PgPoolOptions::new())
-                    .await
-                    .expect("failed to connect to PostgreSQL"),
-            );
-            run_inner(config, store).await
+            let config = config.clone();
+            crate::backends::run_postgres(
+                sqlx::postgres::PgPoolOptions::new(),
+                move |store| async move { run_inner(&config, store).await },
+            )
+            .await?
         }
-    }
+    })
 }
 
 async fn run_inner<S>(config: &StressConfig, store: Arc<S>) -> MetricsReport
@@ -112,12 +112,14 @@ where
                             }
                         }
                         Err(e) => {
-                            eprintln!("Failed to read stream for correctness check: {e}");
+                            let detail = crate::backends::error_detail(&config.backend, e);
+                            eprintln!("Failed to read stream for correctness check: {detail}");
                             false
                         }
                     },
                     Err(e) => {
-                        eprintln!("Failed to read stream for correctness check: {e}");
+                        let detail = crate::backends::error_detail(&config.backend, e);
+                        eprintln!("Failed to read stream for correctness check: {detail}");
                         false
                     }
                 }

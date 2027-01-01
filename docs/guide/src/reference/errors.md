@@ -50,7 +50,7 @@ re-exported by `eventcore` ([#64]). It reaches an application inside
 
 | Variant | Occurs when | Retried | What to do |
 | --- | --- | --- | --- |
-| `VersionConflict { stream_id, expected, actual }` | An append finds a stream at a different version than the command read, even if there are no events to write. PostgreSQL also reports unrelated database errors this way, on the stream `unknown-conflict-stream` with both versions 0: any unique violation and any `RAISE EXCEPTION` from a trigger ([#105]) | Yes, by `execute` | Do nothing under `execute`, which rereads and reruns the command. Reread and retry yourself when you call a store directly |
+| `VersionConflict { stream_id, expected, actual }` | An append finds a stream at a different version than the command read, even if there are no events to write. PostgreSQL also reports unrelated database errors this way, on the stream `unknown-conflict-stream` with both versions 0: SQLSTATE `23505` (unique violation) and `P0001` (the default for `RAISE EXCEPTION`) on insert ([#105]) | Yes, by `execute` | Do nothing under `execute`, which rereads and reruns the command. Reread and retry yourself when you call a store directly |
 | `ConflictingExpectedVersions { stream_id, first_version, second_version }` | One write batch registers the same stream with two different expected versions | No | Fix the code that builds `StreamWrites`. Applications that use `execute` never build it |
 | `UndeclaredStream { stream_id }` | A write batch holds an event for a stream that was not registered with an expected version. Through `execute`, `handle` emitted an event to a stream the command did not declare | No | Declare the stream with `#[stream]` or discover it through a `StreamResolver` |
 | `SerializationFailed { stream_id, detail }` | An event could not be serialized for storage | No | Fix the event type's `Serialize` implementation |
@@ -161,6 +161,17 @@ before retrying. Both stores' `migrate` methods panic on failure.
 `PostgresEventStore::try_ping` returns `sqlx::Error` on failure; `ping` panics.
 `eventcore-postgres` does not re-export `sqlx` ([#85]).
 
+For direct SQL against `eventcore_events`, distinguish two refusals:
+
+- `42501` means insufficient privilege. PostgreSQL rejects the restricted
+  role's `UPDATE`, `DELETE` or `TRUNCATE` before any trigger runs. If an
+  **append** fails with `StoreFailure` and the log reports permission denied,
+  check [migration 9 and the runtime grants](../how-to/postgres.md#give-the-application-a-restricted-role),
+  including delivery grants if you use transactional projections.
+- `P0002` means an EventCore trigger refused an otherwise permitted change
+  to an event row or, since migration 8, a `TRUNCATE` statement. Append a
+  correction instead. Neither SQLSTATE is a version conflict.
+
 ### `ProjectionConfigurationError`
 
 [`ProjectionConfigurationError`](https://docs.rs/eventcore-postgres/3.1.0/eventcore_postgres/projections/enum.ProjectionConfigurationError.html)
@@ -239,7 +250,15 @@ by `reset_and_replay_transactional_projection`. Both enums are
 
 ## SQLite
 
-None of these errors is retried.
+After [migrating the event store](../how-to/sqlite.md#protect-stored-events),
+SQLite aborts direct updates, deletes and replacements of stored events.
+Before inserting, SQLite checks the event ID and stream/version pair. Even
+a plain `INSERT` that collides on either can report `Events are immutable
+and cannot be replaced` instead of a unique constraint error. A second
+trigger checks the assigned `rowid` and aborts the statement on reuse. The SQL caller sees a
+trigger error, not an EventCore `VersionConflict`.
+
+None of the following errors is retried.
 
 | Type | Variant | Occurs when | What to do |
 | --- | --- | --- | --- |

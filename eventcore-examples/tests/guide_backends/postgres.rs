@@ -234,21 +234,22 @@ async fn configure_the_pool(database_url: String) -> Result<(), Box<dyn Error>> 
     let delete = sqlx::query("DELETE FROM eventcore_events")
         .execute(&pool)
         .await;
-    assert!(update.is_err());
-    assert!(delete.is_err());
+    assert_eq!(sqlstate(update).as_deref(), Some("P0002"));
+    assert_eq!(sqlstate(delete).as_deref(), Some("P0002"));
     let events: i64 = sqlx::query_scalar("SELECT count(*) FROM eventcore_events")
         .fetch_one(&pool)
         .await?;
     assert_eq!(events, 4);
 
-    // TRUNCATE fires no row trigger, so only privileges stand in its way.
-    let _ = sqlx::query("TRUNCATE eventcore_events")
+    // Even the owner gets an explicit error from the statement trigger.
+    let truncate = sqlx::query("TRUNCATE eventcore_events")
         .execute(&pool)
-        .await?;
+        .await;
+    assert_eq!(sqlstate(truncate).as_deref(), Some("P0002"));
     let events: i64 = sqlx::query_scalar("SELECT count(*) FROM eventcore_events")
         .fetch_one(&pool)
         .await?;
-    assert_eq!(events, 0);
+    assert_eq!(events, 4);
     Ok(())
 }
 
@@ -457,25 +458,15 @@ async fn run_as_an_application_role(
         .await?;
     let _ = sqlx::query(CATALOG_TABLE).execute(&owner).await?;
 
-    // And: an application role that may read and insert events, as an
-    // append-only table seems to ask for
+    // And: an application role that starts without table privileges
     let _ = sqlx::query(&format!("CREATE ROLE {role} LOGIN PASSWORD 'app'"))
         .execute(&owner)
         .await?;
-    let _ = sqlx::query(&format!(
-        "GRANT SELECT, INSERT ON eventcore_events TO {role}"
-    ))
-    .execute(&owner)
-    .await?;
     let pool = PgPoolOptions::new()
         .max_connections(5)
         .connect(&database.url_as(role, "app"))
         .await?;
     let store = PostgresEventStore::from_pool(pool.clone());
-
-    // Then: every append fails, because the version trigger locks the
-    // stream's last row with FOR UPDATE as the inserting role
-    assert!(is_store_failure(&acquire_dune(&store).await));
 
     // When: the role receives the event-store grants the guide lists
     let grants = GRANTS.replace("library_app", role);
@@ -540,8 +531,7 @@ async fn run_as_an_application_role(
         ProjectionRunOutcome::CaughtUp { processed: 2, .. }
     ));
 
-    // And: the role cannot change history. The trigger refuses the UPDATE
-    // that the privilege allows, and the missing privileges refuse the rest.
+    // And: the role has no privileges to rewrite or remove events.
     let update = sqlx::query("UPDATE eventcore_events SET event_type = 'Forged'")
         .execute(&pool)
         .await;
@@ -551,7 +541,7 @@ async fn run_as_an_application_role(
     let truncate = sqlx::query("TRUNCATE eventcore_events CASCADE")
         .execute(&pool)
         .await;
-    assert_eq!(sqlstate(update).as_deref(), Some("P0002"));
+    assert_eq!(sqlstate(update).as_deref(), Some("42501"));
     assert_eq!(sqlstate(delete).as_deref(), Some("42501"));
     assert_eq!(sqlstate(truncate).as_deref(), Some("42501"));
 

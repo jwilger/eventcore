@@ -119,10 +119,14 @@ If the application connects with the
 [restricted role](postgres.md#give-the-application-a-restricted-role), run
 both projection migrations from the deploy step under the role that owns the
 schema, then grant the application role the following before any process
-appends again. The tables named here exist only once the source migration
-has run. The migration installs a trigger that runs as the appending role, so every process that appends
-events needs these grants, whether or not it runs a projector. Without them
-every event insert fails with `StoreFailure`.
+appends again. The source migration creates these tables and installs a
+trigger that runs as the appending role. Every process that appends events
+needs these grants, whether or not it runs a projector. Without them every
+event insert fails with `StoreFailure`.
+
+When you revoke `UPDATE` on `eventcore_events` after event-store migration 9,
+keep `UPDATE` on `eventcore_projection_delivery_frontier`. The trigger moves
+that frontier on each nonempty append.
 
 ```sql
 {{#include ../../../../eventcore-examples/tests/guide_backends/grants.sql:projection_source}}

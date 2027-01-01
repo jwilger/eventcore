@@ -13,14 +13,17 @@ use crate::metrics::MetricsReport;
 /// A projector that sums deposits and withdrawals per stream, used to check
 /// that a projection delivered every stream's events.
 ///
-/// Its projector name is `balance-tracker`.
+/// Each run has its own name because PostgreSQL leadership locks are shared
+/// across all schemas of a database.
 pub struct BalanceTrackingProjector {
+    name: String,
     balances: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 impl BalanceTrackingProjector {
     fn new() -> Self {
         Self {
+            name: format!("eventcore-stress-{}", uuid::Uuid::new_v4()),
             balances: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -61,7 +64,7 @@ impl Projector for BalanceTrackingProjector {
     }
 
     fn name(&self) -> &str {
-        "balance-tracker"
+        &self.name
     }
 }
 
@@ -79,8 +82,8 @@ impl Projector for BalanceTrackingProjector {
 /// ends with a non-zero balance for every stream, and fails if the projection
 /// returns an error. The check assumes the store held no other events of this
 /// type beforehand.
-pub async fn run(config: &StressConfig) -> MetricsReport {
-    match config.backend {
+pub async fn run(config: &StressConfig) -> Result<MetricsReport, Box<dyn std::error::Error>> {
+    Ok(match config.backend {
         BackendChoice::Memory => {
             let store = Arc::new(eventcore_memory::InMemoryEventStore::new());
             run_inner(config, store).await
@@ -94,14 +97,14 @@ pub async fn run(config: &StressConfig) -> MetricsReport {
             run_inner(config, store).await
         }
         BackendChoice::Postgres => {
-            let store = Arc::new(
-                crate::backends::postgres_store(sqlx::postgres::PgPoolOptions::new())
-                    .await
-                    .expect("failed to connect to PostgreSQL"),
-            );
-            run_inner(config, store).await
+            let config = config.clone();
+            crate::backends::run_postgres(
+                sqlx::postgres::PgPoolOptions::new(),
+                move |store| async move { run_inner(&config, store).await },
+            )
+            .await?
         }
-    }
+    })
 }
 
 async fn run_inner<S>(config: &StressConfig, store: Arc<S>) -> MetricsReport
@@ -197,7 +200,8 @@ where
             all_correct
         }
         Err(e) => {
-            eprintln!("Projection failed: {e}");
+            let detail = crate::backends::error_detail(&config.backend, e);
+            eprintln!("Projection failed: {detail}");
             false
         }
     };

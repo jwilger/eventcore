@@ -30,9 +30,9 @@
 //!   coordinate only runners sharing that store.
 //! - **Checkpoints and snapshots** are rows in the same file as the events and
 //!   last as long as the file does.
-//! - **Stored events are not protected from edits.** The schema has no triggers
-//!   that refuse `UPDATE` or `DELETE` ([#89](https://github.com/jwilger/eventcore/issues/89)); file permissions, and
-//!   encryption where it applies, are the only protection.
+//! - **Triggers reject accidental edits.** After migration, `UPDATE`, `DELETE`
+//!   and conflicting `REPLACE` operations cannot overwrite events. A file owner
+//!   can remove the triggers, so restrict write access to the database.
 //!
 //! It is not suitable for a service that runs as several processes, or for a
 //! busy server where commands must commit concurrently. Use `eventcore-postgres`
@@ -184,7 +184,7 @@ pub enum SqliteEventStoreError {
     #[error("failed to open SQLite connection: {0}")]
     ConnectionFailed(#[source] rusqlite::Error),
 
-    /// A `CREATE TABLE` or `CREATE INDEX` statement in `migrate` failed.
+    /// A table, index or trigger could not be created in `migrate`.
     ///
     /// The usual causes are a read-only file or directory, a full disk, and a
     /// file locked by another connection.
@@ -621,11 +621,13 @@ impl SqliteEventStore {
         }
     }
 
-    /// Creates EventCore's tables and indexes if they do not exist.
+    /// Creates missing tables, indexes and immutability triggers.
     ///
-    /// The statements are all `CREATE TABLE IF NOT EXISTS` and `CREATE INDEX IF
-    /// NOT EXISTS`, so call this on every start. It creates `eventcore_events`
-    /// with a unique index on `(stream_id, stream_version)`,
+    /// Call this on every start, including on databases from 3.1.0 that lack
+    /// the triggers. They reject updates, deletions and replacements of stored
+    /// events. It creates `eventcore_events` with a unique index on
+    /// `(stream_id, stream_version)`, `eventcore_event_rowids` to guard against
+    /// replacement through SQLite's implicit row key (backfilled once),
     /// `eventcore_subscription_versions` for projector checkpoints, and
     /// `eventcore_command_state_snapshots`. On a store that was not migrated,
     /// appends, stream reads and snapshot calls fail with
@@ -641,7 +643,24 @@ impl SqliteEventStore {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let conn = conn.blocking_lock();
-            conn.execute_batch(
+            // Even CREATE TRIGGER IF NOT EXISTS can require write access on
+            // SQLite. Check the installed triggers first so a migrated database
+            // can still be opened read-only. Check before starting a transaction
+            // so concurrent first-time migrations don't race to upgrade a read lock.
+            let guarded: bool = conn
+                .query_row(
+                    "SELECT count(*) = 4 FROM main.sqlite_master
+                 WHERE type = 'trigger' AND tbl_name = 'eventcore_events' AND name IN (
+                     'eventcore_prevent_update', 'eventcore_prevent_delete',
+                     'eventcore_prevent_replace', 'eventcore_guard_rowid')",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(SqliteEventStoreError::MigrationFailed)?;
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(SqliteEventStoreError::MigrationFailed)?;
+            tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS eventcore_events (
                     event_id TEXT PRIMARY KEY,
                     stream_id TEXT NOT NULL,
@@ -655,6 +674,10 @@ impl SqliteEventStore {
                     ON eventcore_events (stream_id, stream_version);
                 CREATE INDEX IF NOT EXISTS idx_eventcore_events_stream_id
                     ON eventcore_events (stream_id);
+                CREATE TABLE IF NOT EXISTS eventcore_event_rowids AS
+                    SELECT rowid AS id FROM eventcore_events;
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_eventcore_event_rowids
+                    ON eventcore_event_rowids (id);
                 CREATE TABLE IF NOT EXISTS eventcore_subscription_versions (
                     subscription_name TEXT PRIMARY KEY,
                     last_position TEXT NOT NULL,
@@ -667,7 +690,39 @@ impl SqliteEventStore {
                 );",
             )
             .map_err(SqliteEventStoreError::MigrationFailed)?;
-            Ok(())
+            if !guarded {
+                tx.execute_batch(
+                    "CREATE TRIGGER IF NOT EXISTS eventcore_prevent_update
+                    BEFORE UPDATE ON eventcore_events BEGIN
+                    SELECT RAISE(ABORT, 'Events are immutable and cannot be updated');
+                END;
+                CREATE TRIGGER IF NOT EXISTS eventcore_prevent_delete
+                    BEFORE DELETE ON eventcore_events BEGIN
+                    SELECT RAISE(ABORT, 'Events are immutable and cannot be deleted');
+                END;
+                -- REPLACE can delete a conflicting row without firing DELETE
+                -- triggers when recursive_triggers is off on another connection.
+                CREATE TRIGGER IF NOT EXISTS eventcore_prevent_replace
+                    BEFORE INSERT ON eventcore_events
+                    WHEN EXISTS (SELECT 1 FROM eventcore_events
+                        WHERE event_id = NEW.event_id
+                           OR (stream_id = NEW.stream_id AND stream_version = NEW.stream_version))
+                BEGIN
+                    SELECT RAISE(ABORT, 'Events are immutable and cannot be replaced');
+                END;
+                -- SQLite assigns an automatic rowid only AFTER the BEFORE
+                -- trigger. Record occupied slots once, then check the final
+                -- rowid after each insert, rolling back a replacement in full.
+                CREATE TRIGGER IF NOT EXISTS eventcore_guard_rowid
+                    AFTER INSERT ON eventcore_events BEGIN
+                    SELECT RAISE(ABORT, 'Events are immutable and cannot be replaced')
+                        WHERE EXISTS (SELECT 1 FROM eventcore_event_rowids WHERE id = NEW.rowid);
+                    INSERT INTO eventcore_event_rowids VALUES (NEW.rowid);
+                END;",
+                )
+                .map_err(SqliteEventStoreError::MigrationFailed)?;
+            }
+            tx.commit().map_err(SqliteEventStoreError::MigrationFailed)
         })
         .await
         .map_err(map_join_error_migration)?

@@ -1,10 +1,68 @@
 //! Exercise the real CLI only against a disposable database, never the shared one.
 
 use std::env;
-use std::process::Command;
+use std::process::{Command, Output};
 
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use eventcore_postgres::PostgresEventStore;
+use eventcore_types::ProjectorCoordinator;
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use uuid::Uuid;
+
+async fn stress_schemas(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT nspname::text FROM pg_namespace WHERE starts_with(nspname, 'eventcore_stress_') ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+}
+
+fn check_credentials(output: &Output, role: &str) {
+    for bytes in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(!text.contains("private") && !text.contains(role));
+    }
+}
+
+fn check_report(scenario: &str, output: &Output, endpoint: &str) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{scenario}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.lines().any(|line| line == endpoint));
+    let expected_reports = if scenario == "run-all" { 5 } else { 1 };
+    assert_eq!(
+        stdout.matches("Correctness:  PASS").count(),
+        expected_reports,
+        "{scenario}"
+    );
+
+    // Measure successful operations, not persisted rows: a transfer writes two events.
+    let totals = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("Total ops: "));
+    let errors = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("Errors: "));
+    let successes: Vec<_> = totals
+        .zip(errors)
+        .map(|(total, errors)| {
+            total.trim().parse::<u64>().expect("total operations")
+                - errors.trim().parse::<u64>().expect("operation errors")
+        })
+        .collect();
+    assert_eq!(successes.len(), expected_reports, "{scenario}");
+    if scenario == "pool-saturation" {
+        // A fresh schema must still exercise the scenario's fixed worker count (#131).
+        assert!(stdout.lines().any(|line| line == "Concurrency:  100"));
+    }
+    match scenario {
+        "run-all" => assert!(successes.iter().all(|&n| n > 0)),
+        "projection" => assert_eq!(successes, [5]), // Current minimum per task (#131).
+        _ => assert_eq!(successes, [2], "{scenario}"),
+    }
+}
 
 #[tokio::test]
 async fn scenarios_prepare_a_fresh_database_and_keep_credentials_out_of_output() {
@@ -29,82 +87,127 @@ async fn scenarios_prepare_a_fresh_database_and_keep_credentials_out_of_output()
         .execute(&admin)
         .await
         .expect("create disposable login");
-
-    // When the first scenario starts from scratch and subsequent runs
-    // must clean up events left behind by their predecessors
-    let result = async {
-        sqlx::query(&format!("CREATE DATABASE {name} OWNER {role}"))
+    let creation = sqlx::query(&format!("CREATE DATABASE {name} OWNER {role}"))
+        .execute(&admin)
+        .await;
+    let drop_role = format!("DROP ROLE {role}");
+    if let Err(error) = creation {
+        sqlx::query(&drop_role)
             .execute(&admin)
-            .await?;
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(options.database(&name))
-            .await?;
-        let mut runs = Vec::new();
-        for (scenario, expected_events) in [
-            ("contention", 2),
-            ("contention", 2),
-            ("transfers", 4),
-            ("throughput", 2),
-            ("projection", 5), // Current minimum per task (#131).
-            ("pool-saturation", 2),
-        ] {
-            let output = Command::new(env!("CARGO_BIN_EXE_eventcore-stress"))
-                .args([
-                    scenario,
-                    "--backend",
-                    "postgres",
-                    "--iterations",
-                    "2",
-                    "--concurrency",
-                    "1",
-                ])
+            .await
+            .expect("remove disposable login");
+        panic!("could not create disposable database: {error}");
+    }
+    let drop_database = format!("DROP DATABASE {name} WITH (FORCE)");
+
+    // Join before asserting the result so a failed check cannot strand the database or login.
+    let result = tokio::spawn(async move {
+        let endpoint = format!("Using PostgreSQL backend at {host}:{port}/{name}");
+        let run = |scenario: &str| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_eventcore-stress"));
+            command.args([scenario, "--backend", "postgres", "--concurrency", "1"]);
+            if scenario == "run-all" {
+                command.args(["--duration", "1s"]);
+            } else {
+                command.args(["--iterations", "2"]);
+            }
+            let output = command
                 // Never fall back to a developer's libpq defaults.
                 .env("PGHOST", "/nonexistent")
                 .env_remove("PGHOSTADDR")
+                .env("PGOPTIONS", "-c search_path=public")
                 .env("POSTGRES_HOST", &host)
                 .env("POSTGRES_PORT", &port)
                 .env("POSTGRES_DB", &name)
                 .env("POSTGRES_USER", &role)
                 .env("POSTGRES_PASSWORD", &password)
-                .output()?;
-            let count = if output.status.success() {
-                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM eventcore_events")
-                    .fetch_one(&pool)
-                    .await?
-            } else {
-                0
-            };
-            runs.push((scenario, output, count, expected_events));
+                .output().expect("run stress CLI");
+            check_credentials(&output, &role);
+            output
+        };
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone().database(&name).username(&role).password(&password))
+            .await?;
+
+        // When starting from scratch, no EventCore tables should appear in public.
+        check_report("contention", &run("contention"), &endpoint);
+        assert!(sqlx::query_scalar::<_, bool>("SELECT to_regclass('public.eventcore_events') IS NULL")
+            .fetch_one(&pool).await?);
+        assert!(stress_schemas(&pool).await?.is_empty());
+
+        // Give the CLI full ownership of a real public log and a lookalike schema.
+        // Neither permissions nor a guard against truncation should be needed for isolation.
+        let existing = format!("eventcore_stress_{}", Uuid::new_v4().simple());
+        PostgresEventStore::from_pool(pool.clone()).try_migrate().await?;
+        sqlx::query(&format!("CREATE SCHEMA {existing}")).execute(&pool).await?;
+        sqlx::raw_sql(
+            "INSERT INTO public.eventcore_events (event_id, stream_id, event_type, event_data)
+             VALUES (gen_random_uuid(), 'keep', 'Sentinel', '{}');
+             INSERT INTO public.eventcore_subscription_versions (subscription_name, last_position)
+             SELECT 'balance-tracker', event_id FROM public.eventcore_events;
+             CREATE TABLE public.migration_paths (path text PRIMARY KEY);",
+        ).execute(&pool).await?;
+
+        // Observe the actual search path during migrations in this disposable database only.
+        let db_admin = PgPoolOptions::new().max_connections(1)
+            .connect_with(options.database(&name)).await?;
+        sqlx::raw_sql(
+            "CREATE FUNCTION public.observe_migration() RETURNS event_trigger LANGUAGE plpgsql AS $$
+             BEGIN INSERT INTO public.migration_paths VALUES (current_setting('search_path'))
+                   ON CONFLICT DO NOTHING; END $$;
+             CREATE EVENT TRIGGER observe_migration ON ddl_command_start WHEN TAG IN ('CREATE TABLE')
+             EXECUTE FUNCTION public.observe_migration();",
+        ).execute(&db_admin).await?;
+
+        // Advisory locks are database-wide, even across separate schemas.
+        let guard = PostgresEventStore::from_pool(db_admin.clone()).try_acquire("balance-tracker").await?;
+        // When repeating the first scenario, running the others and running them together
+        for scenario in ["contention", "transfers", "throughput", "projection", "pool-saturation", "run-all"] {
+            let output = run(scenario);
+            // Then the log, checkpoint and pre-existing schema survive every invocation.
+            let intact = sqlx::query_scalar::<_, bool>(
+                "SELECT (SELECT count(*) FROM public.eventcore_events) = 1 AND EXISTS (
+                     SELECT FROM public.eventcore_events e JOIN public.eventcore_subscription_versions s
+                     ON e.event_id = s.last_position WHERE e.stream_id = 'keep' AND s.subscription_name = 'balance-tracker')",
+            ).fetch_one(&pool).await?;
+            assert!(intact, "{scenario} changed the public log or checkpoint");
+            assert_eq!(stress_schemas(&pool).await?, [existing.as_str()], "{scenario}");
+            check_report(scenario, &output, &endpoint);
         }
+        guard.release().await?;
+        let paths: Vec<String> = sqlx::query_scalar("SELECT path FROM public.migration_paths")
+            .fetch_all(&pool).await?;
+        assert_eq!(paths.len(), 10, "five individual scenarios and five in run-all");
+        for path in paths {
+            let id = path.strip_prefix("eventcore_stress_").expect("only the stress schema");
+            Uuid::parse_str(id).expect("a fresh UUID without a public fallback");
+        }
+
+        // Fail migration after schema creation, with a server error that quotes the login.
+        sqlx::raw_sql(
+            "CREATE OR REPLACE FUNCTION public.observe_migration() RETURNS event_trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'private failure for %', current_user; END $$;",
+        ).execute(&db_admin).await?;
+        let failed = run("contention");
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("migrat"));
+        assert_eq!(stress_schemas(&pool).await?, [existing]);
+        db_admin.close().await;
         pool.close().await;
-        Ok::<_, Box<dyn std::error::Error>>(runs)
-    }
-    .await;
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    }).await;
+    sqlx::query(&drop_database)
         .execute(&admin)
         .await
         .expect("remove disposable database");
-    sqlx::query(&format!("DROP ROLE {role}"))
+    sqlx::query(&drop_role)
         .execute(&admin)
         .await
         .expect("remove disposable login");
-
-    // Then each run succeeds in isolation, identifying only its endpoint.
-    for (scenario, output, count, expected_events) in result.expect("exercise the scenarios") {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!stdout.contains("private") && !stderr.contains("private"));
-        assert!(!stdout.contains(&role) && !stderr.contains(&role));
-        assert!(output.status.success(), "{stderr}");
-        assert!(
-            stdout
-                .lines()
-                .any(|line| line == format!("Using PostgreSQL backend at {host}:{port}/{name}"))
-        );
-        assert!(stdout.contains("Correctness:  PASS"));
-        assert_eq!(count, expected_events, "{scenario}");
-    }
+    result
+        .expect("scenario assertions")
+        .expect("exercise the scenarios");
 }
 
 #[test]
@@ -126,8 +229,6 @@ fn rejected_login_does_not_echo_the_server_error() {
 
     // Then the tool reports which step failed without quoting the login
     assert!(!output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!stdout.contains(&role) && !stderr.contains(&role));
-    assert!(stderr.contains("could not connect to PostgreSQL"));
+    check_credentials(&output, &role);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("could not connect to PostgreSQL"));
 }

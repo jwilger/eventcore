@@ -186,11 +186,10 @@ Removing it from the enum has the effect of an
 [unknown variant](#make-an-additive-change): commands over any stream that
 contains it fail, and projections stop when they reach it by default. You
 can drop it only if no stored event uses it. EventCore has no tool that
-rewrites or deletes stored events. The gaps in the backends' protection of
-stored events
-([#79](https://github.com/jwilger/eventcore/issues/79) on PostgreSQL,
-[#89](https://github.com/jwilger/eventcore/issues/89) on SQLite) are not a
-supported way to remove them.
+rewrites or deletes stored events. The [PostgreSQL](postgres.md#what-the-migrations-create)
+and [SQLite](sqlite.md#protect-stored-events) migrations after 3.1.0 install
+triggers to prevent direct SQL edits. Keep the old variant readable rather
+than disabling those protections.
 
 ## What EventCore does not provide
 

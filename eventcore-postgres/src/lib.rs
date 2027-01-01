@@ -27,9 +27,9 @@
 //!   `pool_mode = transaction`, breaks it.
 //! - **Checkpoints and command-state snapshots** are rows in the same database
 //!   as the events and last as long as it does.
-//! - **Stored events are protected from `UPDATE` and `DELETE`** by triggers
-//!   that raise SQLSTATE `P0002`. `TRUNCATE` is not refused
-//!   ([#79](https://github.com/jwilger/eventcore/issues/79)), so withhold that privilege from the application's role.
+//! - **Triggers reject `UPDATE`, `DELETE` and `TRUNCATE`** on stored events
+//!   with SQLSTATE `P0002`. They protect against mistakes, not the table owner,
+//!   who can disable them. Withhold all three privileges from application roles.
 //!
 //! You pay with a server to operate, a connection pool to size and migrations
 //! to run. The crate is tested against PostgreSQL 17.
@@ -111,7 +111,7 @@
 //!
 //! Constructors never touch the schema. Call [`PostgresEventStore::try_migrate`]
 //! or [`PostgresCheckpointStore::try_migrate`] from a deploy step. Both apply
-//! the same seven embedded migrations and skip those already applied. They
+//! the same nine embedded migrations and skip those already applied. They
 //! create, in the first schema on the connection's
 //! `search_path`:
 //!
@@ -120,6 +120,7 @@
 //! | `eventcore_events` | One row per event: `event_id` (a UUIDv7, the primary key), `stream_id`, `stream_version`, `event_type`, `event_data` and `metadata` as `JSONB`, `created_at`. A unique index covers `(stream_id, stream_version)`. |
 //! | `eventcore_version_trigger` | Before each insert, assigns the next gap-free version in the stream. |
 //! | `eventcore_prevent_update_trigger`, `eventcore_prevent_delete_trigger` | Refuse `UPDATE` and `DELETE` of an event row with SQLSTATE `P0002`. |
+//! | `eventcore_prevent_truncate_trigger` | Refuses a whole-table `TRUNCATE` statement with SQLSTATE `P0002`. |
 //! | `eventcore_subscription_versions` | One checkpoint row per projector name. |
 //! | `eventcore_command_state_snapshots` | Command-state snapshots. |
 //! | `eventcore_schema_versions` | EventCore migration versions, descriptions, checksums and application times. |
@@ -140,17 +141,15 @@
 //! `USAGE`. Otherwise the application needs only schema usage and these grants:
 //!
 //! ```sql
-//! GRANT SELECT, INSERT, UPDATE ON eventcore_events TO library_app;
+//! GRANT SELECT, INSERT ON eventcore_events TO library_app;
 //! GRANT SELECT, INSERT, UPDATE ON eventcore_subscription_versions TO library_app;
 //! GRANT SELECT, INSERT, UPDATE ON eventcore_command_state_snapshots TO library_app;
 //! ```
 //!
-//! `UPDATE` on `eventcore_events` is required although appends update nothing:
-//! the version trigger locks the newest row of the stream with `SELECT ... FOR
-//! UPDATE`, which PostgreSQL allows only to a role that may update the table
-//! ([#106](https://github.com/jwilger/eventcore/issues/106)). Without it every insert fails with
-//! [`EventStoreError::StoreFailure`]. The update trigger still refuses every
-//! actual `UPDATE`.
+//! After migrating from 3.1.0, revoke `UPDATE` on `eventcore_events`. The
+//! version trigger now reads without a row lock; EventCore serializes appends
+//! with transaction-scoped advisory locks and the unique stream/version index
+//! rejects duplicate versions.
 //!
 //! # How database errors map
 //!
@@ -676,8 +675,8 @@ impl EventStore for PostgresEventStore {
     /// same way ([#105](https://github.com/jwilger/eventcore/issues/105)).
     ///
     /// [`EventStoreError::StoreFailure`] reports every other database error.
-    /// A role without `UPDATE` on `eventcore_events` fails here on every insert
-    /// ([#106](https://github.com/jwilger/eventcore/issues/106)).
+    /// This includes missing grants on the events table or, if enabled, the
+    /// [projection delivery tables](projections#setup).
     #[instrument(name = "postgres.append_events", skip(self, writes))]
     async fn append_events(
         &self,

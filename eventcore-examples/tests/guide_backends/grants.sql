@@ -3,7 +3,7 @@
 -- `postgres::an_application_role_needs_only_these_grants` runs this file.
 
 -- ANCHOR: event_store
-GRANT SELECT, INSERT, UPDATE ON eventcore_events TO library_app;
+GRANT SELECT, INSERT ON eventcore_events TO library_app;
 GRANT SELECT, INSERT, UPDATE ON eventcore_subscription_versions TO library_app;
 GRANT SELECT, INSERT, UPDATE ON eventcore_command_state_snapshots TO library_app;
 -- ANCHOR_END: event_store

@@ -25,21 +25,39 @@ machine needs no SQLite library and the build machine needs a C compiler.
 [`SqliteEventStore::new`][store] takes a [`SqliteConfig`][config] with two
 fields: the `path` of the database file and an optional `encryption_key`. It
 creates the file if it does not exist and switches it to write-ahead logging.
-`migrate` then creates EventCore's tables.
+`migrate` then sets up the schema.
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_backends/sqlite.rs:open_file}}
 ```
 
-`migrate` runs only `CREATE TABLE IF NOT EXISTS` and `CREATE INDEX IF NOT
-EXISTS` statements, so call it on every start. It creates `eventcore_events`
-with a unique index on `(stream_id, stream_version)`,
-`eventcore_subscription_versions` for projector checkpoints and
-`eventcore_command_state_snapshots`. A store you have not migrated fails its
-first command with a `StoreFailure`.
+Call `SqliteEventStore::migrate` on every start. It creates missing tables,
+indexes and triggers. The tables are `eventcore_events`, with a unique index
+on `(stream_id, stream_version)`, `eventcore_subscription_versions` for
+projector checkpoints, `eventcore_command_state_snapshots` and the
+`eventcore_event_rowids` guard described below. A fresh store
+you have not migrated fails its first command with a `StoreFailure`.
 
 `SqliteEventStore` is not `Clone`. `execute` and `run_projection` take the
 store by reference, so wrap it in an `Arc` to share it between tasks.
+
+### Protect stored events
+
+The development version after 3.1.0 installs triggers on `eventcore_events`.
+They reject direct `UPDATE` and `DELETE` of event rows. SQLite can also
+delete an existing row during `INSERT OR REPLACE`, so the triggers reject
+replacements that collide on `event_id`, on the pair
+`(stream_id, stream_version)` or on `rowid`. The first migration records
+existing row IDs in `eventcore_event_rowids`. Each insert adds one integer
+to that table after SQLite assigns the row ID. Reusing an occupied ID aborts
+the whole statement. Do not clear the table or omit it from a backup.
+Checkpoints and snapshots remain writable.
+
+**Upgrading from 3.1.0:** The `3.1` requirement above also admits 3.1.0,
+which did not install these triggers. Run the new `SqliteEventStore::migrate`
+even if the tables already exist. Migrating just the checkpoint store is not
+enough. The triggers guard against accidental edits, not someone who can
+change the schema or replace the database file. Restrict file access too.
 
 ### Write-ahead logging and the files on disk
 
@@ -48,9 +66,13 @@ and `library.db-shm`. Committed events may live only in the `-wal` file until
 SQLite checkpoints them into the main file.
 
 > **Warning:** Copying `library.db` alone while the application runs can give
-> you a backup without the most recent events. Back up with SQLite's own
-> tools, such as `VACUUM INTO` or the `.backup` command of the `sqlite3`
-> shell, or stop the application and copy all three files.
+> you a backup without the most recent events. Use the `.backup` command
+> of the `sqlite3` shell, or stop the application and copy all three files.
+
+For a logical backup use `.dump --preserve-rowids`. A plain `.dump` can
+renumber rows on restore, leaving `eventcore_event_rowids` out of sync with
+`eventcore_events`. A later append may then be rejected as a replacement.
+Avoid tools that renumber implicit row IDs, including `VACUUM INTO`.
 
 The write-ahead log does not work on a network file system, so keep the
 database on a local disk. When you run a projector, EventCore also uses a
@@ -148,11 +170,6 @@ connection, a known defect ([#121]).
 > would have been retried ([#88]). Projector leadership does not serialize
 > writes.
 
-The SQLite schema has no triggers that refuse `UPDATE` or `DELETE` on stored
-events, another known defect ([#89]). Anyone who can open the file can
-rewrite history, so file permissions, and encryption where it applies, are
-the only protection.
-
 ## Projections and checkpoints
 
 [`run_projection`][run-projection] takes the store itself.
@@ -230,4 +247,3 @@ creates an independent one.
 [#78]: https://github.com/jwilger/eventcore/issues/78
 [#88]: https://github.com/jwilger/eventcore/issues/88
 [#121]: https://github.com/jwilger/eventcore/issues/121
-[#89]: https://github.com/jwilger/eventcore/issues/89

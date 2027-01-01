@@ -15,7 +15,7 @@
 //! ```sh
 //! cargo run --release -p eventcore-stress -- contention --concurrency 50 --duration 30s
 //! cargo run --release -p eventcore-stress -- transfers --backend sqlite --iterations 10000
-//! # Create an empty, disposable database named stress first.
+//! # Use a test database where the login can create schemas.
 //! POSTGRES_DB=stress cargo run --release -p eventcore-stress -- run-all --backend postgres --duration 10s
 //! cargo run -p eventcore-stress -- --help
 //! ```
@@ -60,11 +60,14 @@
 //! starts on `localhost:5433`. The connection message shows only the host,
 //! port and database. Supply the password as-is, not URL-encoded.
 //!
-//! **Use a disposable PostgreSQL database.** The program applies EventCore's
-//! migrations, then truncates `eventcore_events` and
-//! `eventcore_subscription_versions`, deleting every event and checkpoint.
-//! An empty database needs no setup beyond granting the role permission to
-//! create the schema objects. `run-all` repeats cleanup before `projection`.
+//! Each PostgreSQL scenario, including each step of `run-all`, creates a new
+//! `eventcore_stress_<uuid>` schema. The login needs `CREATE` on the database.
+//! Every connection uses only that schema in its search path. Projector names
+//! are unique per run because advisory locks span schemas. The tool applies
+//! migrations there and drops only that schema afterwards, even if migration
+//! fails. If the process dies or cleanup fails, a schema can remain. Verify
+//! that it belongs to a stopped run before removing it manually. Later runs
+//! never reuse or remove leftover schemas.
 //!
 //! # Reading the report
 //!
@@ -108,7 +111,7 @@ struct Cli {
     command: Commands,
 }
 
-const POSTGRES_HELP: &str = "PostgreSQL: set POSTGRES_DB to a disposable database. The tool applies migrations, then deletes all events and checkpoints. Supply POSTGRES_PASSWORD without URL encoding.";
+const POSTGRES_HELP: &str = "PostgreSQL: each scenario creates, migrates and drops its own eventcore_stress_<uuid> schema. The login needs CREATE on POSTGRES_DB. If the process dies, verify ownership before removing a leftover schema manually. Supply POSTGRES_PASSWORD without URL encoding.";
 
 #[derive(Subcommand)]
 enum Commands {
@@ -250,8 +253,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 duration,
                 iterations,
             };
-            backends::prepare_backend(&backend).await?;
-            let report = scenarios::contention::run(&config).await;
+            backends::announce_backend(&backend)?;
+            let report = scenarios::contention::run(&config).await?;
             print!("{report}");
         }
 
@@ -268,8 +271,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 duration,
                 iterations,
             };
-            backends::prepare_backend(&backend).await?;
-            let report = scenarios::transfers::run(&config, accounts).await;
+            backends::announce_backend(&backend)?;
+            let report = scenarios::transfers::run(&config, accounts).await?;
             print!("{report}");
         }
 
@@ -285,8 +288,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 duration,
                 iterations,
             };
-            backends::prepare_backend(&backend).await?;
-            let report = scenarios::throughput::run(&config).await;
+            backends::announce_backend(&backend)?;
+            let report = scenarios::throughput::run(&config).await?;
             print!("{report}");
         }
 
@@ -302,8 +305,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 duration,
                 iterations,
             };
-            backends::prepare_backend(&backend).await?;
-            let report = scenarios::projection::run(&config).await;
+            backends::announce_backend(&backend)?;
+            let report = scenarios::projection::run(&config).await?;
             print!("{report}");
         }
 
@@ -319,8 +322,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 duration,
                 iterations,
             };
-            backends::prepare_backend(&backend).await?;
-            if let Some(report) = scenarios::pool_saturation::run(&config).await {
+            backends::announce_backend(&backend)?;
+            if let Some(report) = scenarios::pool_saturation::run(&config).await? {
                 print!("{report}");
             }
         }
@@ -336,33 +339,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 duration,
                 iterations: None,
             };
-            backends::prepare_backend(&backend).await?;
+            backends::announce_backend(&backend)?;
 
             println!("\n--- Running all scenarios ---\n");
 
-            let report = scenarios::contention::run(&config).await;
+            let report = scenarios::contention::run(&config).await?;
             print!("{report}");
 
-            let report = scenarios::throughput::run(&config).await;
+            let report = scenarios::throughput::run(&config).await?;
             print!("{report}");
 
-            let report = scenarios::transfers::run(&config, 10).await;
+            let report = scenarios::transfers::run(&config, 10).await?;
             print!("{report}");
 
-            // Projection needs a clean store to validate correctness
-            // (previous scenarios pollute the database with unrelated events)
-            if matches!(backend, BackendChoice::Postgres) {
-                backends::prepare_backend(&backend).await?;
-            }
             let proj_config = StressConfig {
                 iterations: Some(100),
                 ..config.clone()
             };
-            let report = scenarios::projection::run(&proj_config).await;
+            let report = scenarios::projection::run(&proj_config).await?;
             print!("{report}");
 
             if matches!(backend, BackendChoice::Postgres)
-                && let Some(report) = scenarios::pool_saturation::run(&config).await
+                && let Some(report) = scenarios::pool_saturation::run(&config).await?
             {
                 print!("{report}");
             }

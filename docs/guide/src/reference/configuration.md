@@ -172,6 +172,12 @@ relevant [event-store](../how-to/postgres.md#give-the-application-a-restricted-r
 or [projection](../how-to/postgres-transactional-projections.md#the-two-sides)
 ledger, not `CREATE`.
 
+Of the nine embedded event-store migrations, only 1 through 7 can be
+adopted from the legacy SQLx ledger. Migration 8 blocks `TRUNCATE`. After
+migration 9, keep only `SELECT` and `INSERT` on `eventcore_events` for the
+application role. Revoke `UPDATE`, `DELETE` and `TRUNCATE` on that table,
+not the separate grants for checkpoints, snapshots or projection delivery.
+
 For [projector leadership](../how-to/postgres.md#projector-leadership),
 connect directly or use session pooling, never transaction pooling. The
 legacy coordinators, transactional runner and resets lock the same projector
@@ -240,7 +246,7 @@ configuration.
 | Fixed value | Setting |
 | --- | --- |
 | Journal mode | Write-ahead log, set by `new` and `in_memory` |
-| Schema creation | Not automatic. Call `migrate` |
+| Schema creation | Not automatic. Call `SqliteEventStore::migrate` even on a 3.1.0 file to install the [append-only triggers](../how-to/sqlite.md#protect-stored-events) |
 | Projector coordination | For a file, `SqliteEventStore` uses one [advisory lock](../how-to/sqlite.md#projector-leadership) per name in `<canonical database path>.eventcore-locks`, shared across processes on one machine. Private in-memory and temporary stores coordinate only within one store value |
 | Standalone coordinator | `SqliteProjectorCoordinator::new()` and its clones share a set in memory, independent of the store and of other calls to `new` |
 
@@ -351,7 +357,12 @@ database name. Supply `POSTGRES_PASSWORD` to `eventcore-stress` as plain text.
 For connection failures, check the settings and server logs. The tools do not
 print the server's authentication response.
 
-**Point `eventcore-stress` only at a disposable database.** Create the database
-first. The tool applies migrations, then deletes all events and checkpoints
-before running the requested scenario. The default database is also the one
-used by the demo.
+Use a test database for `eventcore-stress`. Create it first and give the
+stress role `CREATE` **on the database**. For each PostgreSQL scenario the
+development tool creates a disposable `eventcore_stress_<uuid>` schema,
+runs migrations and the scenario there, then drops that schema. Each
+projection run also has a unique name because PostgreSQL advisory locks
+span schemas. The tool no longer clears existing events or checkpoints as
+the 3.1.0 tool did. An abrupt exit
+can leave a schema behind. Confirm the run has stopped and the schema belongs
+to that run before removing it.

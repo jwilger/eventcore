@@ -41,11 +41,15 @@ Opening a store means creating it and migrating it. Both steps go in
 ```
 
 `SqliteEventStore::new` opens the file, creating it if it does not exist, and
-switches it to write-ahead logging. `migrate` creates EventCore's tables when
-they are missing and does nothing when they are present, so call it every
-time the application starts. If you supply an `encryption_key` without
-SQLCipher, opening the store fails. [Run on SQLite](../how-to/sqlite.md#encrypt-the-database)
-explains how to enable it.
+switches it to write-ahead logging. Call `migrate` every time the application
+starts. It creates missing tables, indexes and triggers. If you supply an
+`encryption_key` without SQLCipher, opening the store fails.
+[Run on SQLite](../how-to/sqlite.md#encrypt-the-database) explains how to enable it.
+
+The `3.1` requirement above also admits 3.1.0. Only the development version
+**after 3.1.0** installs [triggers that protect events](../how-to/sqlite.md#protect-stored-events)
+from direct updates, deletes and replacements. Run its `migrate` even on an
+existing library database.
 
 Add the chapter's modules to `src/lib.rs`. As in
 [One decision, two streams](03-multi-stream.md), the crate compiles again once
@@ -317,11 +321,10 @@ leaving your application's SQLx ledger alone. If you already ran the tutorial
 with 3.1.0, follow the [upgrade steps](../how-to/postgres.md#upgrade-a-310-database)
 before reusing that database.
 
-The schema includes triggers that refuse any `UPDATE` or `DELETE` on stored
-events, though not `TRUNCATE`
-([#79](https://github.com/jwilger/eventcore/issues/79)); the SQLite store has
-no such protection at all
-([#89](https://github.com/jwilger/eventcore/issues/89)).
+The upgraded schema blocks `TRUNCATE` as well as `UPDATE` and `DELETE` on
+`eventcore_events`. After migration 9, the [application role](../how-to/postgres.md#give-the-application-a-restricted-role)
+needs only `SELECT` and `INSERT` on that table. It still needs to update
+checkpoints and snapshots.
 
 Add the two modules to `src/lib.rs`:
 

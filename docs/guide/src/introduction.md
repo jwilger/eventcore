@@ -78,8 +78,13 @@ They differ in more than where the events go;
 [Crates and feature flags](reference/crates.md#which-crates-to-depend-on) lists
 the published crates and how to add each one.
 
-This book describes EventCore 3.1. All of its crates share one version number
-and follow semantic versioning, and all four stores pass the same
+This book describes the development version after 3.1.0. If you use the
+published 3.1.0 crates, check the upgrade notes before relying on the new
+[SQLite](how-to/sqlite.md#protect-stored-events) or
+[PostgreSQL](how-to/postgres.md#upgrade-a-310-database) protections for stored events.
+
+All crates share one version number and follow semantic versioning. All four
+stores pass the same
 [contract test suite](how-to/custom-backend.md#what-passing-proves),
 which is published so that you can run it against a store of your own. Where
 EventCore has a known defect that changes what you can rely on, the chapter

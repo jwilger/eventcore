@@ -263,11 +263,11 @@ impl Default for StreamWrites {
 ///    the version an append checks must equal the number of events a read
 ///    returns.
 /// 7. **Immutability.** A stored event is never modified or deleted, and
-///    where the storage can enforce that, it should. The PostgreSQL backend
-///    rejects `UPDATE` and `DELETE` with triggers, though not `TRUNCATE`
-///    ([#79](https://github.com/jwilger/eventcore/issues/79)), and the SQLite
-///    backend enforces nothing
-///    ([#89](https://github.com/jwilger/eventcore/issues/89)).
+///    where the storage can enforce that, it should. PostgreSQL and SQLite
+///    migrations install triggers that reject `UPDATE` and `DELETE` of event
+///    rows. PostgreSQL also rejects `TRUNCATE`, and SQLite rejects conflicting
+///    replacements. These guard against mistakes, not an owner who can
+///    disable triggers or rewrite the database.
 ///
 /// Errors carry meaning for the executor, which retries a command after
 /// `VersionConflict` and after nothing else. A lost race must therefore be

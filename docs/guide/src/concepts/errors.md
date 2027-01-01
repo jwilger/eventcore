@@ -97,11 +97,12 @@ so is a policy decision for the caller: an interactive request usually reports
 that the system is busy, and a background job usually waits and repeats.
 
 On PostgreSQL this error can hide a failure that is not a conflict, a known
-defect ([#105]): the backend reports every unique-constraint violation and
-every `RAISE EXCEPTION`, such as one from an index or trigger of your own on
-`eventcore_events`, as a version conflict, which `execute` retries until the
-policy runs out. The backend's `postgres.version_conflict` warning carries the
-database error in that case.
+defect ([#105]): the backend treats SQLSTATE `23505` (unique violation) and
+`P0001` (the default for `RAISE EXCEPTION`) on insert as version conflicts,
+even from an index or trigger of your own. `execute` retries until the policy
+runs out. The `postgres.version_conflict` warning carries the database error.
+Neither a missing privilege (`42501`) nor an [append-only trigger](../how-to/postgres.md#failure-modes)
+refusal (`P0002`) is a version conflict.
 
 ## `EventStoreError`
 

@@ -19,28 +19,31 @@ use crate::runner::{OperationResult, run_stress_with_correctness};
 /// time out waiting for a connection are counted as errors, and the scenario
 /// always reports its correctness check as passed.
 ///
-/// Returns `None`, after printing why, if the backend is not PostgreSQL or the
-/// connection fails.
-pub async fn run(config: &StressConfig) -> Option<MetricsReport> {
+/// Returns `Ok(None)` if the backend is not PostgreSQL, or an error if setup or cleanup fails.
+pub async fn run(
+    config: &StressConfig,
+) -> Result<Option<MetricsReport>, Box<dyn std::error::Error>> {
     match config.backend {
         BackendChoice::Postgres => {}
         _ => {
             println!("Pool saturation scenario is postgres-only. Skipping.");
-            return None;
+            return Ok(None);
         }
     }
 
     let pool = PgPoolOptions::new()
         .max_connections(5)
         .acquire_timeout(Duration::from_secs(5));
-    let store = match crate::backends::postgres_store(pool).await {
-        Ok(s) => Arc::new(s),
-        Err(e) => {
-            eprintln!("Failed to connect to PostgreSQL: {e}");
-            return None;
-        }
-    };
+    let config = config.clone();
+    crate::backends::run_postgres(pool, move |store| run_inner(config, store))
+        .await
+        .map(Some)
+}
 
+async fn run_inner(
+    config: StressConfig,
+    store: Arc<eventcore_postgres::PostgresEventStore>,
+) -> MetricsReport {
     let total_successes = Arc::new(AtomicU64::new(0));
     let store_ref = Arc::clone(&store);
     let success_ref = Arc::clone(&total_successes);
@@ -48,10 +51,10 @@ pub async fn run(config: &StressConfig) -> Option<MetricsReport> {
     // Override concurrency to 100 tasks against 5 connections
     let saturated_config = StressConfig {
         concurrency: 100,
-        ..config.clone()
+        ..config
     };
 
-    let report = run_stress_with_correctness(
+    run_stress_with_correctness(
         &saturated_config,
         "Pool Saturation (postgres, 5 conns x 100 tasks)",
         move |_task_idx| {
@@ -92,7 +95,5 @@ pub async fn run(config: &StressConfig) -> Option<MetricsReport> {
             }
         },
     )
-    .await;
-
-    Some(report)
+    .await
 }

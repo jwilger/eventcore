@@ -160,8 +160,11 @@ atomically and return success without writing only if they all match.
 and for errors from `handle` after reading more than one distinct stream.
 A `VersionConflict` in either case lets `execute` retry the decision.
 
-The trait's documentation also asks that stored events never be modified or
-deleted, and that you enforce it with whatever your database offers.
+Enforce the trait's append-only rule in the database too. Check more than
+`UPDATE` and `DELETE`: [PostgreSQL](postgres.md#what-the-migrations-create)
+needs a separate statement trigger for `TRUNCATE`, and
+[SQLite](sqlite.md#protect-stored-events) can replace a row on insert.
+Test that these operations fail and leave the original events intact.
 
 ### Snapshot methods
 

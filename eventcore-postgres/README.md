@@ -107,13 +107,12 @@ queries, build the pool yourself and pass it to
   versions 1–7 without deleting them from `_sqlx_migrations`. Follow the
   [upgrade steps](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres.md#upgrade-a-310-database)
   before reusing that ledger for application migrations.
-- Triggers refuse every `UPDATE` and `DELETE` of a stored event, but not
-  `TRUNCATE` ([#79](https://github.com/jwilger/eventcore/issues/79)). Connect
-  the application as a role that does not own the tables and holds no
-  `TRUNCATE` privilege.
-- That restricted role needs `UPDATE` on `eventcore_events` as well as
-  `SELECT` and `INSERT`, although appends update nothing
-  ([#106](https://github.com/jwilger/eventcore/issues/106)).
+- After migrating from 3.1.0, triggers reject `TRUNCATE` as well as updates
+  and deletes of stored events. They protect against mistakes, not a table
+  owner who can disable them. Give the application a non-owner role with
+  only `SELECT` and `INSERT` on `eventcore_events`. Revoke any old `UPDATE`,
+  `DELETE` and `TRUNCATE` grants on that table. The version trigger no longer
+  takes a row lock, so appending needs no `UPDATE` privilege.
 
 [Run on PostgreSQL](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres.md)
 gives the exact grants, explains how to size the pool, and lists the errors

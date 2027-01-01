@@ -91,7 +91,7 @@ async fn fresh_database_migrations_are_usable_and_idempotent() {
                 )
                 .fetch_all(pool)
                 .await?;
-                assert_eq!(ledger_before.len(), 7);
+                assert_eq!(ledger_before.len(), 9);
                 let untouched: bool =
                     sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NULL")
                         .fetch_one(pool)
@@ -215,8 +215,14 @@ async fn verify_legacy_upgrade(pool: &PgPool) -> Result<(), TestError> {
     ];
     let _ = sqlx::raw_sql("CREATE TABLE _sqlx_migrations AS SELECT version, description, checksum, applied_at AS installed_on, TRUE AS success, 0::bigint AS execution_time FROM eventcore_schema_versions WHERE version <= 7;
         INSERT INTO _sqlx_migrations VALUES (20260101, 'catalog', 'app', now(), true, 0);
-        DROP TABLE eventcore_schema_versions")
+        DROP TABLE eventcore_schema_versions;
+        DROP TRIGGER eventcore_prevent_truncate_trigger ON eventcore_events")
         .execute(pool).await?;
+    // Restore the old function and trigger too, so the upgrade must remove
+    // the row lock without recreating the version trigger.
+    let _ = sqlx::raw_sql(include_str!("../migrations/0003_add_version_trigger.sql"))
+        .execute(pool)
+        .await?;
     let _ = sqlx::query("UPDATE _sqlx_migrations SET checksum = decode(($1::text[])[version], 'hex') WHERE version BETWEEN 1 AND 7")
         .bind(checksums.as_slice()).execute(pool).await?;
     let _ = sqlx::query("UPDATE _sqlx_migrations SET checksum = 'changed' WHERE version = 3")
@@ -251,7 +257,31 @@ async fn verify_legacy_upgrade(pool: &PgPool) -> Result<(), TestError> {
         original
     );
     let counts: (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM eventcore_schema_versions), (SELECT count(*) FROM _sqlx_migrations)").fetch_one(pool).await?;
-    assert_eq!(counts, (7, 8));
+    assert_eq!(counts, (9, 8));
+    let refused = sqlx::query("TRUNCATE eventcore_events")
+        .execute(pool)
+        .await
+        .expect_err("upgrade installs truncate trigger");
+    assert_eq!(
+        refused
+            .as_database_error()
+            .and_then(|error| error.code())
+            .as_deref(),
+        Some("P0002")
+    );
+    // A role created and granted rights inside the rolled-back transaction
+    // cannot outlive this check, even if the insert fails.
+    let role = format!("writer_{}", Uuid::now_v7().simple());
+    let mut tx = pool.begin().await?;
+    let _ = sqlx::raw_sql(&format!(
+        "CREATE ROLE {role}; GRANT SELECT, INSERT ON eventcore_events TO {role};
+         SET LOCAL ROLE {role};
+         INSERT INTO eventcore_events (event_id, stream_id, event_type, event_data)
+         VALUES (gen_random_uuid(), 'after-upgrade', 'Opened', '{{}}')"
+    ))
+    .execute(&mut *tx)
+    .await?;
+    tx.rollback().await?;
     // Then: subsequent starts consult only EventCore's own ledger.
     let _ = sqlx::raw_sql("UPDATE _sqlx_migrations SET success = false; INSERT INTO eventcore_schema_versions (version, description, checksum) VALUES (9999, 'future', 'future')").execute(pool).await?;
     assert!(matches!(
