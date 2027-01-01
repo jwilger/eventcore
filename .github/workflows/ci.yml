@@ -146,6 +146,12 @@ jobs:
       - name: Cache dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Check eventcore-check docs without optional APIs
+        run: |
+          cargo doc -p eventcore-check --no-default-features --no-deps
+          cargo test -p eventcore-check --no-default-features --doc
+          cargo doc -p eventcore-check --features experimental-check --no-deps
+
       - name: Build API documentation
         run: cargo doc --workspace --all-features --no-deps
 
@@ -375,6 +381,8 @@ jobs:
       - changes
       - test
       - format
+      - guide
+      - rustdoc
       - clippy
       - experimental-model-isolation
       - mutation
@@ -386,6 +394,8 @@ jobs:
           echo "changes: ${{ needs.changes.result }}"
           echo "test: ${{ needs.test.result }}"
           echo "format: ${{ needs.format.result }}"
+          echo "guide: ${{ needs.guide.result }}"
+          echo "rustdoc: ${{ needs.rustdoc.result }}"
           echo "clippy: ${{ needs.clippy.result }}"
           echo "experimental-model-isolation:" \
             "${{ needs.experimental-model-isolation.result }}"
@@ -397,6 +407,8 @@ jobs:
             "${{ needs.changes.result }}" \
             "${{ needs.test.result }}" \
             "${{ needs.format.result }}" \
+            "${{ needs.guide.result }}" \
+            "${{ needs.rustdoc.result }}" \
             "${{ needs.clippy.result }}" \
             "${{ needs.experimental-model-isolation.result }}" \
             "${{ needs.mutation.result }}" \
