@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v1.0.1
 
 ## [Unreleased]
 
+## [4.0.0](https://github.com/jwilger/eventcore/compare/eventcore-memory-v3.1.0...eventcore-memory-v4.0.0) - 2027-01-01
+
+### Bug Fixes
+
+- *(projection)* account for every selected row before advancing
+- *(projection)* select historical event names and match literal prefixes
+- *(command)* validate no-ops and multi-stream refusals
+- *(projections)* [**breaking**] distinguish standby contention and fence lost leaders
+- *(stores)* [**breaking**] replay stored JSON incrementally without rounding integers
+
+### Documentation
+
+- rewrite the API documentation for every crate
+
 ## [3.1.0](https://github.com/jwilger/eventcore/compare/eventcore-memory-v3.0.0...eventcore-memory-v3.1.0) - 2026-12-31
 
 ### Dependencies
