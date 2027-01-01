@@ -1,0 +1,300 @@
+# Error reference
+
+This page lists every public error type in EventCore 3.1.0: each variant, the
+condition that produces it, whether EventCore retries it, and what the caller
+can do. [Errors](../concepts/errors.md) explains how the types fit together and
+how to design your own.
+
+"Retried" means EventCore retries the operation itself before returning the
+error to you; a table without that column lists errors that are never retried.
+Each type name in a heading or a Type column links to its API documentation.
+An issue number in a row marks a tracked defect that affects it.
+
+## Command execution
+
+### `CommandError`
+
+[`CommandError`](https://docs.rs/eventcore/3.1.0/eventcore/enum.CommandError.html) is returned by
+`execute` and by your `CommandLogic::handle`. It is defined in
+`eventcore-types` and re-exported by `eventcore`.
+
+| Variant | Occurs when | Retried | What to do |
+| --- | --- | --- | --- |
+| `BusinessRuleViolation(Box<dyn Error + Send + Sync>)` | `handle` refuses the command, through `require!`, through `?` on a `String` or `&str`, or by boxing your own error type | No | Report the refusal to the user. Downcast the boxed error to recover your own type |
+| `ConcurrencyError(u32)` | Every attempt allowed by the `RetryPolicy` ended in a version conflict. The number is the policy's `max_retries` | Already retried | Try again later, raise `max_retries`, or reduce contention on the stream |
+| `EventStoreError(EventStoreError)` | The store failed to read or append for a reason other than a version conflict, or failed to load or save a command-state snapshot. A snapshot that cannot be read fails the command on every attempt ([#71]) | No | Match on the inner variant, listed in the next table |
+| `ValidationError(String)` | A command declares a snapshot ID without implementing `serialize_command_state_snapshot` or `deserialize_command_state_snapshot`, or your own code returns it | No | Fix the command |
+
+`BusinessRuleMessage` is the boxed error that `require!` and the `String`
+conversions put inside `BusinessRuleViolation`: a public struct in
+`eventcore-types` that displays its message. The source documents it as an
+implementation detail, so match on its text through `to_string()` and do not
+name the type.
+
+### `EventStoreError`
+
+[`EventStoreError`](https://docs.rs/eventcore-types/3.1.0/eventcore_types/enum.EventStoreError.html) is
+returned by `EventStore` methods. It is defined in `eventcore-types` and not
+re-exported by `eventcore` ([#64]). It reaches an application inside
+`CommandError::EventStoreError`.
+
+| Variant | Occurs when | Retried | What to do |
+| --- | --- | --- | --- |
+| `VersionConflict { stream_id, expected, actual }` | An append finds a stream at a different version than the command read. PostgreSQL also reports unrelated database errors this way, on the stream `unknown-conflict-stream` with both versions 0: any unique violation and any `RAISE EXCEPTION` from a trigger ([#105]). An append with no events checks versions only in memory ([#58]) | Yes, by `execute` | Do nothing under `execute`, which rereads and reruns the command. Reread and retry yourself when you call a store directly |
+| `ConflictingExpectedVersions { stream_id, first_version, second_version }` | One write batch registers the same stream with two different expected versions | No | Fix the code that builds `StreamWrites`. Applications that use `execute` never build it |
+| `UndeclaredStream { stream_id }` | A write batch holds an event for a stream that was not registered with an expected version. Through `execute`, `handle` emitted an event to a stream the command did not declare | No | Declare the stream with `#[stream]` or discover it through a `StreamResolver` |
+| `SerializationFailed { stream_id, detail }` | An event could not be serialized for storage | No | Fix the event type's `Serialize` implementation |
+| `DeserializationFailed { stream_id, detail }` | `read_stream` on PostgreSQL, SQLite, or the file store could not deserialize a stored payload into the requested event type. The in-memory store never returns it ([#101], [#62]). `EventReader::read_events` never returns it on any backend: it drops the event ([#66], [#57]) | No | Make the event type match the stored data, as [Evolve event schemas](../how-to/schema-evolution.md) describes |
+| `StoreFailure { operation }` | The backend failed: a dropped connection, an I/O error, a failed transaction. The error carries the step and not the cause ([#95]). On SQLite, an append that loses a race between two connections also arrives here and is not retried ([#88]) | No | Look for the cause in the backend's log events. Retry at the application level if the operation is safe to repeat |
+
+[`Operation`](https://docs.rs/eventcore-types/3.1.0/eventcore_types/enum.Operation.html) names the step that
+failed in `StoreFailure`.
+
+| `Operation` variant | Step |
+| --- | --- |
+| `ReadStream` | Reading a stream |
+| `AppendEvents` | Appending events |
+| `BeginTransaction` | Starting a store transaction |
+| `SetExpectedVersions` | Recording expected versions before the append |
+| `CommitTransaction` | Committing the append |
+
+### `StreamDeclarationsError`
+
+[`StreamDeclarationsError`](https://docs.rs/eventcore-types/3.1.0/eventcore_types/enum.StreamDeclarationsError.html)
+is returned by `StreamDeclarations::try_from_streams`. It is defined in
+`eventcore-types` and not re-exported by `eventcore`. Code generated by
+`#[derive(Command)]` removes duplicates before calling it, so you meet this
+error only when you implement `CommandStreams` by hand.
+
+| Variant | Occurs when | What to do |
+| --- | --- | --- |
+| `Empty` | The list of streams is empty | Declare at least one stream |
+| `DuplicateStream { duplicate }` | The same `StreamId` appears twice | Remove the duplicate |
+
+### Constructor errors of value types
+
+`StreamId::try_new`, `StreamPrefix::try_new`, `StreamPattern::try_new`,
+`CommandStateSnapshotId::try_new`, and `BackoffMultiplier::try_new` each
+return an error type that `nutype` generates: `StreamIdError`,
+`StreamPrefixError`, `StreamPatternError`, `CommandStateSnapshotIdError`, and
+`BackoffMultiplierError`. No crate exports these five types, so your code
+cannot name them in a signature or a `match` ([#75]). Convert the error with
+`to_string()` or map it to your own type at the call site.
+[Configuration](configuration.md#identifier-types) lists the rule each
+constructor enforces.
+
+## Polling projections
+
+### `ProjectionError`
+
+[`ProjectionError`](https://docs.rs/eventcore/3.1.0/eventcore/enum.ProjectionError.html) is returned by
+`run_projection`. It is defined in `eventcore`.
+
+| Variant | Occurs when | Retried | What to do |
+| --- | --- | --- | --- |
+| `LeadershipError(String)` | The coordinator returned an error from `try_acquire`. That covers another instance holding leadership and a failed lock request, such as a database error, and the variant does not distinguish them ([#94]) | No | Read the message. Treat "not acquired" as normal on a standby instance and call `run_projection` again later |
+| `Failed("projector apply failed")` | `Projector::on_error` returned `FailureStrategy::Fatal`. The projector's own error is not in the message ([#59]) | No | Log the error inside `on_error`, fix the cause, and run again from the last checkpoint |
+| `Failed("projector apply failed after max retries")` | `on_error` returned `Retry` more times than `event_retry_max_attempts` allows | Already retried | Log the error inside `on_error`, fix the cause, and run again from the last checkpoint |
+| `Failed("failed to read events after max retries: ...")` | Reads from the store failed more times in a row than `max_consecutive_poll_failures` allows | Already retried | Check the store's availability |
+| `Failed("failed to load checkpoint for projector ...")` | The checkpoint store failed to load the starting position | No | Check the checkpoint store |
+
+A failure to save a checkpoint produces no error ([#60]). EventCore logs it
+and continues, so the same events can be applied again after a restart.
+
+### `DeliveryIdentityError` and `ProjectionSelectionError`
+
+Both are defined in `eventcore-types` and re-exported by
+`eventcore_postgres::projections`. Both are returned by constructors and are
+never retried. `ProjectionSelectionError` is `#[non_exhaustive]`.
+
+| Type | Variant | Occurs when | What to do |
+| --- | --- | --- | --- |
+| [`DeliveryIdentityError`](https://docs.rs/eventcore-types/3.1.0/eventcore_types/struct.DeliveryIdentityError.html) | (struct) | A `ProjectorName`, `DeliverySourceId`, `ProjectionSelectionId`, or `EventTypeName` is built from a blank string | Supply a non-blank value |
+| [`ProjectionSelectionError`](https://docs.rs/eventcore-types/3.1.0/eventcore_types/enum.ProjectionSelectionError.html) | `EmptyEventTypes` | A selection names no event types | Name at least one event type |
+| `ProjectionSelectionError` | `DuplicateEventType(EventTypeName)` | A selection names the same event type twice | Remove the duplicate |
+
+## PostgreSQL
+
+### Store, checkpoint, and coordination errors
+
+`subscription_name` in these types, and in the SQLite, file store, and
+in-memory types below, holds the projector's name. "Subscription" is the
+schema's older word for a projector's checkpoint.
+
+| Type | Variant | Occurs when | Retried | What to do |
+| --- | --- | --- | --- | --- |
+| [`PostgresEventStoreError`](https://docs.rs/eventcore-postgres/3.1.0/eventcore_postgres/enum.PostgresEventStoreError.html) | `ConnectionFailed(sqlx::Error)` | `PostgresEventStore::new` or `with_config` could not create the pool | No | Check the connection string and that the server is reachable |
+| [`PostgresCheckpointError`](https://docs.rs/eventcore-postgres/3.1.0/eventcore_postgres/enum.PostgresCheckpointError.html) | `ConnectionFailed(sqlx::Error)` | `PostgresCheckpointStore::new` or `with_config` could not create the pool | No | Check the connection string and that the server is reachable |
+| `PostgresCheckpointError` | `DatabaseError(sqlx::Error)` | A checkpoint query failed, or the constructor failed to run the EventCore migrations. The constructor runs all of them, not a checkpoint-only migration ([#90]) | No | Read the wrapped error |
+| [`CoordinationError`](https://docs.rs/eventcore-postgres/3.1.0/eventcore_postgres/enum.CoordinationError.html) | `LeadershipNotAcquired { subscription_name }` | Another session holds the advisory lock for this projector | No | Treat as normal on a standby instance |
+| `CoordinationError` | `DatabaseError(sqlx::Error)` | `PostgresProjectorCoordinator::new` or `with_config` could not create the pool, no connection could be acquired from the pool, or the lock query failed. Through `run_projection` all three arrive as `ProjectionError::LeadershipError` ([#94]) | No | Read the wrapped error |
+
+`PostgresEventStore::migrate` and `ping` panic on failure; `try_migrate` and
+`try_ping` return the error. `eventcore-postgres` does not re-export `sqlx`,
+the crate that defines the wrapped `sqlx::Error` ([#85]).
+
+### `ProjectionConfigurationError`
+
+[`ProjectionConfigurationError`](https://docs.rs/eventcore-postgres/3.1.0/eventcore_postgres/projections/enum.ProjectionConfigurationError.html)
+is returned by `ProjectionRetryPolicy::new`,
+`PostgresProjectionConfig::with_batch_size`, and
+`PostgresProjectionConfig::with_continuous_poll_interval`.
+`PostgresProjectionConfig::new` cannot fail. The enum is `#[non_exhaustive]`.
+
+| Variant | Occurs when | What to do |
+| --- | --- | --- |
+| `ZeroBatchSize` | `with_batch_size` receives 0 | Pass 1 or more |
+| `ZeroContinuousPollInterval` | `with_continuous_poll_interval` receives a zero duration | Pass a duration greater than zero |
+| `InvalidRetryMultiplier` | The retry multiplier is not finite or is less than 1.0 | Pass a finite multiplier of 1.0 or more |
+| `TooManyRetries` | `max_retries` is `u32::MAX` | Pass a smaller `max_retries` |
+
+### `PostgresProjectionSourceError`
+
+[`PostgresProjectionSourceError`](https://docs.rs/eventcore-postgres/3.1.0/eventcore_postgres/projections/enum.PostgresProjectionSourceError.html)
+is returned by `PostgresProjectionSource`. The enum is `#[non_exhaustive]`.
+
+| Variant | Occurs when | What to do |
+| --- | --- | --- |
+| `ConnectionFailed(sqlx::Error)` | The source could not create its pool | Check the connection string and that the server is reachable |
+| `MigrationFailed(sqlx::Error)` | The source's migration failed | Read the wrapped error |
+| `ReadFailed(sqlx::Error)` | Reading the committed delivery sequence failed | Run the projection again |
+| `InvalidPersistedValue { field, detail }` | A stored delivery value cannot be represented by the public types | Treat the stored data as damaged or written by an incompatible version |
+
+### `TransactionalProjectionError`
+
+[`TransactionalProjectionError`](https://docs.rs/eventcore-postgres/3.1.0/eventcore_postgres/projections/enum.TransactionalProjectionError.html)
+is returned by `run_transactional_projection` and by
+`PostgresProjectionStore::new`, `migrate`, and `progress`. Every variant ends
+the run. The enum is `#[non_exhaustive]`. Most `source` fields hold a
+[`BoxedProjectionError`](https://docs.rs/eventcore-postgres/3.1.0/eventcore_postgres/projections/type.BoxedProjectionError.html),
+an alias for `Box<dyn std::error::Error + Send + Sync + 'static>`.
+
+In continuous mode the transactional runner ignores cancellation until it has
+caught up ([#87]), so no variant reports a cancelled run before then.
+
+| Variant | Occurs when | Retried | What to do |
+| --- | --- | --- | --- |
+| `LeadershipBusy` | Another process holds this projector's leadership lock | No | Treat as normal on a standby instance |
+| `LeadershipLost { source }` | The leader's database session was lost, or a rollback failed | No | Run again |
+| `Source { source }` | The event source could not provide a page or a high-water mark | No | Run again |
+| `Decode { position, source }` | `PostgresProjector::decode` returned an error for a selected event | No | Fix `decode` or the stored payload, then run again |
+| `Application { position, source }` | `apply` failed and `on_error` returned `Fatal`, which is the default | No | Fix the cause and run again. The event's transaction was rolled back |
+| `RetryExhausted { position, attempts, source }` | `on_error` asked for a retry after the `ProjectionRetryPolicy` was used up. `attempts` counts every call to `apply`, including the first | Already retried | Fix the cause and run again. The event's transaction was rolled back |
+| `Progress { position, source }` | Progress could not be loaded or advanced for the position being processed | No | Run again |
+| `ProgressStore { source }` | A progress operation outside an event transaction failed. `PostgresProjectionStore::new` also returns it when the pool cannot connect, and `migrate` when the migration fails | No | Check the connection, then run again |
+| `CommitIndeterminate { position, source }` | PostgreSQL did not acknowledge a commit, so the event's effect may or may not be stored | No | Check the read model and the stored progress before relying on either, then run again |
+| `SourceIdentityMismatch { projector, persisted, configured }` | Stored progress belongs to a different delivery source | No | Correct the configured source, or reset the projection |
+| `SelectionIdentityMismatch { projector, persisted, configured }` | Stored progress belongs to a different projection selection | No | Correct the selection ID, or reset the projection |
+| `Configuration { source }` | The configuration cannot start a projection safely. No code path in 3.1.0 can return it: its one use guards an overflow that `ProjectionRetryPolicy::new` already prevents | No | None: no code path returns it |
+| `AfterCommitFailed { committed_position, source }` | The event committed and its after-commit action then failed | No | Handle the missed action yourself. The read model is current through `committed_position` |
+
+### `ProjectionResetError` and `ProjectionResetAndReplayError`
+
+[`ProjectionResetError`](https://docs.rs/eventcore-postgres/3.1.0/eventcore_postgres/projections/enum.ProjectionResetError.html)
+is returned by `reset_transactional_projection`, and
+[`ProjectionResetAndReplayError`](https://docs.rs/eventcore-postgres/3.1.0/eventcore_postgres/projections/enum.ProjectionResetAndReplayError.html)
+by `reset_and_replay_transactional_projection`. Both enums are
+`#[non_exhaustive]`.
+
+| Type | Variant | Occurs when | What to do |
+| --- | --- | --- | --- |
+| `ProjectionResetError` | `Busy` | Another invocation holds this projector's leadership | Stop the running projection first |
+| `ProjectionResetError` | `LeadershipLost { source }` | The leader session was lost while starting, rolling back, or releasing the reset. It can occur after the reset committed | Do not assume the reset rolled back. Check the read model and progress |
+| `ProjectionResetError` | `SourceIdentityMismatch { .. }` | Stored progress belongs to a different delivery source | Correct the configured source |
+| `ProjectionResetError` | `SelectionIdentityMismatch { .. }` | Stored progress belongs to a different selection | Correct the selection ID |
+| `ProjectionResetError` | `Callback { source }` | Your reset code failed. Its transaction was rolled back | Fix the reset code |
+| `ProjectionResetError` | `Progress { source }` | Progress validation or deletion failed before the commit | Run the reset again |
+| `ProjectionResetError` | `CommitIndeterminate { source }` | PostgreSQL did not acknowledge the reset's commit | Check the read model and progress |
+| `ProjectionResetAndReplayError` | `Reset(ProjectionResetError)` | The reset phase failed | Handle the inner `ProjectionResetError` |
+| `ProjectionResetAndReplayError` | `Replay(TransactionalProjectionError)` | The reset committed and the replay then failed | Handle the inner error, then run the projection to finish the replay |
+
+## SQLite
+
+None of these errors is retried.
+
+| Type | Variant | Occurs when | What to do |
+| --- | --- | --- | --- |
+| [`SqliteEventStoreError`](https://docs.rs/eventcore-sqlite/3.1.0/eventcore_sqlite/enum.SqliteEventStoreError.html) | `ConnectionFailed(rusqlite::Error)` | The database file could not be opened or configured | Check the path, permissions, and encryption key |
+| `SqliteEventStoreError` | `MigrationFailed(rusqlite::Error)` | `migrate` failed | Read the wrapped error |
+| `SqliteEventStoreError` | `TaskFailed(String)` | The blocking task that runs the database call panicked or was cancelled | Read the message |
+| [`SqliteCheckpointError`](https://docs.rs/eventcore-sqlite/3.1.0/eventcore_sqlite/enum.SqliteCheckpointError.html) | `DatabaseError(rusqlite::Error)` | A checkpoint query failed | Read the wrapped error |
+| `SqliteCheckpointError` | `CorruptedCheckpoint { position, source }` | A stored checkpoint is not a valid position | Repair or remove the stored checkpoint. Removing it makes the projector start from the beginning |
+| `SqliteCheckpointError` | `TaskFailed(String)` | The blocking task panicked or was cancelled | Read the message |
+| [`SqliteCoordinationError`](https://docs.rs/eventcore-sqlite/3.1.0/eventcore_sqlite/enum.SqliteCoordinationError.html) | `LeadershipNotAcquired { subscription_name }` | Another holder in this process, on the same coordinator value, has the projector's lock. The lock is not shared across processes ([#68]) | Treat as normal when the projector already runs |
+| `SqliteCoordinationError` | `LockPoisoned { message }` | A thread panicked while holding the coordinator's lock | Restart the process |
+
+## File store
+
+None of these errors is retried.
+
+| Type | Variant | Occurs when | What to do |
+| --- | --- | --- | --- |
+| [`FsEventStoreError`](https://docs.rs/eventcore-fs/3.1.0/eventcore_fs/enum.FsEventStoreError.html) | `InitFailed { path, source }` | The store directory could not be created or read | Check the path and permissions |
+| `FsEventStoreError` | `StoreLocked { path }` | Another process or handle holds the store's root lock | Share one `FileEventStore` for the root instead of opening a second |
+| `FsEventStoreError` | `Corrupted { path, detail }` | A persisted file could not be parsed | Read the named file and restore it from a backup or from `git` history |
+| `FsEventStoreError` | `ReplicaIdentityConflict { first, second, replica_id }` | Two concurrent transactions carry the same replica ID. A directory copied with its identity is one cause. Two known defects are others: `reconcile` can write merge transactions that collide ([#102]), and two git branches written in one clone collide when merged ([#103]) | Follow [Replica identity and copied directories](../how-to/file-store.md#replica-identity-and-copied-directories) |
+| [`FsCheckpointError`](https://docs.rs/eventcore-fs/3.1.0/eventcore_fs/enum.FsCheckpointError.html) | `Io(std::io::Error)` | A filesystem operation failed | Check the path and permissions |
+| `FsCheckpointError` | `Corrupted { path, detail }` | A checkpoint file holds an unparseable position | Repair or remove the checkpoint file. Removing it makes the projector start from the beginning |
+| [`FsCoordinationError`](https://docs.rs/eventcore-fs/3.1.0/eventcore_fs/enum.FsCoordinationError.html) | `LeadershipNotAcquired { subscription_name }` | Another instance holds the projector's lock file | Treat as normal on a standby instance |
+| `FsCoordinationError` | `Io(std::io::Error)` | A filesystem operation failed | Check the path and permissions |
+
+## In-memory store
+
+None of these errors is retried.
+
+| Type | Variant | Occurs when | What to do |
+| --- | --- | --- | --- |
+| [`InMemoryCheckpointError`](https://docs.rs/eventcore-memory/3.1.0/eventcore_memory/enum.InMemoryCheckpointError.html) | `LockFailed(String)` | A thread panicked while holding the checkpoint lock | Fix the test that panicked first |
+| [`InMemoryCoordinationError`](https://docs.rs/eventcore-memory/3.1.0/eventcore_memory/enum.InMemoryCoordinationError.html) | `LeadershipNotAcquired { subscription_name }` | Another guard for the same projector is alive | Drop the other guard |
+| `InMemoryCoordinationError` | `LockPoisoned { message }` | A thread panicked while holding the coordinator lock | Fix the test that panicked first |
+
+## Testing utilities
+
+These types are defined in `eventcore-testing`. None is retried.
+
+| Type | Variant | Occurs when | What to do |
+| --- | --- | --- | --- |
+| [`ContractTestFailure`](https://docs.rs/eventcore-testing/3.1.0/eventcore_testing/contract/struct.ContractTestFailure.html) | (struct) | A contract test function found that a backend broke the contract. It displays as `[scenario] detail`. Every public contract function returns it through the alias `ContractTestResult` | Fix the backend behavior the scenario names |
+| [`FailureProbabilityError`](https://docs.rs/eventcore-testing/3.1.0/eventcore_testing/chaos/enum.FailureProbabilityError.html) | Generated by `nutype` | `FailureProbability::try_new` receives a value outside 0.0 to 1.0. `NaN` is accepted ([#115]) | Supply a value in range |
+| [`VersionConflictProbabilityError`](https://docs.rs/eventcore-testing/3.1.0/eventcore_testing/chaos/enum.VersionConflictProbabilityError.html) | Generated by `nutype` | `VersionConflictProbability::try_new` receives a value outside 0.0 to 1.0. `NaN` is accepted ([#115]) | Supply a value in range |
+
+## Experimental modeling
+
+These types exist only with the `experimental-modeling` or
+`experimental-model-check` feature, which docs.rs does not render ([#100]).
+[The modeling layer and model check](../experimental/modeling.md) lists the
+diagnostic codes `ECM001` through `ECM009` and `ECM101` through `ECM103`.
+
+| Type | Variant | Occurs when | What to do |
+| --- | --- | --- | --- |
+| `eventcore::model::CheckError` | (struct) | The model check found at least one error diagnostic. Its `diagnostics` field holds them | Fix each diagnostic |
+| `eventcore::model::CheckedProjectionError<P, S>` | `Projection(P)` | The checked projection's own logic failed | Handle it as your projection's error |
+| `eventcore::model::CheckedProjectionError<P, S>` | `Sink(S)` | The projection sink failed to store the read model | Handle it as a storage failure |
+
+`eventcore-check` defines no error type. Its functions return `String` errors
+for invalid input and a list of `Finding` values for scenario mismatches, both
+covered in
+[Checking scenarios with eventcore-check](../experimental/eventcore-check.md).
+
+[#57]: https://github.com/jwilger/eventcore/issues/57
+[#58]: https://github.com/jwilger/eventcore/issues/58
+[#59]: https://github.com/jwilger/eventcore/issues/59
+[#60]: https://github.com/jwilger/eventcore/issues/60
+[#62]: https://github.com/jwilger/eventcore/issues/62
+[#64]: https://github.com/jwilger/eventcore/issues/64
+[#66]: https://github.com/jwilger/eventcore/issues/66
+[#68]: https://github.com/jwilger/eventcore/issues/68
+[#71]: https://github.com/jwilger/eventcore/issues/71
+[#75]: https://github.com/jwilger/eventcore/issues/75
+[#85]: https://github.com/jwilger/eventcore/issues/85
+[#87]: https://github.com/jwilger/eventcore/issues/87
+[#88]: https://github.com/jwilger/eventcore/issues/88
+[#90]: https://github.com/jwilger/eventcore/issues/90
+[#94]: https://github.com/jwilger/eventcore/issues/94
+[#95]: https://github.com/jwilger/eventcore/issues/95
+[#100]: https://github.com/jwilger/eventcore/issues/100
+[#101]: https://github.com/jwilger/eventcore/issues/101
+[#102]: https://github.com/jwilger/eventcore/issues/102
+[#103]: https://github.com/jwilger/eventcore/issues/103
+[#105]: https://github.com/jwilger/eventcore/issues/105
+[#115]: https://github.com/jwilger/eventcore/issues/115

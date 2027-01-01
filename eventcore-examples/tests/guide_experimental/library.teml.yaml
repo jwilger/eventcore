@@ -1,0 +1,81 @@
+---
+apiVersion: teml.org/v-beta-001
+metadata: {name: Lending library}
+systems:
+  - CirculationDesk: {description: Staff terminal at the library desk.}
+slices:
+  - AcquireCopy:
+      trigger: {system: CirculationDesk}
+      command: {AcquireCopy: {copy: s, title: s}}
+      events:
+        - CopyAcquired: {copy: s, title: s}
+      specs:
+        - name: a new copy goes on the shelf
+          given: []
+          when: {AcquireCopy: {copy: copy-7, title: Dune}}
+          then:
+            - CopyAcquired: {copy: copy-7, title: Dune}
+        - name: a copy cannot be acquired twice
+          given:
+            - CopyAcquired: {copy: copy-7, title: Dune}
+          when: {AcquireCopy: {copy: copy-7, title: Dune}}
+          then:
+            - error: CopyAlreadyAcquired
+  - JoinLibrary:
+      trigger: {system: CirculationDesk}
+      command: {JoinLibrary: {member: s, name: s}}
+      events:
+        - MemberJoined: {member: s, name: s}
+      specs:
+        - name: a new member joins
+          given: []
+          when: {JoinLibrary: {member: member-12, name: Ada}}
+          then:
+            - MemberJoined: {member: member-12, name: Ada}
+        - name: a member cannot join twice
+          given:
+            - MemberJoined: {member: member-12, name: Ada}
+          when: {JoinLibrary: {member: member-12, name: Ada}}
+          then:
+            - error: AlreadyAMember
+  - LendCopy:
+      trigger: {system: CirculationDesk}
+      command: {LendCopy: {copy: s, member: s, today: date}}
+      events:
+        - CopyLent: {copy: s, member: s, due: date}
+        - LoanOpened: {member: s, copy: s, due: date}
+      specs:
+        - name: a copy on the shelf is lent for 21 days
+          given:
+            - MemberJoined: {member: member-12, name: Ada}
+            - CopyAcquired: {copy: copy-7, title: Dune}
+          when: {LendCopy: {copy: copy-7, member: member-12, today: '2026-03-02'}}
+          then:
+            - CopyLent: {copy: copy-7, member: member-12, due: '2026-03-23'}
+            - LoanOpened: {member: member-12, copy: copy-7, due: '2026-03-23'}
+        - name: only a member can borrow
+          given:
+            - CopyAcquired: {copy: copy-7, title: Dune}
+          when: {LendCopy: {copy: copy-7, member: member-12, today: '2026-03-02'}}
+          then:
+            - error: NotAMember
+        - name: a copy that is out cannot be lent again
+          given:
+            - MemberJoined: {member: member-12, name: Ada}
+            - MemberJoined: {member: member-30, name: Grace}
+            - CopyAcquired: {copy: copy-7, title: Dune}
+            - CopyLent: {copy: copy-7, member: member-12, due: '2026-03-23'}
+            - LoanOpened: {member: member-12, copy: copy-7, due: '2026-03-23'}
+          when: {LendCopy: {copy: copy-7, member: member-30, today: '2026-03-09'}}
+          then:
+            - error: CopyNotOnShelf
+        - name: a fourth loan is refused
+          given:
+            - MemberJoined: {member: member-12, name: Ada}
+            - CopyAcquired: {copy: copy-10, title: Persuasion}
+            - LoanOpened: {member: member-12, copy: copy-7, due: '2026-03-23'}
+            - LoanOpened: {member: member-12, copy: copy-8, due: '2026-03-23'}
+            - LoanOpened: {member: member-12, copy: copy-9, due: '2026-03-23'}
+          when: {LendCopy: {copy: copy-10, member: member-12, today: '2026-03-09'}}
+          then:
+            - error: LoanLimitReached

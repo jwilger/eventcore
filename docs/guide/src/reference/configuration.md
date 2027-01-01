@@ -1,0 +1,316 @@
+# Configuration and defaults
+
+This page lists every configuration type, tunable value, public constant and
+environment variable in EventCore 3.1.0, with its default and the values it
+accepts. [Concurrency and retries](../concepts/concurrency.md) and
+[Projections](../concepts/projections.md) explain what the values mean.
+
+Where a doc comment in the source disagrees with the code, this page describes
+the code. An issue number in a row marks a tracked defect that affects it.
+
+## Command execution
+
+### `RetryPolicy`
+
+[`RetryPolicy`](https://docs.rs/eventcore/3.1.0/eventcore/struct.RetryPolicy.html)
+is the third argument to `execute`. `RetryPolicy::new()` and
+`RetryPolicy::default()` produce the same value.
+
+| Setting | Method | Default | Valid values |
+| --- | --- | --- | --- |
+| Maximum retries | `max_retries(u32)` | 4 | Any. `0` disables retries |
+| Backoff strategy | `backoff_strategy(BackoffStrategy)` | `Exponential { base_ms: DelayMilliseconds::new(10) }` | Either variant |
+| Metrics hook | `with_metrics_hook(impl MetricsHook)` | None | Any [`MetricsHook`](https://docs.rs/eventcore/3.1.0/eventcore/trait.MetricsHook.html) |
+
+The default policy makes at most five attempts: one plus four retries.
+EventCore retries only when an append reports a version conflict. When the
+retries run out, `execute` returns `CommandError::ConcurrencyError` carrying
+the `max_retries` value.
+
+### `BackoffStrategy`
+
+Both fields of
+[`BackoffStrategy`](https://docs.rs/eventcore/3.1.0/eventcore/enum.BackoffStrategy.html)
+are `DelayMilliseconds`, built with `DelayMilliseconds::new(u64)` and
+re-exported by `eventcore`.
+
+| Variant | Field | Delay before retry *n* (first retry is *n* = 1) | Jitter |
+| --- | --- | --- | --- |
+| `Fixed` | `delay_ms: DelayMilliseconds` | `delay_ms` | None |
+| `Exponential` | `base_ms: DelayMilliseconds` | `base_ms` × 2<sup>*n* − 1</sup> | Multiplied by a random factor from 0.8 to 1.2 |
+
+With the default policy the four delays are 10, 20, 40 and 80 milliseconds
+before jitter. `Exponential` has no maximum delay, a known defect
+([#70](https://github.com/jwilger/eventcore/issues/70)): the delay doubles on
+every retry, so with a 10 ms base the twentieth retry waits about 87 minutes.
+A product that overflows `u64` saturates at `u64::MAX` milliseconds before
+jitter is applied.
+
+### `COMMAND_STATE_SNAPSHOT_REFRESH_THRESHOLD`
+
+| Constant | Type | Value |
+| --- | --- | --- |
+| [`eventcore::COMMAND_STATE_SNAPSHOT_REFRESH_THRESHOLD`](https://docs.rs/eventcore/3.1.0/eventcore/constant.COMMAND_STATE_SNAPSHOT_REFRESH_THRESHOLD.html) | `usize` | 100 |
+
+The threshold cannot be changed.
+[Command-state snapshots](../concepts/snapshots.md) explains how `execute`
+uses it.
+
+## Polling projections
+
+### `ProjectionConfig`
+
+[`ProjectionConfig`](https://docs.rs/eventcore/3.1.0/eventcore/struct.ProjectionConfig.html)
+is the third argument to `run_projection`.
+
+| Setting | Method | Default | Valid values | Behavior |
+| --- | --- | --- | --- | --- |
+| Batch mode | None | On | | `run_projection` reads one page of at most 1,000 events, applies it, and returns `Ok`, even when more events are waiting ([#56](https://github.com/jwilger/eventcore/issues/56)). Call it again to process more |
+| Continuous mode | `continuous()` | Off | Calling it selects continuous mode | `run_projection` polls until an error stops it. There is no stop signal: drop or abort the future |
+| Poll interval | `poll_interval(Duration)` | 100 ms | Any | Sleep after a poll that returned events. Continuous mode only |
+| Empty-poll backoff | `empty_poll_backoff(Duration)` | 50 ms | Any | Sleep after a poll that returned no events. It replaces the poll interval for that cycle, so with the defaults an idle projector polls twice as often as a busy one ([#96](https://github.com/jwilger/eventcore/issues/96)) |
+| Poll-failure backoff | `poll_failure_backoff(Duration)` | 100 ms | Any | Sleep after a failed read, before the next poll |
+| Consecutive poll failures | `max_consecutive_poll_failures(MaxConsecutiveFailures)` | 5 | 1 or more | The run fails on the failed read that follows this many consecutive failures: with 5, on the sixth. A successful read resets the count |
+| Event retries | `event_retry_max_attempts(MaxRetryAttempts)` | 3 | Any | Retries after the first failed apply when the projector returns `FailureStrategy::Retry`. With 3, an event is applied at most four times |
+| Event retry delay | `event_retry_delay(Duration)` | 100 ms | Any; truncated to whole milliseconds | Delay before the first retry |
+| Event retry multiplier | `event_retry_backoff_multiplier(BackoffMultiplier)` | 2.0 | 1.0 or more | Delay before retry *n* is the event retry delay × multiplier<sup>*n* − 1</sup> |
+| Event retry maximum delay | `event_retry_max_delay(Duration)` | 5 s | Any | Upper bound on every retry delay |
+
+`MaxConsecutiveFailures`, `MaxRetryAttempts` and `BackoffMultiplier` are not
+re-exported by `eventcore`, so setting any of the three needs a direct
+dependency on `eventcore-types`
+([#64](https://github.com/jwilger/eventcore/issues/64)).
+
+### Fixed values in `run_projection`
+
+None of these can be configured.
+
+| Fixed value | Setting |
+| --- | --- |
+| Page size | 1,000 events |
+| Event filter | Events whose type name is the projector's `Event::event_type_name()` |
+| Checkpoint save failure | Logged; the run continues and returns `Ok` ([#60](https://github.com/jwilger/eventcore/issues/60)) |
+| Checkpoint reset | No API ([#74](https://github.com/jwilger/eventcore/issues/74)) |
+
+### Value types
+
+These types are defined in
+[`eventcore-types`](https://docs.rs/eventcore-types/3.1.0/eventcore_types/).
+`new` accepts every value of the inner type, and `try_new` returns an error
+for an invalid one.
+
+| Type | Inner type | Constructor | Valid values | Re-exported by `eventcore` |
+| --- | --- | --- | --- | --- |
+| `BatchSize` | `usize` | `new` | Any | No |
+| `MaxRetries` | `u32` | `new` | Any | No |
+| `MaxRetryAttempts` | `u32` | `new` | Any | No |
+| `MaxConsecutiveFailures` | `NonZeroU32` | `new` | 1 or more | No |
+| `BackoffMultiplier` | `f64` | `try_new` | 1.0 or more | No |
+| `RetryCount` | `u32` | `new` | Any | No |
+| `StreamVersion` | `usize` | `new` | Any | No |
+| `DelayMilliseconds` | `u64` | `new` | Any | Yes |
+| `AttemptNumber` | `NonZeroU32` | `new` | 1 or more | Yes |
+| `StreamPosition` | `Uuid` | `new` | Any | Yes |
+| `DeliveryPosition` | `NonZeroU64` | `new` | 1 or more | By `eventcore_postgres::projections` |
+| `PersistedEventId` | `Uuid` | `new` | Any | By `eventcore_postgres::projections` |
+
+The error type that `BackoffMultiplier::try_new` returns is exported by no
+crate ([#75](https://github.com/jwilger/eventcore/issues/75)).
+
+### Identifier types
+
+Every constructor trims leading and trailing whitespace first, so `" a "`
+equals `"a"` and a whitespace-only string is rejected as empty.
+
+| Type | Constructor | Valid values | Re-exported by `eventcore` |
+| --- | --- | --- | --- |
+| `StreamId` | `try_new` | Not empty, at most 255 characters, none of `*`, `?`, `[`, `]` | Yes |
+| `StreamPrefix` | `try_new` | Same as `StreamId`. `_` and `%` are allowed, and `EventFilter::prefix` on PostgreSQL and SQLite matches them as SQL wildcards ([#104](https://github.com/jwilger/eventcore/issues/104)) | No |
+| `StreamPattern` | `try_new` | Not empty, at most 255 characters, a valid glob pattern | No |
+| `CommandStateSnapshotId` | `try_new` | Not empty, at most 255 characters | Yes |
+| `ProjectorName`, `DeliverySourceId`, `ProjectionSelectionId`, `EventTypeName` | `try_new` | Not empty. No length limit | By `eventcore_postgres::projections` |
+
+The first four constructors return `nutype` error types that no crate exports,
+so you can handle the error but not name its type
+([#75](https://github.com/jwilger/eventcore/issues/75)). Those in the last row
+return `DeliveryIdentityError`.
+
+## PostgreSQL
+
+### `PostgresConfig`
+
+[`PostgresConfig`](https://docs.rs/eventcore-postgres/3.1.0/eventcore_postgres/struct.PostgresConfig.html)
+has public fields and implements `Default`.
+
+| Field | Type | Default | Valid values |
+| --- | --- | --- | --- |
+| `max_connections` | `MaxConnections`, built with `MaxConnections::new(NonZeroU32)` | 10 | 1 or more |
+| `acquire_timeout` | `Duration` | 30 s | Any |
+| `idle_timeout` | `Duration` | 600 s | Any |
+
+| Type | `new(url)` | `with_config(url, config)` | `from_pool(pool)` | Creates schema |
+| --- | --- | --- | --- | --- |
+| `PostgresEventStore` | Defaults | Yes | Ignores `PostgresConfig` | No. Call `migrate` or `try_migrate` ([#86](https://github.com/jwilger/eventcore/issues/86)) |
+| `PostgresCheckpointStore` | Defaults | Yes | Ignores `PostgresConfig` | `new` and `with_config` run every EventCore migration as a side effect ([#90](https://github.com/jwilger/eventcore/issues/90)); `from_pool` runs none |
+| `PostgresProjectorCoordinator` | Defaults | Yes | Ignores `PostgresConfig` | Needs none |
+| `PostgresProjectionSource` | Defaults; also takes a `DeliverySourceId` | Yes; also takes a `DeliverySourceId` | Ignores `PostgresConfig` | No. Call its `migrate` |
+| `PostgresProjectionStore` | Defaults | Not available | Ignores `PostgresConfig` | No. Call its `migrate` |
+
+`from_pool` takes an `sqlx` pool, a type `eventcore-postgres` does not
+re-export ([#85](https://github.com/jwilger/eventcore/issues/85)).
+[Run on PostgreSQL](../how-to/postgres.md) shows the full setup.
+
+### `PostgresProjectionConfig`
+
+[`PostgresProjectionConfig::new(selection)`](https://docs.rs/eventcore-postgres/3.1.0/eventcore_postgres/projections/struct.PostgresProjectionConfig.html)
+configures `run_transactional_projection`. The two `with_` methods that
+validate return a `ProjectionConfigurationError` for an invalid value.
+
+| Setting | Method | Default | Valid values |
+| --- | --- | --- | --- |
+| Selection | `new(ProjectionSelection)` | Required | A `ProjectionSelection` |
+| Mode | `continuous(CancellationToken)` | `PostgresProjectionMode::Batch`: catch up and return | `continuous` selects `PostgresProjectionMode::Continuous` |
+| Batch size | `with_batch_size(BatchSize)` | 100 | 1 or more. `0` returns `ZeroBatchSize` |
+| Retry policy | `with_retry_policy(ProjectionRetryPolicy)` | See the next table | |
+| Continuous poll interval | `with_continuous_poll_interval(Duration)` | 1 s | Greater than zero. Zero returns `ZeroContinuousPollInterval` |
+| Retry sleeper | `with_retry_sleeper(impl ProjectionRetrySleeper)` | `TokioProjectionRetrySleeper` | Any implementation; replace it to control time in tests |
+| Poll sleeper | `with_poll_sleeper(impl ProjectionPollSleeper)` | `TokioProjectionPollSleeper` | Any implementation |
+
+`PostgresProjectionMode` is `#[non_exhaustive]`. In the transactional runner's
+continuous mode the cancellation token is checked between catch-up cycles and
+not in the middle of one
+([#87](https://github.com/jwilger/eventcore/issues/87)).
+
+`ProjectionSelection::try_new(id, stream_filter, event_types)` takes a
+`ProjectionSelectionId`, a `ProjectionStreamFilter` (`All`, `Prefix(StreamPrefix)`
+or `Pattern(StreamPattern)`) and at least one `EventTypeName`, with no
+duplicates.
+
+### `ProjectionRetryPolicy`
+
+[`ProjectionRetryPolicy::new(max_retries, initial_delay, multiplier, maximum_delay)`](https://docs.rs/eventcore-postgres/3.1.0/eventcore_postgres/projections/struct.ProjectionRetryPolicy.html)
+returns a `ProjectionConfigurationError` for invalid arguments.
+
+| Argument | Type | Default in `PostgresProjectionConfig` | Valid values |
+| --- | --- | --- | --- |
+| `max_retries` | `u32` | 0 | Less than `u32::MAX`. `u32::MAX` returns `TooManyRetries` |
+| `initial_delay` | `Duration` | 100 ms | Any |
+| `multiplier` | `f64` | 2.0 | Finite and 1.0 or more. Otherwise `InvalidRetryMultiplier` |
+| `maximum_delay` | `Duration` | 30 s | Any |
+
+The delay before retry *n* is `initial_delay` × `multiplier`<sup>*n* − 1</sup>,
+capped at `maximum_delay`. A retry happens only when the projector's
+`on_error` asks for one; the default `on_error` returns `Fatal`.
+[Project transactionally in PostgreSQL](../how-to/postgres-transactional-projections.md)
+covers the runner.
+
+## SQLite
+
+### `SqliteConfig`
+
+[`SqliteConfig`](https://docs.rs/eventcore-sqlite/3.1.0/eventcore_sqlite/struct.SqliteConfig.html)
+has public fields and no `Default`. `SqliteEventStore::new(config)` and
+`SqliteCheckpointStore::new(config)` accept it. Both types also have
+`in_memory()` and `from_connection(rusqlite::Connection)`, which take no
+configuration.
+
+| Field | Type | Default | Valid values |
+| --- | --- | --- | --- |
+| `path` | `PathBuf` | Required | The database file's path |
+| `encryption_key` | `Option<String>` | Required | `None`, or a SQLCipher key. A key is silently ignored unless `eventcore-sqlite` is compiled with the `encryption` feature, leaving the database unencrypted ([#78](https://github.com/jwilger/eventcore/issues/78)) |
+
+| Fixed value | Setting |
+| --- | --- |
+| Journal mode | Write-ahead log, set by `new` and `in_memory` |
+| Schema creation | Not automatic. Call `migrate` |
+| Projector coordination | `SqliteProjectorCoordinator` holds its locks in memory, so it does not coordinate across processes or across coordinator values ([#68](https://github.com/jwilger/eventcore/issues/68)) |
+
+## File store
+
+### `FsConfig`
+
+[`FsConfig::new(root)`](https://docs.rs/eventcore-fs/3.1.0/eventcore_fs/struct.FsConfig.html)
+configures `FileEventStore::open_with_config`. `FileEventStore::open(root)`
+uses the defaults.
+
+| Setting | Method | Default | Valid values |
+| --- | --- | --- | --- |
+| Root directory | `new` | Required | A directory path. Created if absent |
+| Fsync policy | `with_fsync(FsyncPolicy)` | `FsyncPolicy::Full` | `Full`, or `None` to skip syncing to disk |
+| Replica identity | `with_replica_id(Uuid)` | Generated and recorded in `<root>/.eventcore/replica_id` | Any `Uuid`. An explicit value is used as given |
+
+A generated replica identity is regenerated when the fingerprint in
+`<root>/.eventcore/replica_fingerprint` no longer matches. The fingerprint is
+the machine id, the canonical path of the root and the inode of
+`<root>/.git`, so moving or copying the directory on one machine also
+regenerates it. The machine id is the content of `/etc/machine-id` or
+`/var/lib/dbus/machine-id`; where neither exists it is the `HOSTNAME`
+environment variable or the literal `unknown`. On non-Unix platforms the inode
+part is always `none`.
+
+| Fixed location | Path | Committed to git |
+| --- | --- | --- |
+| Committed events | `<root>/events` | Yes |
+| Transactions being written | `<root>/tmp` | No |
+| Derived index | `<root>/index` | No |
+| Command-state snapshots, replica identity and fingerprint | `<root>/.eventcore` | No |
+| Checkpoints, used by `FileCheckpointStore::open(root)` | `<root>/checkpoints` | No |
+| Projector locks, used by `FileProjectorCoordinator::open(root)` | `<root>/locks` | No |
+| Store lock | `<root>/.lock` | No |
+| Generated on first open, if absent | `<root>/.gitignore`, `<root>/.gitattributes` | Yes |
+
+[Store events in files and merge with git](../how-to/file-store.md) describes
+the layout and the `git` workflow.
+
+## Test stores
+
+### `ChaosConfig`
+
+[`ChaosConfig`](https://docs.rs/eventcore-testing/3.1.0/eventcore_testing/chaos/struct.ChaosConfig.html)
+configures `ChaosEventStore` in `eventcore-testing`, through
+`ChaosEventStore::new(store, config)` or `store.with_chaos(config)`.
+
+| Setting | Method | Default | Valid values |
+| --- | --- | --- | --- |
+| Seed | `ChaosConfig::deterministic()` | Random (`ChaosConfig::default()`) | `deterministic()` fixes the seed at `0` |
+| Store failure probability | `with_failure_probability(f32)` | 0.0 | 0.0 to 1.0. Values outside the range are clamped. `NaN` is accepted and panics on the first store call ([#115](https://github.com/jwilger/eventcore/issues/115)) |
+| Version conflict probability | `with_version_conflict_probability(f32)` | 0.0 | 0.0 to 1.0. Values outside the range are clamped. `NaN` is accepted and panics on the first store call ([#115](https://github.com/jwilger/eventcore/issues/115)) |
+
+`FailureProbability` and `VersionConflictProbability` are the public value
+types behind the two probabilities. Their `try_new(f32)` rejects a value
+outside 0.0 to 1.0 where the builder methods clamp it, and also accepts `NaN`.
+
+`DeterministicConflictStore::new(store, conflict_count)` takes one `u32`: how
+many appends fail with a version conflict before the store delegates to the
+inner store. It and `ChaosEventStore` do not forward command-state snapshots
+to the inner store ([#92](https://github.com/jwilger/eventcore/issues/92)).
+
+### Contract suite constants
+
+Both are used by the transactional projection contract fixtures.
+
+| Constant | Type | Value |
+| --- | --- | --- |
+| `eventcore_testing::RESET_CALLBACK_FAILURE_SENTINEL` | `&str` | `"fixture reset callback failed after mutation"` |
+| `eventcore_testing::AFTER_COMMIT_FAILURE_SENTINEL` | `&str` | `"fixture after-commit sentinel"` |
+
+## Environment variables
+
+Connection strings, paths and policies are passed as arguments. The only
+environment variable a library crate reads for configuration is the fallback
+in the first row.
+
+| Variable | Read by | Purpose | Default |
+| --- | --- | --- | --- |
+| `HOSTNAME` | `eventcore-fs` | Input to the replica fingerprint when neither machine-id file can be read | `unknown` |
+| `CHECK_NO_ALLOW` | The build script of `eventcore` | `0` skips a build-time scan of `eventcore`'s own sources for `#[allow]` attributes. Of no use to an application | Scan runs |
+| `DATABASE_URL` | `eventcore-demo` | PostgreSQL connection string for the demonstration application | `postgres://postgres:postgres@localhost:5433/postgres` |
+| `POSTGRES_HOST` | Workspace tests, benchmarks and `eventcore-stress` | PostgreSQL host | `localhost` |
+| `POSTGRES_PORT` | Workspace tests, benchmarks, `eventcore-stress` and `docker-compose.yml` | PostgreSQL port | `5433` |
+| `POSTGRES_USER` | `eventcore-stress` | PostgreSQL user | `postgres` |
+| `POSTGRES_PASSWORD` | `eventcore-stress` | PostgreSQL password | `postgres` |
+| `POSTGRES_DB` | `eventcore-stress` | PostgreSQL database | `postgres` |
+| `POSTGRES_VERSION` | `docker-compose.yml` | PostgreSQL image tag | `17` |
+
+The rows from `DATABASE_URL` down apply only to work in the EventCore
+repository.

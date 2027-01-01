@@ -1,0 +1,325 @@
+# Write an event store backend
+
+When none of the shipped backends covers your database, implement
+EventCore's storage traits yourself and hold the result to the contract suite
+the shipped stores pass. You need to know what `execute` asks of a store
+([How a command executes](../concepts/command-execution.md)), how version
+checks produce conflicts
+([Concurrency and retries](../concepts/concurrency.md)) and what a projection
+runner needs ([Projections](../concepts/projections.md)).
+
+The guide builds a complete store, `LedgerStore`, that keeps one log in
+memory behind a mutex. A store for a real database has the same shape, with
+a transaction where this one has a lock.
+
+## Dependencies
+
+A backend depends on `eventcore-types`, which holds the traits and the types
+in their signatures, and does not need `eventcore`.
+
+```toml
+[dependencies]
+eventcore-types = "3.1"
+futures = "0.3"
+serde_json = "1"
+thiserror = "2"
+uuid = "1"
+
+[dev-dependencies]
+eventcore-testing = "3.1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+```
+
+## The four traits
+
+| Trait | Used by | What it must provide |
+| --- | --- | --- |
+| [`EventStore`][event-store] | `execute` | Read one stream in order. Append to several streams atomically with a version check. Optionally keep command-state snapshots. |
+| [`EventReader`][event-reader] | `run_projection` | Read events of all streams in one order, in pages, after a position, with filters. |
+| [`CheckpointStore`][checkpoint-store] | `run_projection` | Save and load one position per projector name. |
+| [`ProjectorCoordinator`][projector-coordinator] | `run_projection` | Grant leadership of a projector name to one runner at a time. |
+
+Only `EventStore` is needed to run commands. Implement the other three on the
+same type if you want [`run_projection`][run-projection] to work with your
+store, because it takes a single value that provides all of them.
+
+## Decide how events are stored
+
+Each event needs a version, its place within its stream, counted from one.
+An empty or unknown stream is at version zero.
+
+Each event needs a
+[position](../concepts/streams.md#versions-and-positions), a
+[`StreamPosition`][stream-position] that places it in one order across all
+streams. `StreamPosition` wraps a UUID and compares as one. An event
+appended later must compare greater than every event a reader could already
+have been given. If your database lets a transaction obtain its position
+before it commits, a later position can become visible first, and a
+projector that has moved past it never sees the earlier one. The shipped
+PostgreSQL store has this defect ([#67]), so do not copy its scheme: assign
+positions in commit order.
+
+Each event is stored as JSON plus its type name. EventCore serializes the
+event before it calls you and hands you the text.
+
+`LedgerStore` gets all three from one vector: an event's index in the log is
+its position, and its version is its rank among the events of its stream.
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_backends/custom_backend.rs:storage}}
+```
+
+## Implement `EventStore`
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_backends/custom_backend.rs:event_store}}
+```
+
+### `read_stream`
+
+Return the events of one stream, oldest first, as an
+[`EventStream<E>`][event-stream]. `EventStream::new` wraps any
+`futures::Stream` of `Result<E, EventStoreError>` that is `Send + 'static`,
+so a database cursor can be streamed row by row if the stream owns its
+connection. Do that where you can, because `execute` folds events as they
+arrive. `LedgerStore` collects the stream into a vector first, which costs
+memory in proportion to stream length and is a known defect of the in-memory
+and file stores ([#107]).
+
+A stream that does not exist is an empty stream: return `Ok` with no items.
+If the stream cannot be opened at all, return
+`Err(EventStoreError::StoreFailure { operation: Operation::ReadStream })`. If
+a stored event does not deserialize into `E`, yield
+`Err(EventStoreError::DeserializationFailed { .. })` as an item. Do not skip
+the event: a command that rebuilt its state from a history with a hole in it
+would decide on false premises. A different type whose shape happens to fit
+the stored JSON is not detected this way, here or in the shipped durable
+backends ([#62]).
+
+The number of events `execute` receives from `read_stream` is the version it
+will expect when it appends, so `read_stream` and the version check in
+`append_events` must count the same way.
+
+`read_stream_after`, used when a command resumes from a
+[snapshot](../concepts/snapshots.md), has a default implementation that
+calls `read_stream` and discards a prefix. Override it when your storage can
+seek to a version directly.
+
+### `append_events`
+
+This method carries the guarantees the rest of EventCore builds on. It
+receives a [`StreamWrites`][stream-writes], which gives you:
+
+- `expected_versions()` maps every stream in the command's
+  [consistency boundary](../concepts/streams.md#the-consistency-boundary) to
+  the version the command saw, including streams it read and did not write.
+- `into_entries()` yields the events to write, in the order the command
+  emitted them, each with its `stream_id`, its `event_type` name and its
+  payload in `event_data`, a `serde_json` raw value whose `get()` returns
+  the JSON text.
+
+An implementation must do all of the following.
+
+1. **Check every stream in the map.** On any mismatch between expected and
+   current version, return `EventStoreError::VersionConflict` with the
+   stream and both versions, and write nothing. Streams that receive no
+   event count too: a command that read a member's stream to check the loan
+   limit, and writes only to a copy's stream, must still fail if the
+   member's stream moved.
+2. **Write all or nothing**, across all streams.
+3. **Make the check and the write one atomic step.** No other append may
+   change one of those streams in between. A `SELECT` of the current version
+   followed by an `INSERT`, in a transaction at the default isolation level
+   of most databases, does not satisfy this, because two transactions can
+   both pass the check. Use a lock per stream, a serializable transaction,
+   or a unique constraint on `(stream_id, version)` that turns the second
+   insert into an error you map to `VersionConflict`.
+4. **Assign versions without gaps**, and positions in commit order.
+5. **Report other failures as `StoreFailure`**, with the `Operation` that
+   failed. The error carries no cause ([#95]), so log the cause yourself.
+   `execute` retries only `VersionConflict`, so a lost race reported as
+   `StoreFailure` reaches the caller as an error where a retry would have
+   succeeded, and an unrelated error reported as `VersionConflict` is
+   retried to no purpose. The shipped SQLite store makes the first mistake
+   ([#88]) and the PostgreSQL store the second ([#105]), so map your
+   database's "duplicate key" and "serialization failure" errors with care.
+
+`LedgerStore` satisfies all five by holding one mutex from the first check to
+the last push. The return value, `EventStreamSlice`, is a unit struct.
+
+When the call carries expected versions and no events, check the versions
+regardless, as `LedgerStore` and the in-memory store do. The PostgreSQL,
+SQLite and file stores return `Ok` at once, a known defect ([#58]);
+[Commands that emit nothing](../concepts/command-execution.md#commands-that-emit-nothing)
+explains what a command loses by it.
+
+The trait's documentation also asks that stored events never be modified or
+deleted, and that you enforce it with whatever your database offers.
+
+### Snapshot methods
+
+`load_command_state_snapshot` and `save_command_state_snapshot` default to
+loading nothing and saving nothing, and commands that opt into snapshots
+then rebuild their state from the first event every time.
+
+To support snapshots, store one `CommandStateSnapshot` per
+`CommandStateSnapshotId`, and replace a stored snapshot only when the new
+one `covers` it, meaning its recorded stream versions are all at least as
+high. That keeps a command that lost a retry race from overwriting a newer
+snapshot with an older one.
+
+## Implement `EventReader`
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_backends/custom_backend.rs:event_reader}}
+```
+
+`read_events` returns one page of events of type `E` from all streams, each
+with its position, in ascending position order. From the
+[`EventPage`][event-page], honor `after_position()` as an exclusive lower
+bound and `limit()` as the maximum number of events. `run_projection` always
+asks for pages of 1,000 and always sets the event type filter.
+
+From the [`EventFilter`][event-filter], honor three optional criteria:
+`stream_prefix()`, `stream_pattern()` (a glob with `*`, `?` and character
+classes, whose type has a `matches` method) and `event_type()`, the stored
+type name to return. When it is absent, return `E::event_type_name()`.
+Compare the prefix literally. The shipped SQLite and PostgreSQL stores pass
+it to `LIKE` unescaped, so `_` and `%` act as wildcards there and SQLite
+also ignores ASCII case, a known defect ([#104]).
+
+Events stored under another type name are passed over without an error and
+must not count against the limit. Events stored under the right name whose
+payload does not decode into `E` are, by the trait's documentation, skipped,
+and the listing does what the shipped backends do: it applies the limit and
+then drops them silently. Both consequences are known defects ([#66],
+[#57]), described in
+[Which events a projector receives](../concepts/projections.md#which-events-a-projector-receives).
+The trait gives `read_events` no way to report one bad event and continue,
+so the least a backend can do is log each event it drops.
+
+`run_projection` requires the associated `Error` type to implement
+`Display`. The error types of the next two traits must implement
+`std::error::Error + Send + Sync + 'static`.
+
+## Implement `CheckpointStore`
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_backends/custom_backend.rs:checkpoints}}
+```
+
+`load` returns the position last saved under a name, or `None`, and `save`
+replaces it. The runner saves after each event it has applied, so make
+`save` cheap. It logs a failed save and carries on ([#60]), so a `save` that
+keeps failing shows up only as repeated deliveries after a restart.
+
+## Implement `ProjectorCoordinator`
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_backends/custom_backend.rs:coordinator}}
+```
+
+`try_acquire` either grants leadership of a projector name and returns a
+guard, or returns an error because another holder has it. It must not wait:
+the runner calls it once and gives up with
+`ProjectionError::LeadershipError` if it fails.
+
+Leadership ends when the guard is dropped. Release in `Drop`, and design for
+the case where `Drop` never runs because the process was killed: the storage
+system itself must release the lock, as it does a database session lock or
+an operating-system file lock. A row in a table that says "taken" stays
+taken after a crash.
+
+`LedgerStore`'s coordinator, like those of the in-memory and SQLite stores,
+knows only about runners that share the same store value. If your storage is
+reachable from several processes, hold leadership in the storage, or two
+processes will project the same events side by side, as happens with SQLite
+today ([#68]).
+
+## Prove it with the contract suite
+
+`eventcore-testing` packages the behavior every backend must have as one
+macro. Give it a name for the generated test module and three factories,
+each an expression that can be called with no arguments.
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_backends/custom_backend.rs:contract_suite}}
+```
+
+[`backend_contract_tests!`][contract-suite] expands to 27 Tokio tests on a
+multi-threaded runtime, and later releases may add more. Each test calls a
+factory and expects a store to itself, so a durable backend's factory must
+return a store on fresh storage, such as a new temporary directory or a
+newly created database. The factories are synchronous: if creating your
+store is asynchronous, block inside the factory with
+`tokio::task::block_in_place` and the current runtime handle.
+
+### What passing proves
+
+A green suite shows the sequential behavior described above: ordered stream
+reads, `VersionConflict` for a stale expected version on any stream in the
+map, all-or-nothing multi-stream appends, an error for stored JSON that does
+not decode, `EventReader` paging and filtering, round trips for snapshots
+and checkpoints with no older snapshot replacing a newer one, and leadership
+that is granted once without blocking and released when the guard drops.
+
+A store that keeps the default snapshot methods fails the suite, although
+the trait permits the defaults, a known defect ([#77]). The macro has no
+switch to leave a test out, so if you do not implement snapshots, write a
+test module that calls the suite's public functions one by one and omits
+`test_command_state_snapshot_round_trip_and_monotonic`. You then have to add
+new suite tests by hand when you upgrade.
+
+### What passing does not prove
+
+The suite never runs two appends at the same time, a known defect ([#108]).
+Its test named `concurrent_version_conflicts` appends twice in sequence, the
+second time with a stale expected version. A store that checks the version
+and then writes without any lock, the mistake obligation 3 describes, passes
+all 27 tests. Write a racing test of your own and run it against the real
+storage:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_backends/custom_backend.rs:racing_appends}}
+```
+
+Exactly one writer may win, every other must get `VersionConflict` and not
+`StoreFailure`, and the stream must hold one event afterwards. Repeat the
+race, because a narrow window does not open on every run, and for a database
+backend run the writers through separate connections.
+
+The suite also does not start a second process, restart your store, cut a
+connection in mid-transaction, append with no events, or try to modify a
+stored event. Durability, crash recovery and cross-process leadership need
+tests of your own;
+[Test for conflicts and failures](testing-failures.md) shows the wrappers
+that inject store failures into commands.
+
+Last, run your application's commands and a projection on the store through
+`execute` and `run_projection`, the path your users take.
+
+[event-store]: https://docs.rs/eventcore-types/latest/eventcore_types/trait.EventStore.html
+[event-reader]: https://docs.rs/eventcore-types/latest/eventcore_types/trait.EventReader.html
+[checkpoint-store]: https://docs.rs/eventcore-types/latest/eventcore_types/trait.CheckpointStore.html
+[projector-coordinator]: https://docs.rs/eventcore-types/latest/eventcore_types/trait.ProjectorCoordinator.html
+[run-projection]: https://docs.rs/eventcore/latest/eventcore/fn.run_projection.html
+[stream-position]: https://docs.rs/eventcore-types/latest/eventcore_types/struct.StreamPosition.html
+[event-stream]: https://docs.rs/eventcore-types/latest/eventcore_types/struct.EventStream.html
+[stream-writes]: https://docs.rs/eventcore-types/latest/eventcore_types/struct.StreamWrites.html
+[event-page]: https://docs.rs/eventcore-types/latest/eventcore_types/struct.EventPage.html
+[event-filter]: https://docs.rs/eventcore-types/latest/eventcore_types/struct.EventFilter.html
+[contract-suite]: https://docs.rs/eventcore-testing/latest/eventcore_testing/contract/index.html
+[#57]: https://github.com/jwilger/eventcore/issues/57
+[#58]: https://github.com/jwilger/eventcore/issues/58
+[#60]: https://github.com/jwilger/eventcore/issues/60
+[#62]: https://github.com/jwilger/eventcore/issues/62
+[#66]: https://github.com/jwilger/eventcore/issues/66
+[#67]: https://github.com/jwilger/eventcore/issues/67
+[#68]: https://github.com/jwilger/eventcore/issues/68
+[#77]: https://github.com/jwilger/eventcore/issues/77
+[#88]: https://github.com/jwilger/eventcore/issues/88
+[#95]: https://github.com/jwilger/eventcore/issues/95
+[#104]: https://github.com/jwilger/eventcore/issues/104
+[#105]: https://github.com/jwilger/eventcore/issues/105
+[#107]: https://github.com/jwilger/eventcore/issues/107
+[#108]: https://github.com/jwilger/eventcore/issues/108

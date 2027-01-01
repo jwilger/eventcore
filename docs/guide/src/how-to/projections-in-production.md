@@ -1,0 +1,299 @@
+# Run projections in production
+
+A projector that passes its tests still has to run for months: as a
+long-lived task that follows the store, survives restarts, shares its work
+with a second instance, copes with events it cannot apply, can be rebuilt,
+and stops cleanly. This guide covers each of those for the backend-neutral
+runner,
+[`run_projection`](https://docs.rs/eventcore/latest/eventcore/fn.run_projection.html).
+You need a working projector ([Read models](../tutorial/05-read-models.md))
+and the semantics in [Projections](../concepts/projections.md), which this
+guide applies.
+
+> **Warning:** On PostgreSQL, `run_projection` can permanently miss an event
+> when commands commit concurrently, a known defect
+> ([#67](https://github.com/jwilger/eventcore/issues/67); see the
+> [ordering caveat](../concepts/projections.md#ordering-and-the-postgresql-caveat)).
+> If a read model there must not miss events, use the runner in
+> [Project transactionally in PostgreSQL](postgres-transactional-projections.md).
+
+## Treat the projector's name as its identity
+
+`Projector::name` is the key of the projector's checkpoint and of its
+leadership lock. Two projectors with one name share a checkpoint and cannot
+run at the same time, whatever they build, so give every read model its own
+name. Changing a name abandons the old checkpoint and starts again from the
+first event, which is how you [rebuild](#rebuild-a-read-model) on purpose and
+by accident. Use a constant that is the same in every process and release,
+never a type name or a hostname.
+
+## Start the projector as a task
+
+Continuous mode is one builder call on
+[`ProjectionConfig`](https://docs.rs/eventcore/latest/eventcore/struct.ProjectionConfig.html):
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/projections.rs:config}}
+```
+
+A continuous run does not return while things are going well, so give it its
+own task:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/projections.rs:spawn}}
+```
+
+`run_projection` borrows its store, and a spawned task must own what it uses.
+Move an owned handle into the task and borrow from it there: an `Arc` for
+stores that are not `Clone`, as here, or a clone of a `PostgresEventStore`.
+The file store needs a
+[small wrapper](file-store.md#run-a-projection) first.
+
+`Projector::apply` is synchronous and runs on this task. Blocking work in it,
+such as a write through a blocking database client, holds a runtime worker
+thread for that long.
+
+### Choose the polling intervals
+
+The runner polls for pages of at most 1,000 events. After a poll that
+returned events it sleeps for `poll_interval` (100 ms by default), and after
+a poll that returned none it sleeps for `empty_poll_backoff` (50 ms by
+default). The second replaces the first where its name suggests it adds to
+it, a known defect ([#96](https://github.com/jwilger/eventcore/issues/96)),
+so with the defaults ten idle projections on one PostgreSQL database issue
+two hundred queries a second. Set both values yourself. `empty_poll_backoff`
+is the worst-case delay before a new event reaches an idle read model, and
+`poll_interval` caps a projection that is behind at one page per interval, so
+lower it to work through a backlog. The other settings are in
+[Configuration and defaults](../concepts/projections.md#configuration-and-defaults).
+
+## Supervise the task
+
+A continuous `run_projection` returns only when something went wrong. The
+value is a
+[`ProjectionError`](https://docs.rs/eventcore/latest/eventcore/enum.ProjectionError.html)
+whose variants carry a message and no structured cause.
+
+| Returned | Meaning | What to do |
+| --- | --- | --- |
+| `LeadershipError` | Another instance leads this projector, or the lock could not be requested | Retry later; see [the next section](#run-more-than-one-instance) |
+| `Failed("projector apply failed")` | `on_error` answered `Fatal` | Restarting hits the same event; a person has to look |
+| `Failed("projector apply failed after max retries")` | `on_error` kept answering `Retry` | Restart with a delay; it succeeds if the fault was transient |
+| `Failed`, other messages | The checkpoint could not be loaded, or several polls in a row failed | Restart with a delay |
+
+The cases differ only in message text
+([#59](https://github.com/jwilger/eventcore/issues/59)), and `LeadershipError`
+does not say which of its two causes occurred
+([#94](https://github.com/jwilger/eventcore/issues/94)), so do not build a
+supervisor that branches on them. Restart with a growing delay in every case
+and alert when a projection has restarted more than a few times: a poison
+event then shows up as a restart loop.
+
+Nothing in EventCore watches the task. If its `JoinHandle` is dropped and
+never awaited, a stopped projection looks like an idle one, and the service
+keeps answering from a read model that no longer changes. Await the handle,
+log what it returns, and measure
+[lag](observability.md#measure-projection-lag), which catches the same
+failure from outside.
+
+## Run more than one instance
+
+Each instance of a service starts the same projections, and
+[leadership](../concepts/projections.md#leadership) lets one of them run
+each. The others get `ProjectionError::LeadershipError` at once and, left
+alone, never take over when the leader dies. Make them stand by:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/projections.rs:standby}}
+```
+
+When the leader stops, the standby's next attempt succeeds and resumes from
+the stored checkpoint. The projector is built afresh for each attempt because
+`run_projection` consumes it. Takeover is useful only if the read model
+outlives the instance that built it; see
+[the next section](#keep-the-read-model-and-the-checkpoint-together).
+
+[How far the lock reaches](../concepts/projections.md#leadership) depends on
+the backend. On SQLite it does not reach across processes, a known defect
+([#68](https://github.com/jwilger/eventcore/issues/68)), so run each
+SQLite-backed projector in one process. On PostgreSQL each running
+projection keeps one pooled connection checked out for its lock;
+[Run on PostgreSQL](postgres.md#size-it-for-what-holds-connections) covers
+sizing the pool for that.
+
+## Keep the read model and the checkpoint together
+
+The runner resumes from the stored checkpoint and cannot notice that the read
+model it is feeding is not the one the checkpoint describes. Where the
+checkpoint lives is fixed by the backend:
+
+| Backend | Checkpoint storage | Survives a restart |
+| --- | --- | --- |
+| PostgreSQL | Table `eventcore_subscription_versions` in the event store's database | Yes |
+| SQLite | Table `eventcore_subscription_versions` in the database file | Yes |
+| File | `<root>/checkpoints/<hex of the projector's name>.json` | Yes |
+| In-memory | Inside the store value | No |
+
+(The schema calls a projector a subscription.) A read model in process
+memory on a durable backend is therefore wrong after every restart: it is
+empty and the checkpoint says it is current. Store the read model durably,
+ideally in the same database as the checkpoint. For a read model you do want
+in memory, give the projector a name that is new in each process, such as a
+fixed prefix plus an identifier generated at startup, so that it has no
+checkpoint and replays from the first event. That leaves one unused
+checkpoint record behind per process start, and every instance leads its own
+projector.
+
+## Make `apply` idempotent
+
+Delivery is
+[at least once](../concepts/projections.md#checkpoints-and-the-delivery-guarantee),
+and `FailureStrategy::Retry` calls `apply` again for an event that may be
+half applied, so every projector sees repeats sooner or later.
+
+A projector whose updates set values is idempotent already: the catalog sets
+a copy to "out, due 23 March", and doing so twice changes nothing. A
+projector that accumulates is not. Make it idempotent by storing the position
+of the last event applied beside the data and ignoring anything at or before
+it:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/projections.rs:loan_tally}}
+```
+
+The comparison works because a store delivers events in increasing position.
+The position and the data it protects must be written together, under one
+lock here and in one transaction for a database, or a crash between the two
+writes brings the duplicate back.
+
+## Choose what happens when an event cannot be applied
+
+An event that makes `apply` fail every time is a poison event. Your
+[`on_error`](https://docs.rs/eventcore/latest/eventcore/trait.Projector.html#method.on_error)
+decides what the runner does with a failure, and its default answer is
+`Fatal`. [When `apply` fails](../concepts/projections.md#when-apply-fails)
+gives the mechanics of each strategy; which to choose depends on the kind of
+failure.
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:due_list_projector}}
+```
+
+This projector separates its failures by cause. A failure of the read model's
+storage says nothing about the event and is worth another attempt. A failure
+to interpret the event will repeat forever, and retrying it only delays the
+choice between the other two:
+
+| Choose | When | Cost |
+| --- | --- | --- |
+| `Retry` | The fault is outside the event and likely to pass | Everything behind the event waits: 700 ms across three retries by default, then the run fails |
+| `Fatal` | A wrong read model is worse than a stale one | The projection stops at that event on every start until code changes, and the read model goes stale for everyone |
+| `Skip` | The read model is acceptable without this event | The event is never applied under this name. The runner logs a WARN with the projector, position and error, and nothing else records it |
+
+`on_error` receives the error, the position and the retry count, and not the
+event. To keep a record of what was skipped, put what you need into the error
+that `apply` returns. After a `Fatal`, the error `run_projection` returns does
+not contain yours and nothing is logged
+([#59](https://github.com/jwilger/eventcore/issues/59)), so log in `on_error`.
+An event that cannot be deserialized reaches neither function: the reader
+drops it ([#66](https://github.com/jwilger/eventcore/issues/66);
+[Evolve event schemas](schema-evolution.md) shows how to avoid that).
+[Test for conflicts and failures](testing-failures.md#test-a-projectors-failure-strategy)
+shows a test for each branch.
+
+## Rebuild a read model
+
+Rebuild when a change to `apply` alters what past events should have
+produced, or when the read model is lost or wrong. `run_projection` has no
+reset operation, and the checkpoint interface can only load and save a
+position ([#74](https://github.com/jwilger/eventcore/issues/74)). On every
+backend you can rebuild under a new name, with no downtime:
+
+1. Create empty storage for the new read model beside the existing one.
+2. Start the projector under a new name, in continuous mode, writing to the
+   new storage and counting what it applies. Having no checkpoint, it starts
+   from the first event. The old projection keeps running and the service
+   keeps reading the old model.
+3. Wait until the new projector has applied every stored event of its type.
+4. Switch readers to the new read model.
+5. Stop the old projection and delete its read model. Its checkpoint record
+   stays in the store, unused.
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/projections.rs:rebuild}}
+```
+
+Neither obvious test for step 3 is sound. A batch-mode run that returns `Ok`
+has applied at most one page of 1,000 events and does not say whether more
+remain ([#56](https://github.com/jwilger/eventcore/issues/56)). And
+[lag](observability.md#measure-projection-lag) of zero says only that the
+checkpoint has reached the newest stored event: an event the reader dropped
+because it would not deserialize
+([#66](https://github.com/jwilger/eventcore/issues/66)) is behind the
+checkpoint and was never applied. So count. `Counted` wraps the projector
+and counts each position it applies once, with the guard from
+[above](#make-apply-idempotent):
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/projections.rs:counted}}
+```
+
+`stored_events` counts what the store holds under the projector's type name,
+reading through a type that
+[deserializes from anything](observability.md#measure-projection-lag) so that
+nothing is dropped. (On PostgreSQL and SQLite,
+`SELECT count(*) FROM eventcore_events WHERE event_type = 'LibraryEvent'`
+gives the same number.) The rebuild is complete when the two counts agree:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/projections.rs:stored_events}}
+```
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/projections.rs:applied_everything}}
+```
+
+The check passes only at a moment when the projection has applied the newest
+event and nothing was written while the log was counted, so poll it. If it
+keeps failing while lag reads zero, an event was dropped or skipped and the
+applied count will stay short for good: fix the event type or the projector,
+then start again under another name. The check does not show that `apply`
+did the right thing with each event, and it describes one instant: on
+PostgreSQL an event can still commit afterwards at a position the projection
+has passed.
+
+To rebuild in place under the same name you need downtime for that read model
+and direct access to the checkpoint storage, since no API deletes a
+checkpoint. Stop every instance of the projection, empty the read model,
+remove the checkpoint, and start the projection again:
+
+| Backend | Remove the checkpoint |
+| --- | --- |
+| PostgreSQL, SQLite | `DELETE FROM eventcore_subscription_versions WHERE subscription_name = 'catalog';` |
+| File | Delete the projector's file under `<root>/checkpoints/` |
+| In-memory | Not possible; use a new name or a new store value |
+
+Keep that order. A projection that is still running when its checkpoint
+disappears holds its position in memory and writes the checkpoint back with
+the next event it applies.
+
+## Shut down gracefully
+
+`run_projection` takes no cancellation token and returns no handle. A
+continuous run ends when it fails or when its future is dropped, so stop one
+by dropping the future: race it against a shutdown signal with
+`tokio::select!`, as `spawn_projection` does, or call `abort` on the task's
+`JoinHandle`.
+
+`apply` is synchronous, so a drop never cuts it off halfway. If the drop
+lands after an `apply` and before its checkpoint write, that event is
+delivered again on the next start.
+
+Dropping the future also releases leadership. On the in-memory, SQLite and
+file stores the lock is free when the drop returns. On PostgreSQL the release
+is a database call made by the guard's `Drop`, a known defect
+([#91](https://github.com/jwilger/eventcore/issues/91)): it panics if the
+future is dropped outside a Tokio runtime, and on a current-thread runtime it
+is only queued, so a standby can be turned away until the queued task runs
+or PostgreSQL closes the connection. Stop projections inside a
+multi-threaded runtime, before you shut it down.

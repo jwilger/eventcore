@@ -35,6 +35,7 @@
             jq
             sqlx-cli
             postgresql
+            mdbook
           ];
 
           RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";

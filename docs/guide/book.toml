@@ -1,0 +1,13 @@
+[book]
+title = "The EventCore Guide"
+description = "Event modeling and event sourcing in Rust with EventCore, from first principles to production."
+language = "en"
+src = "src"
+
+[build]
+build-dir = "../../target/book"
+create-missing = false
+
+[output.html]
+git-repository-url = "https://github.com/jwilger/eventcore"
+edit-url-template = "https://github.com/jwilger/eventcore/edit/main/docs/guide/{path}"

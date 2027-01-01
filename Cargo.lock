@@ -739,15 +739,24 @@ dependencies = [
 name = "eventcore-examples"
 version = "3.1.0"
 dependencies = [
+ "chrono",
  "eventcore",
+ "eventcore-check",
+ "eventcore-fs",
  "eventcore-macros",
  "eventcore-memory",
  "eventcore-testing",
  "eventcore-types",
+ "futures",
  "nutype",
+ "schemars",
  "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
  "thiserror",
  "tokio",
+ "tokio-util",
  "uuid",
 ]
 

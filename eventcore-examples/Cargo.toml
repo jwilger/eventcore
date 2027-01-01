@@ -12,13 +12,22 @@ workspace = true
 [dependencies]
 
 [dev-dependencies]
-eventcore = { path = "../eventcore", features = ["experimental-model-check"] }
+chrono = { version = "0.4.42", features = ["serde"] }
+eventcore = { path = "../eventcore", features = ["experimental-model-check", "postgres", "sqlite"] }
+eventcore-check = { path = "../eventcore-check", features = ["experimental-teml"] }
+eventcore-fs = { path = "../eventcore-fs" }
 eventcore-macros = { path = "../eventcore-macros" }
 eventcore-memory = { path = "../eventcore-memory" }
 eventcore-testing = { path = "../eventcore-testing" }
 eventcore-types = { path = "../eventcore-types" }
+futures = "0.3.32"
 nutype = { version = "0.7.0", features = ["serde"] }
+schemars = "1.2"
 serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0"
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio-rustls", "postgres"] }
+tempfile = "3"
 thiserror = "2.0.18"
 tokio = { version = "1.52.1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tokio-util = "0.7"
 uuid = { version = "1.23.1", features = ["v7"] }

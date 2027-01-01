@@ -1,0 +1,255 @@
+# Test for conflicts and failures
+
+The tests in this guide make things go wrong on purpose: a command loses a
+race, a store fails, commands run at the same moment, a projector meets an
+event it cannot apply, an automation is interrupted. The tutorial's
+[Testing](../tutorial/07-testing.md) chapter covers the other half, a
+command's decisions given a history, with `TestScenario`; read it first.
+`TestScenario` owns its store and retry policy, so it has nowhere to inject a
+fault, and these tests instead call
+[`execute`](https://docs.rs/eventcore/latest/eventcore/fn.execute.html) and
+[`run_projection`](https://docs.rs/eventcore/latest/eventcore/fn.run_projection.html)
+against stores you assemble.
+
+## Set up
+
+The fault-injecting stores are in `eventcore-testing`. Store errors, the
+store trait and a projector's retry limit are in `eventcore-types`, which the
+`eventcore` crate does not re-export
+([#64](https://github.com/jwilger/eventcore/issues/64)):
+
+```toml
+[dev-dependencies]
+eventcore-testing = "3.1"
+eventcore-memory = "3.1"
+eventcore-types = "3.1"
+```
+
+Give tests a retry policy with a short fixed delay. The default backs off
+exponentially with jitter, which makes a test that exhausts its retries slow
+and its timing variable:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:fast_policy}}
+```
+
+Each wrapper below wraps a reference to a store. Run the command through the
+wrapper and inspect the store you kept. The tests read back what was written
+with `recorded`, a helper that runs a one-off projector under a name you
+choose and returns the events it received.
+
+> **Warning:** Do not use `EventCollector` from `eventcore-testing` for that
+> when a test reads a store twice. Every collector is named
+> `event-collector`, so a second one resumes from the first one's checkpoint
+> and sees only what was written in between
+> ([#65](https://github.com/jwilger/eventcore/issues/65)). And any batch run,
+> `recorded` included, returns `Ok` after one page of 1,000 events
+> ([#56](https://github.com/jwilger/eventcore/issues/56)), so a test that
+> writes more gets a truncated list.
+
+## Force a version conflict
+
+[`DeterministicConflictStore`](https://docs.rs/eventcore-testing/latest/eventcore_testing/deterministic/struct.DeterministicConflictStore.html)
+fails the next N appends with a version conflict and passes later ones
+through. That exercises the retry loop of `execute` without any concurrency:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:forced_conflicts}}
+```
+
+`attempts()` counts every attempt, so two conflicts give three. The wrapper
+counts appends across all commands and ignores streams, so build one per
+command, and the conflict it reports names a placeholder stream,
+`deterministic-conflict`. Set the count above the retry limit to test
+exhaustion:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:exhaustion}}
+```
+
+The number inside `ConcurrencyError` is the policy's retry limit. A test of
+the calling code, such as a handler that must answer 503, needs no more.
+
+An injected conflict changes nothing in the store. The retry reads the state
+it read before and makes the same decision, so these tests cannot show that a
+command decides correctly after another command changed its streams.
+
+## Interleave a rival write
+
+To test that decision, let a second command commit between the first one's
+read and its append. No library type does this; build it on
+[`EventStore`](https://docs.rs/eventcore-types/latest/eventcore_types/trait.EventStore.html):
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:racing_store}}
+```
+
+`RacingStore` runs the rival once, immediately before the first append,
+against the store it wraps. The append that follows carries stale versions, the real
+store reports a version conflict, and the retry reads what the rival wrote:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:rival_write}}
+```
+
+The test is deterministic and needs one thread. Use `RacingStore` when you
+know which interleaving threatens a rule and want to pin it down, the forced
+conflict when only the retry loop or the caller is under test, and
+[concurrent tasks](#race-real-commands) when you want to know that a rule
+holds under whatever interleavings a real runtime produces.
+
+`RacingStore` forwards all five `EventStore` methods. The two library
+wrappers implement only `read_stream` and `append_events`, so a command with
+[command-state snapshots](../concepts/snapshots.md) run through them silently
+loses its snapshots and replays its streams in full
+([#92](https://github.com/jwilger/eventcore/issues/92)).
+
+## Inject store failures
+
+[`ChaosEventStore`](https://docs.rs/eventcore-testing/latest/eventcore_testing/chaos/struct.ChaosEventStore.html)
+fails operations at random, according to a
+[`ChaosConfig`](https://docs.rs/eventcore-testing/latest/eventcore_testing/chaos/struct.ChaosConfig.html).
+`with_failure_probability` applies to every stream read and append and
+produces `EventStoreError::StoreFailure`; `with_version_conflict_probability`
+applies to every append. Both default to zero, and values outside 0.0 to 1.0
+are clamped. A NaN is accepted and panics on the first store call, a known
+defect ([#115](https://github.com/jwilger/eventcore/issues/115)), so guard a
+probability you compute. `ChaosConfig::deterministic()` uses a fixed seed, so
+the same calls see the same faults on every run.
+
+A probability of 1.0 gives a store that always fails:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:store_failure}}
+```
+
+`execute` retries version conflicts and nothing else. A store failure ends
+the command whatever the retry policy says; a loop that retries across an
+outage is yours to write around `execute`.
+
+Between zero and one, the wrapper supports a soak test: run many commands and
+assert a property that must hold whatever faults occurred. Here, a command
+that reported success wrote its event and one that reported failure wrote
+nothing:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:chaos_soak}}
+```
+
+Assert that the faults did occur, or probabilities set too low will let the
+test pass without testing anything. The wrapper fails an operation before
+the real store sees it, so it never simulates an append that commits and then
+reports failure. It adds no delay, and it cannot disturb a projection's reads
+or checkpoint writes.
+
+## Race real commands
+
+To test that a rule holds under concurrency, run real commands at the same
+moment against one store. The loan limit spans many copy streams and one
+member stream: five loans to one member, started together, must end with
+three.
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:concurrent_tasks}}
+```
+
+The multi-threaded runtime runs the tasks in parallel, and the `Barrier`
+releases all five into `execute` together. Assert on the invariant and never
+on the schedule: which three loans commit differs from run to run. A loser
+here is refused by the rule and does not run out of retries, because each
+retry reads the loans that beat it.
+
+The in-memory store is enough for this, because every backend checks stream
+versions atomically when an append carries events. An append with no events
+is checked only by the in-memory store, a known defect
+([#58](https://github.com/jwilger/eventcore/issues/58)), so a command that
+decides to record nothing is guarded in this test and not on a durable
+backend. For a backend's own locking, run the test against that backend; on
+SQLite, expect a race lost between two connections to surface as
+`StoreFailure` ([#88](https://github.com/jwilger/eventcore/issues/88)).
+
+## Test a projector's failure strategy
+
+Each branch of a projector's
+[`on_error`](https://docs.rs/eventcore/latest/eventcore/trait.Projector.html#method.on_error)
+is a decision about a production incident
+([how to choose](projections-in-production.md#choose-what-happens-when-an-event-cannot-be-applied)),
+so test each. This projector lists lent copies with their titles and due
+dates, and fails in two ways:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:due_list_projector}}
+```
+
+The test needs both failures on demand. The table is a stand-in that can be
+told to fail writes, and the poison event is appended directly, because no
+command will record a loan of a copy that was never acquired:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:due_list_table}}
+```
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:poison_setup}}
+```
+
+For a skip, assert that the run succeeds, that later events are applied, and
+that the poison event is not seen again. A stricter projector under the same
+name shows the last: it could not succeed if the event were delivered to it.
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:skip_test}}
+```
+
+For a fatal stop, assert that nothing after the poison event was applied and
+that a second run fails the same way, which is what a restart does in
+production. The error carries a fixed message and not the projector's own
+error ([#59](https://github.com/jwilger/eventcore/issues/59)), so the message
+is all there is to match on.
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:fatal_test}}
+```
+
+For retries, count calls to `apply`, here through the stand-in's write
+counter. Shorten `event_retry_delay`, which starts at 100 ms and doubles up
+to five seconds:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:fast_event_retries}}
+```
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:retry_test}}
+```
+
+`event_retry_max_attempts` counts retries and not attempts: a limit of two
+allows three calls to `apply`. Exhausted retries have a message of their own.
+
+## Test an automation's crash windows
+
+An [automation](automations.md) can be interrupted between observing work and
+acting on it, and between acting and observing the result. A test creates
+each window by stopping at the step before it and starting again from what is
+on disk, which takes a store that survives being closed: here SQLite in a
+temporary directory, opened by a helper that a restart calls again.
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/automations.rs:open}}
+```
+
+Stopped after observing, the restarted automation must still find the work:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/automations.rs:crash_before_acting}}
+```
+
+Stopped after acting, it acts again, and the command must record nothing the
+second time:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/automations.rs:acting_twice}}
+```
+
+Neither test can be written against the in-memory store, which loses its
+events and checkpoints when it is closed, along with the list.

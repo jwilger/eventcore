@@ -1,0 +1,264 @@
+# Streams and consistency boundaries
+
+EventCore's guarantees are stated in terms of streams: which ones a command
+reads, which it writes, and what is checked about them when it commits. This
+chapter defines those terms exactly, so that you can say what a command is
+protected against and which commands will conflict. It assumes you have built
+the [multi-stream](../tutorial/03-multi-stream.md) and
+[dynamic discovery](../tutorial/04-dynamic-streams.md) steps of the tutorial,
+or know event sourcing well enough to read the lending-library examples cold.
+
+## What a stream is
+
+A stream is an ordered, append-only sequence of events that share a stream
+ID. In the library, `member-12` holds everything that happened to one member
+and `copy-7` holds everything that happened to one barcoded copy. EventCore
+attaches no other meaning to a stream. It has no schema, no owner type, and no
+lifecycle: a stream that has never been written reads as an empty sequence,
+and the first append to it creates it. EventCore has no operation that
+updates, deletes, truncates or closes a stream.
+
+A stream is the unit of reading, because a command always reads a stream from
+its first event to its last. It is also the unit of conflict detection,
+because EventCore detects concurrent change by comparing how long a stream
+was when a command read it with how long it is when the command writes. Both
+facts shape how you draw streams, as
+[Concurrency and retries](concurrency.md#stream-design-decides-contention)
+shows.
+
+## Stream IDs
+
+A [`StreamId`](https://docs.rs/eventcore/latest/eventcore/struct.StreamId.html)
+is a validated string. `StreamId::try_new` trims surrounding whitespace, then
+returns an error if the result is empty, longer than 255 characters, or
+contains any of the characters `*`, `?`, `[` or `]`. Those four are reserved
+so that a stream ID can never be mistaken for a glob pattern when a backend
+filters streams by pattern.
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_concepts/streams.rs:stream_id_rules}}
+```
+
+Everything else about the ID is yours to decide. The book uses a `kind-number`
+convention (`member-12`, `copy-7`) because a shared prefix lets you recognise
+a stream's purpose at a glance, but EventCore does not parse it. Two commands
+refer to the same stream exactly when their IDs are equal strings, so build
+IDs in one place. Keep `_` and `%` out of any prefix you may later filter by:
+the prefix filter of `EventReader::read_events` treats both as wildcards on
+SQLite and PostgreSQL, a known defect ([#104]).
+
+The error `try_new` returns is a type that neither `eventcore` nor
+`eventcore-types` exports, a known defect ([#75]). You can display it, box it,
+or discard it with `.ok()`, but you cannot name it in a function signature or
+match on its variants to tell an empty ID from one with a reserved character.
+Until that is fixed, convert the error to your own type where you parse input,
+using its message.
+
+## Versions and positions
+
+An event has a place in its own stream and a place in the sequence that
+projections read.
+
+A stream version is an event's place within its own stream. The first event
+in a stream has version 1, the next has version 2, and the version of the
+stream as a whole is the number of events in it, with 0 for a stream that does
+not exist yet. The store assigns versions at append time with no gaps, and
+they are what optimistic concurrency compares. Application code rarely handles
+one: the type,
+[`StreamVersion`](https://docs.rs/eventcore-types/latest/eventcore_types/struct.StreamVersion.html),
+lives in `eventcore-types` and is not re-exported by `eventcore`.
+
+A [`StreamPosition`](https://docs.rs/eventcore/latest/eventcore/struct.StreamPosition.html),
+called a position in this book, is an event's place in the sequence a store
+delivers to [projections](projections.md), across all streams. A projector
+receives the position of each event, and the runner stores the last one as a
+checkpoint so that it can resume. A position is opaque. It wraps a UUID, which
+`into_inner()` returns and `StreamPosition::new` accepts, so you can store one
+next to a read model; it implements `Ord` and `Display` but not the serde
+traits. Comparing two positions from the same store is the only operation
+that means anything.
+
+What a position orders depends on the backend:
+
+| Backend | What the position is | What its order means |
+| --- | --- | --- |
+| `eventcore-memory` | The event's UUIDv7 ID, generated during the append | The order in which events were appended |
+| `eventcore-sqlite` | The same | The order in which events were appended through one store value |
+| `eventcore-postgres` | The same, generated in the application process that writes, before its transaction commits | The order in which IDs were generated, by each writing process's clock. It is not commit order |
+| `eventcore-fs` | A sequence number local to one clone of the store directory | The order in which this clone first saw each event; another clone of the same history numbers them differently |
+
+Never compare positions taken from different stores or from different clones
+of a file store. Never treat position order as the order in which things
+happened in the business: it is a delivery order for one reader. If a read
+model needs to know when a copy was lent, that date belongs in the `CopyLent`
+event. The PostgreSQL row has a serious consequence for projections, which
+[Projections](projections.md#ordering-and-the-postgresql-caveat) explains.
+
+## Declaring the streams a command uses
+
+Before EventCore can run a command it must know which streams to read. A
+command supplies them by implementing
+[`CommandStreams`](https://docs.rs/eventcore/latest/eventcore/trait.CommandStreams.html),
+whose single method returns a
+[`StreamDeclarations`](https://docs.rs/eventcore/latest/eventcore/struct.StreamDeclarations.html):
+a non-empty list of distinct stream IDs.
+
+Most commands derive it. `#[derive(Command)]` generates the implementation
+from the fields you mark with `#[stream]`, in the order the fields are
+written:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_concepts/domain.rs:lend_copy_struct}}
+```
+
+The derive works on structs with named fields. Each `#[stream]` field must be
+of type `StreamId`, the attribute takes no arguments, and there must be at
+least one such field; anything else is a compile error that names the problem.
+If two marked fields hold the same ID at run time, the generated code keeps
+the first and drops the repeat. A command with two copy fields, such as one
+that moves a hold from one copy to another, therefore does not fail when both
+fields name the same copy, and your `handle` must decide whether that case
+makes sense.
+
+When the number of streams is not fixed by the shape of the struct, implement
+`CommandStreams` by hand. `StreamDeclarations::single` builds a declaration
+for one stream, and `StreamDeclarations::try_from_streams` builds one from any
+iterator, returning an error if the iterator is empty or repeats an ID.
+Because `stream_declarations` itself cannot fail, do that validation when the
+command is constructed. `AcquireCopies`, an addition to the tutorial's model,
+shelves several copies of one title in one command:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_concepts/streams.rs:manual_streams}}
+```
+
+The constructor returns an `Option` because the error type of
+`try_from_streams`, `StreamDeclarationsError`, is not re-exported by
+`eventcore` ([#64]). Add `eventcore-types` as a dependency if you want to
+return it.
+
+The order of the declaration is the order in which EventCore reads the
+streams, and therefore the order in which your `apply` sees their events, as
+[How a command executes](command-execution.md#the-order-of-the-fold)
+explains.
+
+## The consistency boundary
+
+A command's consistency boundary is the set of streams it read: the streams
+it declared plus any it discovered. All of them are version-checked when the
+command writes. The guarantee is this:
+
+> When `execute` returns `Ok` for a command that recorded at least one event,
+> those events were appended atomically, and at the moment of the append every
+> stream in the boundary had exactly the events the command folded into its
+> state.
+
+Atomically means all of the command's events are stored or none are, across
+every stream they target. The second half means no other writer slipped an
+event into any stream of the boundary between the command's read and its
+write. If one did, the store rejects the append with a version conflict and
+the command runs again from the beginning.
+
+The guarantee covers only a command that recorded events. A command that
+returns no events is version-checked only by the in-memory store, a known
+defect ([#58]) described in
+[Commands that emit nothing](command-execution.md#commands-that-emit-nothing).
+A command that is refused never reaches the append, so the state behind the
+refusal is not checked at all, also a known defect ([#72]); see
+[What `handle` can rely on](command-execution.md#what-handle-can-rely-on).
+
+The boundary includes streams the command reads and does not write, which
+lets a rule span streams without recording a fact in each of them. The
+tutorial's [`PlaceHold`](../tutorial/03-multi-stream.md) declares the copy's
+stream and the member's stream. It records one fact, `HoldPlaced`, in the
+copy's stream, and reads the member's stream for one rule: only a member may
+place a hold. The member's stream is a read-only stream of that command.
+
+The test below arranges for another desk to lend a different copy to the same
+member after `PlaceHold` has read its streams and before it appends. That loan
+writes `LoanOpened` to `member-30`. `PlaceHold` writes nothing there, yet its
+first append is rejected, because a stream it based its decision on has
+changed. `RacingStore` is a test helper in the example crate: a store wrapper
+that runs one other piece of work immediately before the first append.
+[Test for conflicts and failures](../how-to/testing-failures.md) covers the
+tools for provoking conflicts in tests.
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_concepts/streams.rs:read_only_conflict}}
+```
+
+The conflict in that test protected nothing: a new loan does not change
+whether Grace is a member. The version check works on streams, not on the
+facts a decision used, so any write to a stream in the boundary forces a
+retry. Declare the streams the decision needs and no others;
+[Concurrency and retries](concurrency.md#stream-design-decides-contention)
+weighs the cost of reading a stream that is written often.
+
+The boundary belongs to one command: two commands executed one after the other
+are two separate atomic units, and nothing ties them together. It also belongs
+to one store: a command cannot span two event stores, or an event store and
+another database.
+
+## Discovering streams at run time
+
+Sometimes the streams a decision needs are not known until some history has
+been read. Returning a copy starts from a barcode; the borrower, and so the
+member stream to update, is recorded in the copy's own events. A command
+handles this by returning a
+[`StreamResolver`](https://docs.rs/eventcore/latest/eventcore/trait.StreamResolver.html)
+from `CommandLogic::stream_resolver`. The tutorial chapter
+[Discovering streams at run time](../tutorial/04-dynamic-streams.md) builds
+that command, and [Design guidelines](design-guidelines.md) discusses when to
+discover a stream and when to require its ID as input.
+
+After EventCore finishes reading each stream, it calls
+`discover_related_streams` with the command state folded so far. Every ID the
+resolver returns that has not been scheduled before is added to the back of
+the queue of streams to read. IDs already read or already queued are ignored,
+so returning the same stream repeatedly is harmless. The resolver is called
+again after each newly discovered stream, which lets discovery chain: a
+stream found in the first round can reveal another. A discovered stream is in
+the consistency boundary on the same terms as a declared one. It is read
+completely, its version is checked at the append, and the command may write
+to it.
+
+The resolver is first called after the first declared stream, before the
+others have been read, so it sees partial state and must cope with it.
+Discovery is also part of each attempt: after a version conflict the command
+starts over from its declared streams, and the resolver may discover a
+different set the second time.
+
+Nothing bounds discovery, a known defect ([#69]). A resolver that keeps
+producing new IDs (one that follows a chain of references containing a cycle
+it does not detect through the IDs themselves, or that derives an ID from a
+counter) makes `execute` read streams forever. No error is returned and
+nothing is logged. Write resolvers whose output is drawn from a finite set of
+facts in the state, and wrap `execute` in a timeout where a resolver follows
+references recorded by other commands.
+
+## How events reach streams
+
+A command does not say where its events go. Each event says it for itself,
+through [`Event::stream_id`](https://docs.rs/eventcore/latest/eventcore/trait.Event.html#tymethod.stream_id).
+When `handle` returns, EventCore takes each event in order, asks it for its
+stream, and adds it to the pending write for that stream. Events for the same
+stream keep the order they had in the returned list.
+
+An event may only target a stream inside the consistency boundary. If an
+event names any other stream, EventCore has no version to check for it, so
+the whole write fails before anything reaches the store:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_concepts/streams.rs:undeclared_stream}}
+```
+
+This is a programming error, returned as `CommandError::EventStoreError` and
+not retried. It usually means a `#[stream]` attribute is missing, or an
+event's `stream_id` returns a different field than the one you intended.
+
+[#58]: https://github.com/jwilger/eventcore/issues/58
+[#64]: https://github.com/jwilger/eventcore/issues/64
+[#69]: https://github.com/jwilger/eventcore/issues/69
+[#72]: https://github.com/jwilger/eventcore/issues/72
+[#75]: https://github.com/jwilger/eventcore/issues/75
+[#104]: https://github.com/jwilger/eventcore/issues/104

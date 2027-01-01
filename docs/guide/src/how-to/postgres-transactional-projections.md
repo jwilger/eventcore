@@ -1,0 +1,413 @@
+# Project transactionally in PostgreSQL
+
+The transactional runner maintains a PostgreSQL read model whose every change
+commits in the same transaction as the projector's progress. This guide sets
+it up, runs it as a batch job and as a long-lived task, chooses what happens
+when an event cannot be applied, and rebuilds the read model. You need a
+working [PostgreSQL event store](postgres.md) and an understanding of
+[projections](../concepts/projections.md).
+
+## What it guarantees
+
+The runner in `eventcore::postgres::projections` hands your projector a
+transaction on the database that holds the read model, writes the
+projector's new position into the same transaction, and commits. Each event
+therefore changes the read model exactly once, where `run_projection` can
+repeat an event and, on PostgreSQL,
+[miss one](postgres.md#what-run_projection-can-miss-here). Events arrive in
+the order their transactions committed; the events of one command arrive by
+stream ID and then stream version, which need not be the order `handle`
+emitted them. A payload that fails to decode stops the run with an error.
+[Projections](../concepts/projections.md#the-postgresql-transactional-runner)
+compares the two runners.
+
+The guarantee covers only what `apply` does through that transaction, and
+so excludes a call to another service, a write through a different
+connection, and an [after-commit action](#act-after-the-commit). The read
+model still
+[trails the event store](web-handlers.md#let-a-client-read-its-own-write).
+Both the event store and the database that holds the read model must be
+PostgreSQL; they may be the same database.
+
+## Dependencies
+
+The API is part of the `postgres` feature. You write the read-model SQL
+with SQLx, so SQLx is a direct dependency. `tokio-util` supplies the
+cancellation token of a continuous run, and `eventcore-types` supplies the
+prefix and pattern types of a stream filter and the `BatchSize` argument of
+`with_batch_size`, none of which `eventcore` re-exports ([#64]).
+
+```toml
+[dependencies]
+eventcore = { version = "3.1", features = ["postgres"] }
+eventcore-types = "3.1"
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio-rustls", "postgres"] }
+tokio-util = "0.7"
+```
+
+Keep `sqlx` on the 0.8 line EventCore uses. The transaction your projector
+receives is EventCore's `sqlx::Transaction`, and a different major version of
+SQLx in your crate would not accept it ([#85]).
+
+## The two sides
+
+A transactional projection connects a *source* and a *destination*. The
+source, [`PostgresProjectionSource`][source], reads from the database that
+holds `eventcore_events`, under a `DeliverySourceId`, a name you choose for
+this event log. The destination, [`PostgresProjectionStore`][store], is the
+database that holds your read-model tables and one row of progress per
+projector. Each side has its own migration.
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_backends/postgres_projections.rs:setup}}
+```
+
+The example takes the steps in the order a deployment needs them:
+
+1. Apply the event store's ordinary migrations with `try_migrate`.
+2. Apply the source migration with `source.migrate()`. Read
+   [the next section](#schedule-the-source-migration) before you do this on a
+   database with data in it.
+3. Apply the destination migration with `destination.migrate()`. It creates
+   the table `eventcore_projection_progress`.
+4. Create your read-model tables with whatever migration tool you use.
+
+Both projection migrations are idempotent and keep a ledger of their own,
+`eventcore_projection_schema_versions`, apart from the SQLx ledger.
+
+If the application connects with the
+[restricted role](postgres.md#give-the-application-a-restricted-role), grant
+it the following before you run the source migration. The migration installs
+a trigger that runs as the appending role, so every process that appends
+events needs these grants, whether or not it runs a projector. Without them
+every append fails with `StoreFailure`.
+
+```sql
+{{#include ../../../../eventcore-examples/tests/guide_backends/grants.sql:projection_source}}
+```
+
+The destination database needs these, where `catalog` stands for your
+read-model tables.
+
+```sql
+{{#include ../../../../eventcore-examples/tests/guide_backends/grants.sql:projection_destination}}
+```
+
+The two sides use separate pools even when they point at the same database:
+a running projector pins one destination connection for its whole life and
+reads events through the source pool. `PostgresProjectionSource` has the
+event store's three constructors. `PostgresProjectionStore` has only `new`
+and `from_pool`, so build the pool yourself to change its size.
+
+## Schedule the source migration
+
+The source migration is the one step in this guide that can hurt a running
+system. It creates the tables `eventcore_projection_delivery` and
+`eventcore_projection_delivery_frontier`, assigns a delivery position to every
+event already in `eventcore_events`, and installs a trigger that assigns
+positions to new events, all while holding `LOCK TABLE eventcore_events IN
+ACCESS EXCLUSIVE MODE`.
+
+> **Warning:** While the source migration runs, every command and every read
+> of the event store blocks, including `run_projection`. The lock request
+> waits behind any transaction already using the table, and everything
+> arriving after it queues behind the request. The backfill inserts one row
+> per existing event. On a large store, rehearse it on a copy of production
+> data, measure it, and run it in a maintenance window with the application
+> stopped or with command timeouts you are prepared to see fire.
+
+History that existed before the migration receives positions in
+`(stream_id, stream_version, event_id)` order, because commit order was not
+recorded for it. Old events are therefore delivered stream by stream, not
+interleaved as they happened. A read model that relates events across
+streams, such as one that expects `MemberJoined` on `member-12` before a
+`CopyLent` naming that member on `copy-7`, must tolerate that for the
+backfilled part.
+
+After the migration, every append also locks a single row, the delivery
+frontier, from its insert until its commit. That makes delivery positions
+follow commit order without gaps, and it makes appends to unrelated streams,
+which otherwise commit in parallel, wait for each other at that point. At a
+write rate where that might matter, measure before you adopt transactional
+projections.
+
+## Write a projector
+
+A [`PostgresProjector`][projector] names itself, says which event type it
+decodes, and applies one event through a transaction the runner owns.
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_backends/postgres_projections.rs:projector}}
+```
+
+The `ProjectorName` is the key of the progress row and of the leadership
+lock, so changing it starts a new projection from the beginning and leaves
+the old row behind.
+
+`apply` runs your SQL against `tx`. Do not commit or roll back the
+transaction yourself, and do not write to the read model through another
+connection. The `INSERT` in the example needs no `ON CONFLICT` clause,
+because the runner never applies the same event twice. A rollback does not
+undo changes `apply` made to the projector's in-memory state, so keep
+decisions in the database or restore in-memory state in `on_error`.
+
+The `Event` type is decoded from the stored JSON payload. Override `decode`
+if you need the envelope's event type name, stream ID or metadata to choose
+how to decode. A decoding error ends the run with
+`TransactionalProjectionError::Decode` and is not offered to `on_error`, and
+every later run fails at the same event until you ship a `decode` that
+accepts the stored shape. [Evolve event schemas](schema-evolution.md) shows
+how to keep old payloads readable.
+
+### Choose which events arrive
+
+A [`ProjectionSelection`][selection] tells the source which events to deliver.
+It has an identifier, a stream filter (`All`, a `Prefix` or a glob `Pattern`)
+and a non-empty list of event type names without duplicates, the values your
+events return from `Event::event_type_name`. A prefix is compared literally
+here, unlike in `read_events` ([#104]).
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_backends/postgres_projections.rs:selection}}
+```
+
+The selection's identifier is stored with the progress. A projector that
+finds progress recorded under a different selection or source identifier
+fails with `SelectionIdentityMismatch` or `SourceIdentityMismatch` instead of
+continuing from a position that meant something else. The check compares
+only identifiers, so when you change the filter or the type list, change the
+identifier yourself (the example's `-v1` suffix is there for that) and follow
+[Change a selection](#change-a-selection).
+
+## Run in batch mode
+
+[`run_transactional_projection`][run] in its default configuration captures
+the source's current high-water mark, applies every selected event up to it,
+and returns. Unlike `run_projection`'s batch mode, which stops after one page,
+the transactional runner's batch run drains the whole backlog, which suits a
+scheduled job, a one-off backfill and tests.
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_backends/postgres_projections.rs:run_batch}}
+```
+
+In the example the store holds four events, two of them on the `copy-`
+stream the selection asks for.
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_backends/postgres_projections.rs:outcome}}
+```
+
+`processed` counts events whose effect was committed and `skipped` counts
+events passed over by an error decision. `through` is the high-water mark of
+the whole source at the start of the run, which is why it is 4 while the
+stored progress is 3, the position of the last event this projector selected.
+Progress moves only when a selected event is committed or skipped.
+
+## Run continuously
+
+Calling `continuous` with a cancellation token turns the run into a loop:
+drain to the high-water mark, sleep for the poll interval, capture a new
+mark, and repeat until the token is cancelled.
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_backends/postgres_projections.rs:run_continuous}}
+```
+
+The poll interval, one second unless you change it, bounds how stale the
+read model is when the system is otherwise idle. The event store sends no
+notification, and each poll costs two small queries on the source pool.
+[Configuration and defaults](../reference/configuration.md#postgresprojectionconfig)
+lists every setting.
+
+To stop, cancel the token and wait for the task.
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_backends/postgres_projections.rs:shutdown}}
+```
+
+The runner looks at the token only while it sleeps between polls, a known
+defect ([#87]): a projector that is far behind keeps working through its
+backlog after you cancel. If your shutdown deadline is short, abort the task
+after a grace period. The transaction in flight rolls back and the next run
+resumes from the last committed position.
+
+## Decide what happens when an event fails
+
+When `apply` returns an error, the runner asks `on_error` what to do and
+rolls the transaction back. The default answer is `Fatal`.
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_backends/postgres_projections.rs:on_error}}
+```
+
+| Decision | What the runner does | When it fits |
+| --- | --- | --- |
+| `Retry` | Waits according to the retry policy and applies the event again in a new transaction. When the policy's retries are used up, ends the run with `RetryExhausted`. | Failures that pass by themselves: serialization failures, deadlocks. |
+| `Skip` | Commits progress past the event without any effect. Counted in `skipped`. | An event you have inspected and decided the read model can do without. |
+| `Stop` | Ends the run with `Ok(ProjectionRunOutcome::Stopped { .. })`. Progress stays before the event. | An orderly pause, for example to let an operator look. |
+| `Fatal` | Ends the run with `TransactionalProjectionError::Application`. Progress stays before the event. | Everything you did not anticipate. |
+
+The failure context gives you the error, the delivery position and the
+one-based attempt number.
+
+> **Warning:** The default retry policy allows zero retries, so with the
+> default configuration the first `Retry` ends the run with `RetryExhausted`
+> after one attempt. Set a policy with `with_retry_policy`, as the continuous
+> example does: three retries, starting at 100 milliseconds, doubling, capped
+> at five seconds.
+
+`Skip` is permanent short of a reset. After `Stop` or `Fatal`, the next run
+begins at the same event, so a failure that is not transient blocks the
+projection until you change the projector or the data. Alert on the returned
+error instead of restarting in a tight loop;
+[Run projections in production](projections-in-production.md#supervise-the-task)
+covers supervision.
+
+## Act after the commit
+
+Invalidating a cache, waking a websocket or publishing to a queue inside
+`apply` risks announcing a change that then rolls back. `apply` therefore
+returns a value implementing [`AfterCommit`][after-commit], which the runner
+executes once the database has acknowledged the commit. A projector with
+nothing to do afterwards sets `type AfterCommit = NoopAfterCommit`.
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_backends/postgres_projections.rs:after_commit}}
+```
+
+> **Warning:** An after-commit action runs at most once. If it fails, the run
+> ends with `AfterCommitFailed`, which carries the committed position, and the
+> progress has already moved past the event. If the process dies between the
+> commit and the action, the action never runs. The next run repeats neither.
+> Use after-commit actions only for notifications that may be lost. For work
+> that must happen, insert a row into an outbox table inside `apply`, where
+> it commits with the read model, and let a separate worker deliver it.
+
+## Leadership and connections
+
+One runner at a time may project under a given name. The runner holds a
+session advisory lock, derived from the projector name, on one connection
+from the destination pool and runs every read-model transaction on that
+connection. If the connection is lost, the lock and the ability to write go
+together, and the run ends with `LeadershipLost`.
+
+A second runner for the same name gets
+`TransactionalProjectionError::LeadershipBusy` at once, so instances that
+lose need a
+[standby loop](projections-in-production.md#run-more-than-one-instance), as
+with `run_projection`. A runner that finds the destination pool empty waits
+for the pool's acquire timeout and then fails with `LeadershipLost`.
+
+Size the destination pool for one pinned connection per running projector,
+plus your own queries on that pool, and connect it directly or through a
+pooler in session mode, as for
+[`run_projection`](postgres.md#size-it-for-what-holds-connections).
+
+Do not run the same projector name under both runners. They take different
+locks and keep their progress in different tables, so they neither exclude
+each other nor share a position. To move a read model from `run_projection`,
+start the transactional projector under its own name on an empty read model
+and let it replay.
+
+## Monitor progress
+
+`destination.progress(&name)` returns the projector's stored source
+identifier, selection identifier and delivery position. When both sides
+share a database, one query gives the distance between that position and the
+newest event:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_backends/postgres_projections.rs:lag_query}}
+```
+
+The number counts every event in the source, so a projector that is caught
+up shows a lag above zero whenever the newest events are ones it does not
+select. Alert on a lag that keeps growing, and on a run that ends with an
+error.
+
+## Reset and replay
+
+To rebuild a read model, for example after changing its schema, implement
+[`PostgresProjectionReset`][reset] with the statements that empty it.
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_backends/postgres_projections.rs:reset}}
+```
+
+[`reset_and_replay_transactional_projection`][reset-and-replay] acquires
+leadership, runs your reset and deletes the progress row in one transaction,
+and then runs the projector from the first event without releasing leadership
+in between, so no other runner can project into the half-empty tables.
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_backends/postgres_projections.rs:reset_and_replay}}
+```
+
+The configuration you pass decides how the replay ends: without `continuous`
+the call returns when it has caught up, and with it the call keeps running
+as the live projector. Stop the live projector first: while another runner holds the
+name, the call fails with
+`ProjectionResetAndReplayError::Reset(ProjectionResetError::Busy)`.
+
+During a replay readers see the read model fill up. To avoid that, project
+into new tables under a new projector name while the old ones keep serving,
+and switch readers when the new projection has caught up. After-commit
+actions run during a replay too: the example announces every catalog row
+again.
+
+### Change a selection
+
+`reset_and_replay_transactional_projection` cannot move a projector to a new
+selection or a new `DeliverySourceId`: it compares the identifiers in its
+configuration with the stored progress, fails with
+`Reset(SelectionIdentityMismatch)` and resets nothing. Instead, stop the
+projector, call [`reset_transactional_projection`][reset-only] with the
+identifiers the progress was recorded under, and then run the projector with
+the new selection.
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_backends/postgres_projections.rs:new_selection}}
+```
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_backends/postgres_projections.rs:change_selection}}
+```
+
+Leadership is released between the two calls. Make sure no instance still
+running the old configuration can start in that gap: it would find no
+progress row and begin projecting into the emptied tables under the old
+selection.
+
+## Errors
+
+A run fails with a [`TransactionalProjectionError`][error], the reset
+functions with `ProjectionResetError`, and reset-and-replay wraps either in
+`ProjectionResetAndReplayError`. The
+[error reference](../reference/errors.md#transactionalprojectionerror) lists
+every variant.
+
+`CommitIndeterminate` means the connection dropped during `COMMIT`, so the
+client cannot know whether the server committed. Nothing needs repair: the
+effect and the progress are either both there or both absent, and the next
+run continues from whichever is true. The after-commit action for that event
+does not run.
+
+Invalid settings never reach a run: the `with_*` methods of the
+configuration and `ProjectionRetryPolicy::new` return
+`ProjectionConfigurationError`, which is why the examples apply `?` to them.
+
+[source]: https://docs.rs/eventcore-postgres/latest/eventcore_postgres/projections/struct.PostgresProjectionSource.html
+[store]: https://docs.rs/eventcore-postgres/latest/eventcore_postgres/projections/struct.PostgresProjectionStore.html
+[projector]: https://docs.rs/eventcore-postgres/latest/eventcore_postgres/projections/trait.PostgresProjector.html
+[selection]: https://docs.rs/eventcore-types/latest/eventcore_types/struct.ProjectionSelection.html
+[run]: https://docs.rs/eventcore-postgres/latest/eventcore_postgres/projections/fn.run_transactional_projection.html
+[after-commit]: https://docs.rs/eventcore-postgres/latest/eventcore_postgres/projections/trait.AfterCommit.html
+[reset]: https://docs.rs/eventcore-postgres/latest/eventcore_postgres/projections/trait.PostgresProjectionReset.html
+[reset-and-replay]: https://docs.rs/eventcore-postgres/latest/eventcore_postgres/projections/fn.reset_and_replay_transactional_projection.html
+[reset-only]: https://docs.rs/eventcore-postgres/latest/eventcore_postgres/projections/fn.reset_transactional_projection.html
+[error]: https://docs.rs/eventcore-postgres/latest/eventcore_postgres/projections/enum.TransactionalProjectionError.html
+[#64]: https://github.com/jwilger/eventcore/issues/64
+[#85]: https://github.com/jwilger/eventcore/issues/85
+[#87]: https://github.com/jwilger/eventcore/issues/87
+[#104]: https://github.com/jwilger/eventcore/issues/104

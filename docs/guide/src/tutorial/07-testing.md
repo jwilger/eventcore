@@ -1,0 +1,184 @@
+# Testing
+
+Each part of an EventCore application has a kind of test that fits it. This
+chapter adds two to the one you have been using, a test of a decision with no
+store and a test of a read model with no projection, and shows what the
+helpers in `eventcore-testing` check and what they leave unchecked. You need
+the crate from [Automations](06-automations.md).
+
+Since [State and business rules](02-state-and-rules.md) you have tested by
+executing commands against an `InMemoryEventStore` and reading streams back.
+That style exercises everything, including reads, folds, the version check
+and the append, and it remains the right default.
+
+## Test a decision with no store
+
+`apply` and `handle` are plain synchronous methods, and the specifications in
+[Modeling the library](../foundations/modeling-the-library.md) are written in
+terms of them: given these events, when this command, then these events or
+this refusal. You can run a specification by calling the two methods
+yourself. Add the module to `src/lib.rs`:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/library/main.rs:lib_ch7}}
+```
+
+Start `src/testing_test.rs` with the imports for the whole chapter and the
+first test:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/library/testing_test.rs:imports}}
+```
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/library/testing_test.rs:pure_refused}}
+```
+
+The Given is a list of events, folded with the command's own `apply` from
+`State::default()`, and the When is `handle`. No store, no runtime and no
+`async` are involved, so this is an ordinary `#[test]`.
+
+The three loans in the Given name copies 1, 2 and 3 without acquiring those
+copies or recording their `CopyLent` events. A specification lists the facts
+the decision reads and nothing else, which a test through `execute` cannot
+do: there, the only way to open a loan is to lend a real copy.
+
+For a specification that succeeds, convert the returned `NewEvents` into a
+`Vec` to compare it. Add to `src/testing_test.rs`:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/library/testing_test.rs:pure_allowed}}
+```
+
+`NewEvents` does not implement `Debug`
+([#76](https://github.com/jwilger/eventcore/issues/76)), which is why the
+refused test takes the error with `.err()` before unwrapping it: `expect_err`
+on the result of `handle` does not compile.
+
+A read model can be tested the same way, because its fold is a plain method
+too. The Given is a list of events and the Then is what the read model
+answers:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/library/testing_test.rs:pure_read_model}}
+```
+
+Tests at this level do not prove that a command declares the right streams,
+that its resolver finds what it should, or that its events go to streams it
+read. A command that builds correct events for a stream it never declared
+passes here and fails in `execute`. Keep some tests that go through `execute`
+for every command, and some that go through `run_projection` for every
+projector.
+
+## Given, when, then with `TestScenario`
+
+Add the testing crate as a development dependency. The dependency sections of
+`Cargo.toml` now read:
+
+```toml
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+eventcore = "3.1"
+eventcore-types = "3.1"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+eventcore-memory = "3.1"
+eventcore-testing = "3.1"
+```
+
+[`TestScenario`](https://docs.rs/eventcore-testing/latest/eventcore_testing/struct.TestScenario.html)
+runs one specification through `execute`. It owns an in-memory store, appends
+the Given events to it directly, executes the command with the default retry
+policy, and collects the store's events for the assertions. Add both tests to
+`src/testing_test.rs`:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/library/testing_test.rs:scenario_success}}
+```
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/library/testing_test.rs:scenario_refused}}
+```
+
+`TestScenario` suits a specification of one command, and two of its habits
+shape how you write one. `then_events` compares against every event in the
+store, the Given events included, in the order they were stored, so the
+expected list starts with the Givens. It gathers them with one batch-mode
+projection and so sees at most the first 1,000. `failed_with` compares the
+two errors' `Display` text and not their types, so it passes for any error
+whose message matches. A scenario also ends with its command: for a sequence
+of commands, or to assert on a read model, use a store directly.
+
+## Collect events with `EventCollector`
+
+[`EventCollector`](https://docs.rs/eventcore-testing/latest/eventcore_testing/struct.EventCollector.html)
+is a projector that appends every event it receives to a shared `Vec`. It is
+how `TestScenario` gathers events, and you can use it on any store to see the
+events of all streams in delivery order.
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/library/testing_test.rs:collector}}
+```
+
+Like any projector it has a name, and the name is always `event-collector`,
+so every collector on one store shares one checkpoint and one leadership lock
+([#65](https://github.com/jwilger/eventcore/issues/65)): a second collector
+run on the same store receives only the events recorded after the first run.
+One run in batch mode also delivers at most 1,000 events.
+
+## Force conflicts with `DeterministicConflictStore`
+
+The `RacingStore` of
+[One decision, two streams](03-multi-stream.md#two-desks-at-once) produced a
+real conflict by changing a stream. When a test only needs a command to be
+retried a known number of times,
+[`DeterministicConflictStore`](https://docs.rs/eventcore-testing/latest/eventcore_testing/struct.DeterministicConflictStore.html)
+is simpler. It wraps a store and answers the first *n* appends with a version
+conflict, whatever they contain, then passes reads and appends through. The
+last test in `src/testing_test.rs` uses it:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/library/testing_test.rs:injected_conflicts}}
+```
+
+The injected conflict is not caused by any change to a stream, so on the
+retry the command sees the same history as before. That makes this store
+suitable for testing retry limits and whatever your application does with
+`ConcurrencyError`, and unsuitable for testing that a rule holds under
+concurrency, where something has to change between the read and the write.
+
+The wrapper forwards only `read_stream` and `append_events`. It does not
+forward the methods behind
+[command-state snapshots](../concepts/snapshots.md), so a command that uses
+them runs without them when wrapped, with no error
+([#92](https://github.com/jwilger/eventcore/issues/92)). It also implements
+only `EventStore`, so you cannot run a projection through it.
+
+## Which test for which question
+
+| Question | Test |
+| --- | --- |
+| Does this decision follow the specification? | `apply` and `handle` directly |
+| Does this read model show the right thing? | Its fold directly, then `run_projection` on a store |
+| Does the command read and write the right streams? | `execute` on `InMemoryEventStore`, or `TestScenario` for one command |
+| Does a rule hold when two commands race? | A wrapper such as `RacingStore` for one chosen interleaving; tasks released by a barrier for many |
+| Does my code cope with retries running out? | `DeterministicConflictStore` |
+| Does it work on the real database? | The same tests against that store, as in [A durable store](08-durable-store.md) |
+
+`eventcore-testing` also contains `ChaosEventStore`, which injects random
+store failures and conflicts, and contract test suites for people writing
+their own store.
+[Test for conflicts and failures](../how-to/testing-failures.md) and
+[Write an event store backend](../how-to/custom-backend.md) cover those.
+
+`cargo test` now runs twenty-seven tests:
+
+```text
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+```
+
+Everything so far disappears when the process exits.
+[A durable store](08-durable-store.md) changes that.

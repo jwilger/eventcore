@@ -5,11 +5,13 @@ use eventcore::{
     model::{CheckOptions, CheckStatus},
 };
 
+// ANCHOR: assumption_field
 #[derive(ModelReadModel)]
 struct NativeReadModel {
     #[model(assumption = "native-sql-account-history")]
     balance: u64,
 }
+// ANCHOR_END: assumption_field
 
 #[test]
 fn strict_check_rejects_a_named_assumption_boundary() {
@@ -29,10 +31,12 @@ fn strict_check_rejects_a_named_assumption_boundary() {
 
 #[test]
 fn opted_in_named_assumption_reports_assumed() {
+    // ANCHOR: allow_assumption
     let report = eventcore::model::check_with(
         CheckOptions::default().allow_assumption("native-sql-account-history"),
     )
     .expect("the explicitly accepted boundary is allowed");
 
     assert_eq!(report.status, CheckStatus::Assumed);
+    // ANCHOR_END: allow_assumption
 }
