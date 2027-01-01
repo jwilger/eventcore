@@ -16,10 +16,16 @@ and import `eventcore_types::EventReader`.
 
 ## The four backends at a glance
 
+On `main`, you can select any combination of stores with
+[features of `eventcore`](../reference/crates.md#which-crates-to-depend-on).
+None is enabled by default. The `memory` and `fs` features are new after
+3.1.0. Direct dependencies on the backend crates still work.
+
 | | In-memory | SQLite | PostgreSQL | File store |
 | --- | --- | --- | --- | --- |
 | Crate | `eventcore-memory` | `eventcore-sqlite` | `eventcore-postgres` | `eventcore-fs` |
-| Reached through `eventcore` | no, add the crate | feature `sqlite`, as `eventcore::sqlite` | feature `postgres`, as `eventcore::postgres` | no, add the crate |
+| `eventcore` feature | `memory` | `sqlite` | `postgres` | `fs` |
+| Module | `eventcore::memory` | `eventcore::sqlite` | `eventcore::postgres` | `eventcore::fs` |
 | Events survive a restart | no | yes, in one database file | yes, in a database server | yes, one file per transaction |
 | Writers | one process | multiple connections or processes on one machine | many processes | one process per directory; clones merge through git |
 | How writes are ordered | one mutex | `BEGIN IMMEDIATE` takes the database write lock before version checks | a transaction holding one advisory lock per stream | one append lock, plus an exclusive lock on the directory |

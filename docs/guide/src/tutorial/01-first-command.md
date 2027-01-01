@@ -37,10 +37,12 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"
 eventcore-memory = { git = "https://github.com/jwilger/eventcore", branch = "main" }
 ```
 
-`eventcore` is the crate your application code uses. `eventcore-memory`
-provides an event store that keeps everything in memory. It is a development
-dependency because the tutorial uses it only in tests;
-[A durable store](08-durable-store.md) adds one that writes to disk.
+The tutorial uses the in-memory store only in tests, so it lists
+`eventcore-memory` as a dev-dependency and imports from `eventcore_memory`.
+[A durable store](08-durable-store.md) adds a store that writes to disk.
+In your own applications, you can instead enable the
+[`memory` feature of `eventcore`](../reference/crates.md#which-crates-to-depend-on)
+and import the store with `use eventcore::memory::InMemoryEventStore;`.
 
 EventCore is asynchronous and runs on Tokio. It waits between retries on
 Tokio's timer, which is why the runtime needs the `time` feature. The

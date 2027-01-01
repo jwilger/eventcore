@@ -28,6 +28,8 @@ These crates have complex interdependencies defined by ADR-022's feature flag ar
 
 ```text
 eventcore → eventcore-types (always)
+eventcore → eventcore-memory (via feature flag)
+eventcore → eventcore-fs (via feature flag)
 eventcore → eventcore-postgres (via feature flag)
 eventcore → eventcore-sqlite (via feature flag)
 eventcore → eventcore-macros (via feature flag)

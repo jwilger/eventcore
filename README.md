@@ -139,7 +139,7 @@ library step by step, with dates, holds, read models and a durable store.
 
 ## Install
 
-The example above needs these dependencies:
+To run the example above with the published 3.1.0 crates, use:
 
 ```toml
 [dependencies]
@@ -156,19 +156,25 @@ All EventCore crates share one version number, so use the same version for each.
 | Feature                    | Default | Effect                                                         |
 | -------------------------- | ------- | -------------------------------------------------------------- |
 | `macros`                   | on      | Re-exports `Command` and `StreamIdentity` derives              |
+| `memory`                   | off     | Adds the in-memory backend as `eventcore::memory`              |
+| `fs`                       | off     | Adds the file backend as `eventcore::fs`                       |
 | `postgres`                 | off     | Adds the PostgreSQL backend as `eventcore::postgres`           |
 | `sqlite`                   | off     | Adds the SQLite backend as `eventcore::sqlite`                 |
 | `sqlite-encryption`        | off     | Enables `sqlite` and links SQLCipher for encryption at rest    |
 | `experimental-modeling`    | off     | Adds the experimental modeling layer, `eventcore::model`       |
 | `experimental-model-check` | off     | Adds the experimental model check on top of the modeling layer |
 
+On `main`, select any combination of stores with one EventCore dependency.
+For example, replace the two EventCore dependencies above with this line
+and change the import to `use eventcore::memory::InMemoryEventStore;`:
+
 ```toml
-eventcore = { version = "3.1", features = ["postgres"] }
+eventcore = { git = "https://github.com/jwilger/eventcore", branch = "main", features = ["memory"] }
 ```
 
-The in-memory and file stores have no feature: add `eventcore-memory` or
-`eventcore-fs` as a dependency of its own. Features whose names start with
-`experimental-` are outside the compatibility guarantee;
+The `memory` and `fs` features are new after 3.1.0. Direct dependencies on
+`eventcore-memory` and `eventcore-fs` still work. Features whose names start
+with `experimental-` are outside the compatibility guarantee;
 [What experimental means](docs/guide/src/experimental/overview.md) gives the
 terms.
 

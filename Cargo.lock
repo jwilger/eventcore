@@ -662,6 +662,7 @@ name = "eventcore"
 version = "3.1.0"
 dependencies = [
  "chrono",
+ "eventcore-fs",
  "eventcore-macros",
  "eventcore-memory",
  "eventcore-model-contract-fixture",

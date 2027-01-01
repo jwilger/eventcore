@@ -2,7 +2,13 @@
 
 ## Status
 
-accepted (2025-10-17)
+Superseded. Originally accepted 2025-10-17.
+
+The implementation moved to `eventcore-memory` in `2aee75c`. The optional
+`memory` feature now re-exports it as `eventcore::memory` following
+[ADR-022](ADR-022-crate-reorganization-for-feature-flags.md). This preserves
+the one-dependency setup without including a store in every build. The
+original decision below describes the earlier layout.
 
 ## Context
 

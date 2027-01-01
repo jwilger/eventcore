@@ -5,8 +5,9 @@
 //! Choose this backend for a tool whose data belongs next to the work it
 //! describes, such as an issue tracker inside a repository, or for a
 //! local-first application that synchronizes through `git push` and
-//! `git pull`. The `eventcore` crate does not re-export it; depend on
-//! `eventcore-fs` directly.
+//! `git pull`. Enable the `fs` feature of `eventcore` to import
+//! `eventcore::fs::FileEventStore`, or depend on `eventcore-fs` directly
+//! as the examples below do. The direct dependency is required on 3.1.0.
 //!
 //! In this documentation a *clone* is one git clone of the store's directory.
 //! Within one clone the store is an ordinary single-writer event store. Merging

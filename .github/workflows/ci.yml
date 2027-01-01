@@ -38,6 +38,7 @@ jobs:
               - '**/Cargo.lock'
               - 'eventcore-check/tests/fixtures/**'
               - 'scripts/verify-experimental-model-isolation.sh'
+              - 'scripts/verify-store-features.sh'
               - 'docs/**'
               - 'README.md'
               - 'rust-toolchain.toml'
@@ -191,8 +192,9 @@ jobs:
           done
           test -f target/doc/eventcore_macros/derive.ModelCommand.html
           test -f target/doc/eventcore/model/fn.check.html
-          grep -q 'reexport.postgres' target/doc/eventcore/index.html
-          grep -q 'reexport.sqlite' target/doc/eventcore/index.html
+          for store in memory fs postgres sqlite; do
+            grep -Fq "reexport.$store" target/doc/eventcore/index.html
+          done
 
       - name: Build API documentation
         run: cargo doc --workspace --all-features --no-deps
@@ -227,7 +229,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features
 
   experimental-model-isolation:
-    name: Experimental Model Feature Isolation
+    name: Store and Experimental Model Feature Isolation
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -236,6 +238,9 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify downstream store selection
+        run: bash scripts/verify-store-features.sh
 
       - name: Verify checker dependency isolation
         run: bash scripts/verify-experimental-model-isolation.sh

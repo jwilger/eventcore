@@ -13,10 +13,25 @@ EventCore splits its public API into two layers
 
 | You are writing | Depend on |
 | --- | --- |
-| An application | `eventcore`, plus a store: `eventcore-memory`, `eventcore-fs`, or the `postgres` or `sqlite` feature of `eventcore` |
+| An application | `eventcore` with the [features](#feature-flags) for the stores you use: `memory`, `fs`, `postgres` or `sqlite` |
 | Tests for an application | The above, plus `eventcore-testing` as a dev-dependency |
 | An event store backend | `eventcore-types`, plus `eventcore-testing` as a dev-dependency for the contract suite |
 | Scenario checks (experimental) | `eventcore-check` as a dev-dependency |
+
+Only `macros` is on by default. You can enable more than one store. For
+example, to prototype in memory and save events to files, use:
+
+```toml
+[dependencies]
+eventcore = { git = "https://github.com/jwilger/eventcore", branch = "main", features = ["memory", "fs"] }
+```
+
+Import the stores with `use eventcore::memory::InMemoryEventStore;` and
+`use eventcore::fs::FileEventStore;`. You can still depend on any backend
+crate directly, for example to keep `eventcore-memory` in
+[dev-dependencies](#versioning). The published 3.1.0 release lacks the
+`memory` and `fs` features; on that release, use `eventcore-memory` and
+`eventcore-fs` directly and import from `eventcore_memory` and `eventcore_fs`.
 
 An application never depends on `eventcore-macros` directly: the `macros`
 feature of `eventcore` re-exports the derives.
@@ -36,8 +51,8 @@ such as `EventReader`.
 | `eventcore` | Facade: `execute`, `run_projection`, retry policy, derives, and re-exports of the types an application names | Applications | Yes |
 | `eventcore-types` | Shared vocabulary: the `EventStore`, `EventReader`, `CheckpointStore`, and `ProjectorCoordinator` traits and every type in their signatures | Backend implementers; applications in the cases above | Yes |
 | `eventcore-macros` | Procedural macros: `Command`, `StreamIdentity` and the experimental modeling derives | Nobody directly; reached through `eventcore` | Yes |
-| `eventcore-memory` | In-memory event store, checkpoint store, and projector coordinator. Needs no external service | Applications, for tests and development | Yes |
-| `eventcore-fs` | File-based event store that a `git` repository can version and merge | Applications | Yes |
+| `eventcore-memory` | In-memory event store, checkpoint store, and projector coordinator. Needs no external service | Applications through the `memory` feature of `eventcore` or directly for tests | Yes |
+| `eventcore-fs` | File-based event store that a `git` repository can version and merge | Applications, usually through the `fs` feature of `eventcore` | Yes |
 | `eventcore-postgres` | PostgreSQL event store, checkpoint store, advisory-lock coordinator, and transactional projection runner | Applications, usually through the `postgres` feature of `eventcore` | Yes |
 | `eventcore-sqlite` | SQLite event store, checkpoint store, and [projector coordination](../how-to/sqlite.md#projector-leadership) by file lock or in memory, with optional SQLCipher encryption | Applications, usually through the `sqlite` feature of `eventcore` | Yes |
 | `eventcore-testing` | Backend contract suites, a chaos store, a deterministic conflict store, an event collector, and a Given/When/Then scenario helper | Applications and backend implementers, as a dev-dependency | Yes |
@@ -57,6 +72,8 @@ A crate that does not appear in this table defines no features.
 | Crate | Feature | Default | Effect |
 | --- | --- | --- | --- |
 | `eventcore` | `macros` | On | Re-exports the `Command` and `StreamIdentity` derives from `eventcore-macros` |
+| `eventcore` | `memory` | Off | Adds the `eventcore::memory` module, a re-export of `eventcore-memory` |
+| `eventcore` | `fs` | Off | Adds the `eventcore::fs` module, a re-export of `eventcore-fs` |
 | `eventcore` | `postgres` | Off | Adds the `eventcore::postgres` module, a re-export of `eventcore-postgres` |
 | `eventcore` | `sqlite` | Off | Adds the `eventcore::sqlite` module, a re-export of `eventcore-sqlite` with its default features |
 | `eventcore` | `sqlite-encryption` | Off | Enables `sqlite` and `eventcore-sqlite/encryption` for encryption at rest |
@@ -68,17 +85,17 @@ A crate that does not appear in this table defines no features.
 | `eventcore-check` | `experimental-check` | Off | Compiles the library API: `Application`, `Binding`, `Scope`, and the `probe` module |
 | `eventcore-check` | `experimental-teml` | Off | Adds the `teml` module and the `eventcore-check` binary. Enables `experimental-check` |
 
-`eventcore` has no feature for `eventcore-fs` or `eventcore-memory`; add those
-crates as direct dependencies. For [SQLite encryption](../how-to/sqlite.md#encrypt-the-database),
+For [SQLite encryption](../how-to/sqlite.md#encrypt-the-database),
 use `sqlite-encryption` instead of `sqlite`. `eventcore-check` compiles to
 an empty library with its default features.
 
 Features that begin with `experimental-` are outside the semantic versioning
 guarantee. [What experimental means](../experimental/overview.md) explains
-that policy. The docs.rs build enables `postgres`, `sqlite` and
-`experimental-model-check` on `eventcore`, `experimental-modeling` on
-`eventcore-macros` and `experimental-teml` on `eventcore-check`. These are
-not the defaults for applications. SQLCipher adds no API to document.
+that policy. The docs.rs configuration on `main` enables `memory`, `fs`,
+`postgres`, `sqlite` and `experimental-model-check` on `eventcore`,
+`experimental-modeling` on `eventcore-macros` and `experimental-teml` on
+`eventcore-check`. These are not the defaults for applications. SQLCipher
+adds no API to document.
 
 ## Exports of `eventcore`
 
@@ -131,6 +148,8 @@ These are the application imports at the crate root in development after
 | `DelayMilliseconds` | Struct | `eventcore-types` | |
 | `EventStream`, `EventStreamSlice` | Structs | `eventcore-types` | |
 | `collect_events` | Function | `eventcore-types` | |
+| `memory` | Module | `eventcore-memory` | `memory` |
+| `fs` | Module | `eventcore-fs` | `fs` |
 | `postgres` | Module | `eventcore-postgres` | `postgres` |
 | `sqlite` | Module | `eventcore-sqlite` | `sqlite` |
 | `model` | Module | `eventcore` | `experimental-modeling` |

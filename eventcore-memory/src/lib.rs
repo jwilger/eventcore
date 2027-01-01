@@ -4,9 +4,11 @@
 //! [`InMemoryEventStore`] implements the four storage traits of
 //! `eventcore-types` ([`EventStore`], [`EventReader`], [`CheckpointStore`] and
 //! [`ProjectorCoordinator`]), so commands and projectors written for a durable
-//! backend run on it unchanged. It needs no setup and no external service. The
-//! `eventcore` crate does not re-export it: add `eventcore-memory` to your
-//! `[dev-dependencies]`, or to `[dependencies]` for an example or prototype.
+//! backend run on it unchanged. It needs no setup and no external service.
+//! Enable `eventcore`'s `memory` feature to import
+//! `eventcore::memory::InMemoryEventStore`. You can also depend on
+//! `eventcore-memory` directly, for example in `[dev-dependencies]` for tests.
+//! The direct dependency is required on 3.1.0.
 //!
 //! # What it guarantees
 //!

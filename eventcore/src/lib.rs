@@ -19,8 +19,8 @@
 //!
 //! A lending library lends a copy of a book to a member. The decision depends
 //! on two histories, the copy's and the member's, and records one event in
-//! each. The example runs against the in-memory store and needs `eventcore`,
-//! `eventcore-memory`, `serde` with its `derive` feature, and `tokio` with
+//! each. The example runs against the in-memory store and needs `eventcore`
+//! with `memory`, `serde` with its `derive` feature, and `tokio` with
 //! its `macros` and `rt-multi-thread` features in `Cargo.toml`.
 //!
 //! ```
@@ -28,7 +28,9 @@
 //!     Command, CommandError, CommandLogic, Event, NewEvents, RetryPolicy, StreamId, execute,
 //!     require,
 //! };
-//! use eventcore_memory::InMemoryEventStore;
+//! # #[cfg(not(feature = "memory"))] use eventcore_memory::InMemoryEventStore;
+//! # #[cfg(feature = "memory")]
+//! use eventcore::memory::InMemoryEventStore;
 //! use serde::{Deserialize, Serialize};
 //!
 //! // 1. Events are facts. Each one names the stream it belongs to.
@@ -163,6 +165,8 @@
 //! | Feature | Default | Effect |
 //! | --- | --- | --- |
 //! | `macros` | On | Re-exports `#[derive(Command)]` and `#[derive(StreamIdentity)]` from `eventcore-macros` |
+//! | `memory` | Off | Re-exports `eventcore-memory` as `eventcore::memory` |
+//! | `fs` | Off | Re-exports `eventcore-fs` as `eventcore::fs` |
 //! | `postgres` | Off | Adds the `eventcore::postgres` module, a re-export of the `eventcore-postgres` crate |
 //! | `sqlite` | Off | Adds the `eventcore::sqlite` module, a re-export of the `eventcore-sqlite` crate with its default features |
 //! | `sqlite-encryption` | Off | Enables `sqlite` and `eventcore-sqlite/encryption` to link SQLCipher for encryption at rest |
@@ -171,7 +175,7 @@
 //!
 //! The APIs behind a feature whose name starts with `experimental-` are
 //! outside EventCore's compatibility guarantee and may change or be removed
-//! in any release. The docs.rs build enables `postgres`, `sqlite` and
+//! in any release. The docs.rs build enables `memory`, `fs`, `postgres`, `sqlite` and
 //! `experimental-model-check` in addition to the defaults. To see just the
 //! APIs enabled by your application, run `cargo doc -p eventcore` there.
 //!
@@ -180,9 +184,10 @@
 //! [`execute`] works with any [`eventcore_types::EventStore`].
 //! `eventcore-memory` keeps events in process memory and suits tests and
 //! examples; `eventcore-fs` keeps them in files that git can version and
-//! merge. Both are separate crates that an application adds beside this one.
-//! The PostgreSQL and SQLite stores are reached through the `postgres` and
-//! `sqlite` features. [Choose a backend] compares them.
+//! merge. Select one or more of `memory`, `fs`, `postgres` and `sqlite` to
+//! use the matching modules without separate adapter dependencies. Direct
+//! dependencies also work, and are required for the memory and file stores
+//! on 3.1.0. [Choose a backend] compares them.
 //!
 //! # Reading a stream directly
 //!
@@ -195,7 +200,9 @@
 //!
 //! ```
 //! use eventcore::{EventStore, StreamId, collect_events};
-//! use eventcore_memory::InMemoryEventStore;
+//! # #[cfg(not(feature = "memory"))] use eventcore_memory::InMemoryEventStore;
+//! # #[cfg(feature = "memory")]
+//! use eventcore::memory::InMemoryEventStore;
 //! # use eventcore::Event;
 //! # use serde::{Deserialize, Serialize};
 //! # #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -391,6 +398,14 @@ macro_rules! __eventcore_register_model_descriptor {
         }
     };
 }
+
+/// In-memory backend. Requires the `memory` feature.
+#[cfg(feature = "memory")]
+pub use eventcore_memory as memory;
+
+/// File backend. Requires the `fs` feature.
+#[cfg(feature = "fs")]
+pub use eventcore_fs as fs;
 
 /// PostgreSQL backend. Requires the `postgres` feature.
 #[cfg(feature = "postgres")]
@@ -976,7 +991,9 @@ impl RetryPolicy {
 ///
 /// ```
 /// use eventcore::{CommandError, RetryPolicy, StreamId, execute};
-/// use eventcore_memory::InMemoryEventStore;
+/// # #[cfg(not(feature = "memory"))] use eventcore_memory::InMemoryEventStore;
+/// # #[cfg(feature = "memory")]
+/// use eventcore::memory::InMemoryEventStore;
 /// # use eventcore::{Command, CommandLogic, Event, NewEvents, require};
 /// # use serde::{Deserialize, Serialize};
 /// #

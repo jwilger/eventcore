@@ -17,19 +17,24 @@ on two git branches in the same clone.
 
 ## Add the crate
 
-`eventcore` does not re-export the file store. Depend on it directly, and on
-`eventcore-types` if you run projections, for the traits you implement on a
-[wrapper](#run-a-projection). This chapter describes the development branch,
-not the 3.1 release. In particular, `FsEventStoreError::BranchDecode` breaks
-exhaustive matches and requires a major release. Until then, use the same
-Git revision for all three crates. Commit `Cargo.lock` to pin that revision.
+Enable the `fs` feature of `eventcore` to use the file store. If you run
+projections, also add `eventcore-types` for the traits you implement on a
+[wrapper](#run-a-projection). Use the same Git revision for both crates
+and commit `Cargo.lock` to pin it.
 
 ```toml
 [dependencies]
-eventcore = { git = "https://github.com/jwilger/eventcore", branch = "main" }
-eventcore-fs = { git = "https://github.com/jwilger/eventcore", branch = "main" }
+eventcore = { git = "https://github.com/jwilger/eventcore", branch = "main", features = ["fs"] }
+# Only for the projection wrapper below:
 eventcore-types = { git = "https://github.com/jwilger/eventcore", branch = "main" }
 ```
+
+For the next two examples, import
+`use eventcore::fs::{FileEventStore, FsConfig, FsyncPolicy};`. If you depend
+on `eventcore-fs` directly, use `eventcore_fs` in place of `eventcore::fs`.
+That direct dependency is required on 3.1.0, which lacks the `fs` feature.
+The development version also adds `FsEventStoreError::BranchDecode`, which
+breaks exhaustive matches and requires a major release.
 
 ## Open a store
 

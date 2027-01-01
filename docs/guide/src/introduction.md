@@ -75,11 +75,13 @@ serves tests and examples, SQLite and PostgreSQL stores keep events in a
 database, and a file store keeps them in files that can be merged with git.
 They differ in more than where the events go;
 [Choose a backend](how-to/choose-a-backend.md) compares them.
-[Crates and feature flags](reference/crates.md#which-crates-to-depend-on) lists
-the published crates and how to add each one.
 
-This book describes the development version after 3.1.0. If you use the
-published 3.1.0 crates, check the upgrade notes before relying on the new
+This book describes the development version after 3.1.0. You can select any
+of the four stores with a [feature of `eventcore`](reference/crates.md#which-crates-to-depend-on):
+`memory`, `sqlite`, `postgres` or `fs`. No store is enabled by default.
+
+The published 3.1.0 release lacks the `memory` and `fs` features. If you use
+that release, check the upgrade notes before relying on the new
 [SQLite](how-to/sqlite.md#protect-stored-events) or
 [PostgreSQL](how-to/postgres.md#upgrade-a-310-database) protections for stored events.
 
