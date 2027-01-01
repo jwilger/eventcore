@@ -43,9 +43,9 @@ Everything else about the ID is yours to decide. The book uses a `kind-number`
 convention (`member-12`, `copy-7`) because a shared prefix lets you recognise
 a stream's purpose at a glance, but EventCore does not parse it. Two commands
 refer to the same stream exactly when their IDs are equal strings, so build
-IDs in one place. Keep `_` and `%` out of any prefix you may later filter by:
-the prefix filter of `EventReader::read_events` treats both as wildcards on
-SQLite and PostgreSQL, a known defect ([#104]).
+IDs in one place. `EventFilter::prefix` compares literally and respects case
+on all shipped backends: `copy_` matches `copy_7`, not `Copy_7` or `copy-7`.
+A `%` in the prefix also stands for itself.
 
 The error `try_new` returns is a type that neither `eventcore` nor
 `eventcore-types` exports, a known defect ([#75]). You can display it, box it,
@@ -261,4 +261,3 @@ event's `stream_id` returns a different field than the one you intended.
 [#69]: https://github.com/jwilger/eventcore/issues/69
 [#72]: https://github.com/jwilger/eventcore/issues/72
 [#75]: https://github.com/jwilger/eventcore/issues/75
-[#104]: https://github.com/jwilger/eventcore/issues/104

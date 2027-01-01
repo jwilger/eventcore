@@ -1089,13 +1089,11 @@ impl EventReader for SqliteEventStore {
     ///
     /// The page starts after [`EventPage::after_position`], or at the first
     /// event when that is `None`. Events are selected in SQL by event type
-    /// name (the one set on the filter, or `E::event_type_name()` when the
-    /// filter sets none) and by stream, and the page limit counts selected
-    /// rows.
+    /// name (an explicit filter or the current and previous names of `E`)
+    /// and by stream, and the page limit counts selected rows.
     ///
-    /// A stream prefix is matched with SQL `LIKE`, so `_` and `%` in the prefix
-    /// are wildcards and ASCII letters match without regard to case
-    /// ([#104](https://github.com/jwilger/eventcore/issues/104)). A stream pattern is matched with SQLite's `GLOB`,
+    /// A stream prefix is literal and case-sensitive, including `_` and `%`.
+    /// A stream pattern is matched with SQLite's `GLOB`,
     /// which negates a character class with `^` and not with `!`. A class
     /// written `[!...]` therefore matches `!` and the listed characters
     /// instead of excluding them ([#144](https://github.com/jwilger/eventcore/issues/144)). A filter
@@ -1132,12 +1130,8 @@ impl EventReader for SqliteEventStore {
         let prefix = filter.stream_prefix().map(|p| p.as_ref().to_string());
         // Glob pattern pushdown uses SQLite's native GLOB operator (ADR-0047).
         let pattern = filter.stream_pattern().map(|p| p.as_ref().to_string());
-        let type_filter = filter
-            .event_type()
-            .unwrap_or_else(|| E::event_type_name())
-            .to_string();
-
-        let (rows, type_filter) = tokio::task::spawn_blocking(move || {
+        let rows = tokio::task::spawn_blocking(move || {
+            let names = filter.event_type_names::<E>();
             let conn = conn.blocking_lock();
 
             // Build the WHERE clause dynamically so prefix XOR pattern, the
@@ -1155,21 +1149,25 @@ impl EventReader for SqliteEventStore {
             }
 
             if let Some(pfx) = &prefix {
-                conditions.push(format!("stream_id LIKE ?{}", param_values.len() + 1));
-                param_values.push(Box::new(format!("{}%", pfx)));
+                conditions.push(format!("instr(stream_id, ?{}) = 1", param_values.len() + 1));
+                param_values.push(Box::new(pfx.clone()));
             } else if let Some(pat) = &pattern {
                 conditions.push(format!("stream_id GLOB ?{}", param_values.len() + 1));
                 param_values.push(Box::new(pat.clone()));
             }
 
-            conditions.push(format!("event_type = ?{}", param_values.len() + 1));
-            param_values.push(Box::new(type_filter.clone()));
+            let mut placeholders = Vec::with_capacity(names.len());
+            for name in names {
+                placeholders.push(format!("?{}", param_values.len() + 1));
+                param_values.push(Box::new(name.to_owned()));
+            }
+            conditions.push(format!("event_type IN ({})", placeholders.join(", ")));
 
             let limit_placeholder = format!("?{}", param_values.len() + 1);
             param_values.push(Box::new(limit));
 
             let sql = format!(
-                "SELECT event_id, event_data, stream_id FROM eventcore_events WHERE {} ORDER BY event_id LIMIT {}",
+                "SELECT event_id, event_data, stream_id, event_type FROM eventcore_events WHERE {} ORDER BY event_id LIMIT {}",
                 conditions.join(" AND "),
                 limit_placeholder,
             );
@@ -1184,9 +1182,9 @@ impl EventReader for SqliteEventStore {
                 }
             })?;
 
-            let rows: Vec<(String, String, String)> = stmt
+            let rows: Vec<(String, String, String, String)> = stmt
                 .query_map(params_refs.as_slice(), |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
                 })
                 .map_err(|e| {
                     error!(error = %e, "[sqlite.read_events] query failed");
@@ -1202,13 +1200,13 @@ impl EventReader for SqliteEventStore {
                     }
                 })?;
 
-            Ok::<_, EventStoreError>((rows, type_filter))
+            Ok::<_, EventStoreError>(rows)
         })
         .await
         .map_err(|e| map_join_error(e, Operation::ReadStream))??;
 
         rows.into_iter()
-            .map(|(event_id, payload, stream_id)| {
+            .map(|(event_id, payload, stream_id, event_type)| {
                 let uuid =
                     Uuid::parse_str(&event_id).map_err(|_| EventStoreError::StoreFailure {
                         operation: Operation::ReadStream,
@@ -1226,7 +1224,7 @@ impl EventReader for SqliteEventStore {
                 EventDecodeError::at_position(
                     StreamPosition::new(uuid),
                     &stream_id,
-                    &type_filter,
+                    &event_type,
                     serde_json::from_str(&payload),
                 )
             })

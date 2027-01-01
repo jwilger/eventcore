@@ -148,9 +148,13 @@ mod renamed {
             }
         }
 
+        // ANCHOR: previous_names
         fn event_type_name() -> &'static str {
             "CatalogEvent"
         }
+
+        const PREVIOUS_EVENT_TYPE_NAMES: &'static [&'static str] = &["LibraryEvent"];
+        // ANCHOR_END: previous_names
     }
 }
 
@@ -299,7 +303,7 @@ async fn an_unknown_variant_stops_commands_and_projectors() {
 }
 
 #[tokio::test]
-async fn changing_event_type_name_hides_stored_events_from_projectors() {
+async fn previous_event_type_names_restore_old_history_to_a_rebuilt_projection() {
     // Given: an event stored under the type name "LibraryEvent"
     let store = sqlite_store().await;
     let copy = stream("copy-7");
@@ -313,6 +317,17 @@ async fn changing_event_type_name_hides_stored_events_from_projectors() {
     )
     .await
     .expect("copy acquired");
+
+    let next = stream("copy-8");
+    let writes = StreamWrites::new()
+        .register_stream(next.clone(), StreamVersion::new(0))
+        .expect("new stream")
+        .append(renamed::LibraryEvent::CopyAcquired {
+            copy: next.clone(),
+            title: "Foundation".into(),
+        })
+        .expect("new routing key");
+    let _ = store.append_events(writes).await.expect("new event");
 
     // When: the same shape is read back under the type name "CatalogEvent"
     let by_stream = collect_events(
@@ -336,8 +351,21 @@ async fn changing_event_type_name_hides_stored_events_from_projectors() {
         }]
     );
 
-    // And: projection reads filter on it, so the projector receives nothing
-    assert!(by_projection.is_empty());
+    // And: the rebuilt projector sees both names in one ordered history
+    assert_eq!(
+        by_projection,
+        vec![
+            by_stream[0].clone(),
+            renamed::LibraryEvent::CopyAcquired {
+                copy: next,
+                title: "Foundation".into(),
+            }
+        ]
+    );
+    let caught_up = recorded::<renamed::LibraryEvent, _>(&store, "renamed-type")
+        .await
+        .expect("resume");
+    assert!(caught_up.is_empty());
 }
 
 #[tokio::test]

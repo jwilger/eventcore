@@ -568,12 +568,11 @@ impl ProjectionConfig {
 ///
 /// # Which events are delivered
 ///
-/// The projector receives every stored event whose type name equals
-/// `<P::Event as Event>::event_type_name()`, from every stream. Streams play
-/// no part in the selection, so a projector that cares about some streams
-/// ignores the other events in `apply`. Changing what `event_type_name`
-/// returns cuts the projector off from events stored under the old name
-/// ([#73](https://github.com/jwilger/eventcore/issues/73)).
+/// The projector receives events from every stream under the current and
+/// [previous routing names](eventcore_types::Event::PREVIOUS_EVENT_TYPE_NAMES)
+/// of `P::Event`. Ignore unwanted streams in `apply`. Keep `event_type_name`
+/// stable. If it already changed, declare the old names and rebuild affected
+/// models from the beginning: existing checkpoints do not rewind.
 ///
 /// The shipped stores report a selected row that cannot decode into
 /// `P::Event` to [`Projector::on_decode_error`]. By default the run fails

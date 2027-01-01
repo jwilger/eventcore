@@ -130,15 +130,16 @@ All backends share:
 ### EventFilter Pushdown
 
 `EventFilter` selects events by stream identity (literal `StreamPrefix` **or** glob
-`StreamPattern`, mutually exclusive) and optional event type. Each backend pushes the
-predicate down to its query layer (ADR-0047):
+`StreamPattern`, mutually exclusive) and stored type names. The current and previous
+names share one page limit unless an explicit filter selects a single name.
+Each backend pushes the predicate down to its query layer (ADR-0047):
 
-| Backend    | Prefix              | Glob pattern                                       |
-| ---------- | ------------------- | -------------------------------------------------- |
-| PostgreSQL | `stream_id LIKE $n` | `stream_id ~ $n` (anchored, injection-safe regex)  |
-| SQLite     | `stream_id LIKE ?`  | `stream_id GLOB ?` (native POSIX glob)             |
-| In-memory  | `starts_with`       | `StreamPattern::matches` (in-process, before take) |
-| File       | `starts_with`       | `StreamPattern::matches` (in-process, before take) |
+| Backend    | Prefix                       | Glob pattern                                       |
+| ---------- | ---------------------------- | -------------------------------------------------- |
+| PostgreSQL | `starts_with(stream_id, $n)` | `stream_id ~ $n` (anchored, injection-safe regex)  |
+| SQLite     | `instr(stream_id, ?) = 1`    | `stream_id GLOB ?` (native POSIX glob)             |
+| In-memory  | `starts_with`                | `StreamPattern::matches` (in-process, before take) |
+| File       | `starts_with`                | `StreamPattern::matches` (in-process, before take) |
 
 The Postgres glob→regex translation maps `*`→`.*`, `?`→`.`, keeps `[...]` character
 classes (`[!`→`[^`), escapes all regex metacharacters in literal segments, and

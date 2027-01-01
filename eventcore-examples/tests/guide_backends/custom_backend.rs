@@ -163,7 +163,7 @@ impl EventReader for LedgerStore {
         filter: EventFilter,
         page: EventPage,
     ) -> Result<Vec<EventRead<E>>, Self::Error> {
-        let wanted_type = filter.event_type().unwrap_or_else(|| E::event_type_name());
+        let names = filter.event_type_names::<E>();
         self.lock()
             .log
             .iter()
@@ -180,7 +180,7 @@ impl EventReader for LedgerStore {
                     .stream_pattern()
                     .is_none_or(|pattern| pattern.matches(&stored.stream_id))
             })
-            .filter(|(_, stored)| stored.event_type == wanted_type)
+            .filter(|(_, stored)| names.contains(&stored.event_type))
             .take(page.limit().into_inner())
             .map(|(position, stored)| {
                 EventDecodeError::at_position(

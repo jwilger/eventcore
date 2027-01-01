@@ -326,9 +326,9 @@ pub trait Projector: Send + 'static {
     /// The event type this projector consumes.
     ///
     /// The runner selects events by this type's
-    /// [`event_type_name`](crate::Event::event_type_name), from every stream,
-    /// and delivers every variant. A projector ignores the ones it has no use
-    /// for.
+    /// [`event_type_name`](crate::Event::event_type_name) and declared previous
+    /// names, from every stream, and delivers every variant. The projector
+    /// ignores those it has no use for.
     type Event;
 
     /// The error [`apply`](Self::apply) returns. Use
@@ -663,11 +663,10 @@ impl EventPage {
 /// ([`prefix`](Self::prefix)), or streams whose ID matches a glob pattern
 /// ([`pattern`](Self::pattern)).
 ///
-/// The event type criterion is always present. A read returns only events
-/// stored under one type name: the one set with
-/// [`with_event_type`](Self::with_event_type), or, when none was set, the
-/// [`event_type_name`](crate::Event::event_type_name) of the type the read
-/// deserializes into. No filter therefore selects events of every type.
+/// The event type criterion is always present. By default a read selects the
+/// current and previous names of the type it deserializes into. An explicit
+/// [`with_event_type`](Self::with_event_type) selects only that one name.
+/// No filter therefore selects events of every type.
 ///
 /// # Examples
 ///
@@ -697,8 +696,7 @@ pub struct EventFilter {
 impl EventFilter {
     /// Creates a filter that selects events from every stream.
     ///
-    /// The read still returns only events stored under one event type name,
-    /// as the type-level documentation explains.
+    /// The read still selects by event type, as the type-level documentation explains.
     pub fn all() -> Self {
         Self {
             stream_prefix: None,
@@ -731,8 +729,8 @@ impl EventFilter {
         }
     }
 
-    /// Selects events stored under `event_type` instead of the name of the
-    /// type being read.
+    /// Selects only `event_type` instead of the current and previous names of
+    /// the type being read.
     ///
     /// The name is compared exactly with the value
     /// [`Event::event_type_name`](crate::Event::event_type_name) returned when
@@ -760,9 +758,23 @@ impl EventFilter {
     /// [`with_event_type`](Self::with_event_type).
     ///
     /// `None` does not mean "every type": a backend then selects the events
-    /// stored under the `event_type_name` of the type it is asked to read.
+    /// stored under the current and previous names of the type it is asked to read.
     pub fn event_type(&self) -> Option<&str> {
         self.event_type.as_deref()
+    }
+
+    /// Routing keys a backend must match before applying the page limit.
+    ///
+    /// An explicit name overrides both [`Event::event_type_name`](crate::Event::event_type_name)
+    /// and [`Event::PREVIOUS_EVENT_TYPE_NAMES`](crate::Event::PREVIOUS_EVENT_TYPE_NAMES).
+    /// Treat the result as a membership test: a repeated name never duplicates a row.
+    pub fn event_type_names<E: crate::Event>(&self) -> Vec<&str> {
+        if let Some(name) = self.event_type() {
+            return vec![name];
+        }
+        let mut names = vec![E::event_type_name()];
+        names.extend_from_slice(E::PREVIOUS_EVENT_TYPE_NAMES);
+        names
     }
 }
 
@@ -839,9 +851,9 @@ pub trait EventReader {
     ///   [`filter.stream_prefix()`](EventFilter::stream_prefix) or matches
     ///   [`filter.stream_pattern()`](EventFilter::stream_pattern), when one of
     ///   them is set;
-    /// - the stored event type name equals
-    ///   [`filter.event_type()`](EventFilter::event_type), or
-    ///   `E::event_type_name()` when that is `None`.
+    /// - the stored event type name is in
+    ///   [`filter.event_type_names::<E>()`](EventFilter::event_type_names).
+    ///   Use one order and one limit across all matching names.
     ///
     /// With a positive limit, an empty vector means no selected event lies
     /// after the lower bound. A limit of zero returns an empty vector.

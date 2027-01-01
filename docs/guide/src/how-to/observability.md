@@ -208,7 +208,10 @@ a timer. It reads the pending events to count them, so a `cap` of a few
 hundred, enough for an alert threshold, keeps it cheap. On the file store,
 load from the `FileCheckpointStore` and read from the `FileEventStore`.
 
-With a positive `cap`, zero means no selected event was visible after the
+This helper selects a single stored name. If your projector accepts
+[previous names](schema-evolution.md#recover-history-written-under-an-earlier-name),
+measure each distinct name, including the current one. With a positive
+`cap`, zero across all names means no selected event was visible after the
 checkpoint. It does not prove every earlier event was applied: an explicit
 skip advances the checkpoint too, and on PostgreSQL an event can commit
 at a lower position because of overlapping writes or clock skew ([#67](https://github.com/jwilger/eventcore/issues/67)).

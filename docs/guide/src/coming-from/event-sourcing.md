@@ -182,7 +182,8 @@ the command.
 
 [`run_projection`] takes leadership for the projector's name, loads its
 checkpoint and reads pages of up to 1,000 events whose stored type name
-matches the projector's `Event::event_type_name()`. Batch mode, the default,
+matches the current or [previous names](../how-to/schema-evolution.md#recover-history-written-under-an-earlier-name)
+of the projector's event type. Batch mode, the default,
 reads until a page comes back empty. There is no high-water mark: sustained
 writes can keep a batch running indefinitely. Continuous mode sleeps after
 each page, empty or not, and polls again.
@@ -342,7 +343,7 @@ order projections deliver.
 EventCore is at version 3.1.
 [Experimental features](../experimental/overview.md) are outside the stable
 API's compatibility promise. The `backend_contract_tests!` macro in
-`eventcore-testing` runs the same 28 tests against all four backends
+`eventcore-testing` runs the same 30 tests against all four backends
 (in-memory, SQLite, PostgreSQL and file), including a test for selected
 payloads that fail to decode. The suite never runs two appends at once, so it
 does not test that a backend's version check is atomic ([#108]).

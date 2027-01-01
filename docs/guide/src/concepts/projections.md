@@ -126,18 +126,18 @@ dependency on `eventcore-types`.
 
 ## Which events a projector receives
 
-The runner selects events by one criterion: the stored event type equals
-`<Projector::Event as Event>::event_type_name()`. Streams play no part, and
+The runner matches the stored type name against `event_type_name()` and
+`PREVIOUS_EVENT_TYPE_NAMES` of `Projector::Event`. Streams play no part, and
 `run_projection` cannot subscribe a projector to a subset of them. A projector
 for `LibraryEvent` receives every `LibraryEvent` from every member and copy
-stream, and no event stored under another name, as
+stream, and no event under an unrelated name, as
 [the example in Events](events.md#how-projections-read-events) shows; one that
 cares about copies only ignores the member events in `apply`. The store
 applies the filter before the page limit, so events of other types do not use
-up the page. Because the stored name is the whole criterion, changing what
-`event_type_name()` returns cuts a projector off from everything stored under
-the old name, a known defect ([#73]) that
-[Events](events.md#how-projections-read-events) explains.
+up the page. All accepted names share that limit and one checkpoint. Keep
+routing keys stable. If a key has already changed, [recover the missing
+history](../how-to/schema-evolution.md#recover-history-written-under-an-earlier-name)
+rather than resuming past it.
 
 ### When an event cannot be decoded
 
@@ -408,7 +408,6 @@ after the append, on its own schedule.
 [#64]: https://github.com/jwilger/eventcore/issues/64
 [#67]: https://github.com/jwilger/eventcore/issues/67
 [#68]: https://github.com/jwilger/eventcore/issues/68
-[#73]: https://github.com/jwilger/eventcore/issues/73
 [#74]: https://github.com/jwilger/eventcore/issues/74
 [#80]: https://github.com/jwilger/eventcore/issues/80
 [#91]: https://github.com/jwilger/eventcore/issues/91

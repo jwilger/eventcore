@@ -60,7 +60,7 @@
 //! | Trait | Behavior checked |
 //! | --- | --- |
 //! | `EventStore` | A stream reads back what was appended, and only that stream's events. An unknown stream reads as empty. An append with a stale expected version on any registered stream, including one that receives no event, fails with `VersionConflict` and writes nothing to any stream. Stored JSON that does not decode into the requested type is an error and not an empty stream. `read_stream_after` leaves out the events up to the given version. A snapshot round-trips, a missing one loads as `None`, and an older snapshot does not replace a newer one. |
-//! | `EventReader` | `read_events` fails rather than omitting a selected row it cannot decode. Events of all streams come back in the order they were appended. `after_position` is exclusive. The limit is honored. Prefix filters match from the start of the stream ID. Glob patterns support `*`, `?` and character classes and are applied before the limit. |
+//! | `EventReader` | `read_events` fails rather than omitting a selected row it cannot decode. Events of all streams come back in the order they were appended. `after_position` is exclusive. Current and previous names share a page limit unless an explicit name overrides them. Prefixes match literally and case-sensitively at the start of the stream ID. Glob patterns support `*`, `?` and character classes and are applied before the limit. |
 //! | `CheckpointStore` | A saved position loads back, a later save replaces it, an unknown name loads as `None`, and names are independent. |
 //! | `ProjectorCoordinator` | Leadership of a name is granted once, refused without waiting while held, independent between names, and available again after the guard is dropped. |
 //!
@@ -1012,7 +1012,7 @@ where
 ///
 /// # What is generated
 ///
-/// The macro expands to `mod <suite>` containing 28 functions marked
+/// The macro expands to `mod <suite>` containing 30 functions marked
 /// `#[tokio::test(flavor = "multi_thread")]`, one per required contract.
 /// Run [`test_positioned_decode_failure`](crate::contract::test_positioned_decode_failure)
 /// separately for readers that support per-row errors. A generated test is named after the
@@ -1063,7 +1063,8 @@ macro_rules! backend_contract_tests {
                 test_coordination_leadership_released_on_guard_drop,
                 test_coordination_second_instance_blocked,
                 test_current_read_only_participant_allows_write,
-                test_event_ordering_across_streams, test_missing_stream_reads,
+                test_event_ordering_across_streams, test_event_type_aliases,
+                test_literal_stream_prefix, test_missing_stream_reads,
                 test_position_based_resumption,
                 test_read_only_participant_conflict_preserves_atomicity,
                 test_read_stream_after_excludes_reconstructed_events,
@@ -1127,6 +1128,20 @@ macro_rules! backend_contract_tests {
                 test_read_stream_errors_on_type_mismatch($make_store)
                     .await
                     .expect("event store contract failed");
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn event_type_aliases_contract() {
+                test_event_type_aliases($make_store)
+                    .await
+                    .expect("event reader contract failed");
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn literal_stream_prefix_contract() {
+                test_literal_stream_prefix($make_store)
+                    .await
+                    .expect("event reader contract failed");
             }
 
             #[tokio::test(flavor = "multi_thread")]
@@ -1276,6 +1291,151 @@ macro_rules! backend_contract_tests {
 
 pub use backend_contract_tests;
 
+/// Checks that previous and current routing names share one ordered cursor.
+pub async fn test_event_type_aliases<F, S>(make_store: F) -> ContractTestResult
+where
+    F: Fn() -> S,
+    S: EventStore + EventReader,
+{
+    const SCENARIO: &str = "event_type_aliases";
+    #[derive(Clone, Serialize, Deserialize)]
+    struct Current(ContractTestEvent);
+
+    impl Event for Current {
+        fn stream_id(&self) -> &StreamId {
+            self.0.stream_id()
+        }
+        fn event_type_name() -> &'static str {
+            "Current"
+        }
+        const PREVIOUS_EVENT_TYPE_NAMES: &'static [&'static str] =
+            &["Older", "ContractTestEvent", "Current", "ContractTestEvent"];
+    }
+
+    // Given compatible JSON under an unrelated name, then old, current and old names
+    let store = make_store();
+    let stream = contract_stream_id(SCENARIO, "mixed")?;
+    let writes = register_contract_stream(
+        SCENARIO,
+        StreamWrites::new(),
+        &stream,
+        StreamVersion::new(0),
+    )?;
+    let writes = builder_step(
+        SCENARIO,
+        "unrelated",
+        writes.append(MismatchedEvent {
+            stream_id: stream.clone(),
+            extra_field: String::new(),
+        }),
+    )?;
+    let writes = append_contract_event(SCENARIO, writes, &stream)?;
+    let writes = builder_step(
+        SCENARIO,
+        "current",
+        writes.append(Current(ContractTestEvent::new(stream.clone()))),
+    )?;
+    let writes = append_contract_event(SCENARIO, writes, &stream)?;
+    let _ = store
+        .append_events(writes)
+        .await
+        .map_err(|e| ContractTestFailure::store_error(SCENARIO, "append_events", e))?;
+    let failed = || {
+        ContractTestFailure::assertion(
+            SCENARIO,
+            "routing keys did not share a single ordered page and cursor",
+        )
+    };
+    let page = EventPage::first(BatchSize::new(2));
+
+    // When reading two selected rows, then resuming from the second
+    let first = store
+        .read_events::<Current>(EventFilter::all(), page)
+        .await
+        .map_err(|_| failed())?;
+    let [(_, a), (_, b)] = first.as_slice() else {
+        return Err(failed());
+    };
+    let rest = store
+        .read_events::<Current>(EventFilter::all(), EventPage::after(*b, BatchSize::new(2)))
+        .await
+        .map_err(|_| failed())?;
+    let [(_, c)] = rest.as_slice() else {
+        return Err(failed());
+    };
+
+    // Then explicit names still select just one key, and unrelated JSON never matched
+    let old = store
+        .read_events::<Current>(
+            EventFilter::all().with_event_type("ContractTestEvent".into()),
+            page,
+        )
+        .await
+        .map_err(|_| failed())?;
+    let current = store
+        .read_events::<Current>(EventFilter::all().with_event_type("Current".into()), page)
+        .await
+        .map_err(|_| failed())?;
+    let [(_, first_old), (_, last_old)] = old.as_slice() else {
+        return Err(failed());
+    };
+    let [(_, only_current)] = current.as_slice() else {
+        return Err(failed());
+    };
+    if [a, b, c] != [first_old, only_current, last_old] {
+        return Err(failed());
+    }
+    if ![a, b, c].is_sorted_by(|left, right| left.cmp(right).is_lt()) {
+        return Err(failed());
+    }
+    Ok(())
+}
+
+/// Checks case-sensitive literal prefix matching before the page limit.
+pub async fn test_literal_stream_prefix<F, S>(make_store: F) -> ContractTestResult
+where
+    F: Fn() -> S,
+    S: EventStore + EventReader,
+{
+    const SCENARIO: &str = "literal_stream_prefix";
+    let store = make_store();
+    // Given near misses for each wildcard and case, before the only match
+    for id in ["copyX%1", "copy_abc1", "Copy_%1", "copy_%1"] {
+        let stream = StreamId::try_new(id)
+            .map_err(|_| ContractTestFailure::assertion(SCENARIO, "invalid stream"))?;
+        let writes = register_contract_stream(
+            SCENARIO,
+            StreamWrites::new(),
+            &stream,
+            StreamVersion::new(0),
+        )?;
+        let _ = store
+            .append_events(append_contract_event(SCENARIO, writes, &stream)?)
+            .await
+            .map_err(|e| ContractTestFailure::store_error(SCENARIO, "append_events", e))?;
+    }
+    // When reading a single event with a prefix containing both SQL wildcards
+    let prefix = StreamPrefix::try_new("copy_%")
+        .map_err(|_| ContractTestFailure::assertion(SCENARIO, "invalid prefix"))?;
+    let events = store
+        .read_events::<ContractTestEvent>(
+            EventFilter::prefix(prefix),
+            EventPage::first(BatchSize::new(1)),
+        )
+        .await
+        .map_err(|_| ContractTestFailure::assertion(SCENARIO, "prefix read failed"))?;
+    // Then only the literal, case-sensitive match takes the first slot
+    if let [(event, _)] = events.as_slice()
+        && event.stream_id().as_ref() == "copy_%1"
+    {
+        return Ok(());
+    }
+    Err(ContractTestFailure::assertion(
+        SCENARIO,
+        format!("expected copy_%1 alone, got {events:?}"),
+    ))
+}
+
 /// Checks that a page of incompatible selected events is not reported as empty.
 pub async fn test_selected_decode_failure<F, S>(make_store: F) -> ContractTestResult
 where
@@ -1313,7 +1473,7 @@ where
     Ok(())
 }
 
-/// Checks that a selected decoding error keeps its position and both neighbors.
+/// Checks that a decoding error keeps its historical name, position and both neighbors.
 ///
 /// Run this in addition to [`backend_contract_tests!`] when the backend supports
 /// per-row decisions. The default [`EventReader::read_event_results`] can only
@@ -1334,11 +1494,12 @@ where
             &self.stream_id
         }
         fn event_type_name() -> &'static str {
-            ContractTestEvent::event_type_name()
+            "RevisedEvent"
         }
+        const PREVIOUS_EVENT_TYPE_NAMES: &'static [&'static str] = &["ContractTestEvent"];
     }
 
-    // Given three rows with the same routing key, only the middle one old
+    // Given two current rows surrounding a historical one without a revision
     let store = make_store();
     let stream = contract_stream_id(SCENARIO, "mixed")?;
     let event = |revision| RevisedEvent {
@@ -1359,14 +1520,21 @@ where
         .await
         .map_err(|error| ContractTestFailure::store_error(SCENARIO, "append_events", error))?;
     let page = EventPage::first(BatchSize::new(3));
-    let original = store
-        .read_events::<ContractTestEvent>(EventFilter::all(), page)
-        .await
-        .map_err(|_| {
-            ContractTestFailure::assertion(SCENARIO, "failed to read original positions")
-        })?;
+    let originals = |name: &str| {
+        store.read_events::<ContractTestEvent>(
+            EventFilter::all().with_event_type(name.to_owned()),
+            page,
+        )
+    };
+    let failed = || ContractTestFailure::assertion(SCENARIO, "failed to read original positions");
+    let current = originals("RevisedEvent").await.map_err(|_| failed())?;
+    let historical = originals("ContractTestEvent").await.map_err(|_| failed())?;
+    let ([(_, before), (_, after)], [(_, middle)]) = (current.as_slice(), historical.as_slice())
+    else {
+        return Err(failed());
+    };
 
-    // When the revised decoder requires a field the old row lacks
+    // When reading through the alias with a decoder that requires revision
     let rows = store
         .read_event_results::<RevisedEvent>(EventFilter::all(), page)
         .await
@@ -1381,12 +1549,9 @@ where
     if let [Ok((first, a)), Err(error), Ok((last, c))] = rows.as_slice()
         && [first.revision, last.revision] == [1, 3]
         && error.stream_id == stream
-        && error.event_type == RevisedEvent::event_type_name()
+        && error.event_type == ContractTestEvent::event_type_name()
         && !error.detail.is_empty()
-        && original
-            .iter()
-            .map(|(_, position)| *position)
-            .eq([*a, error.position, *c])
+        && [a, &error.position, c] == [before, middle, after]
     {
         return Ok(());
     }
@@ -1716,9 +1881,7 @@ where
 /// With events on `account-123-…`, `my-account-456-…` and `order-789-…`, the
 /// prefix `account-` must return the first stream's event alone.
 ///
-/// The test does not cover the characters `_` and `%` or letter case, which
-/// the SQL backends mishandle
-/// ([#104](https://github.com/jwilger/eventcore/issues/104)).
+/// [`test_literal_stream_prefix`] covers `_`, `%` and letter case.
 pub async fn test_stream_prefix_requires_prefix_match<F, S>(make_store: F) -> ContractTestResult
 where
     F: Fn() -> S + Send + Sync + Clone + 'static,

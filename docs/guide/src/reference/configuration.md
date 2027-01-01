@@ -88,7 +88,7 @@ None of these can be configured.
 | Fixed value | Setting |
 | --- | --- |
 | Page size | 1,000 events |
-| Event filter | Events whose type name is the projector's `Event::event_type_name()` |
+| Event filter | Events matching `Event::event_type_name()` or any of `Event::PREVIOUS_EVENT_TYPE_NAMES` (empty by default) |
 | Checkpoint save failure | Retry the same position without reapplying or moving on. Exhaustion returns `ProjectionError::Failed` |
 | Checkpoint reset | No API ([#74](https://github.com/jwilger/eventcore/issues/74)) |
 
@@ -125,7 +125,7 @@ equals `"a"` and a whitespace-only string is rejected as empty.
 | Type | Constructor | Valid values | Re-exported by `eventcore` |
 | --- | --- | --- | --- |
 | `StreamId` | `try_new` | Not empty, at most 255 characters, none of `*`, `?`, `[`, `]` | Yes |
-| `StreamPrefix` | `try_new` | Same as `StreamId`. `_` and `%` are allowed, and `EventFilter::prefix` on PostgreSQL and SQLite matches them as SQL wildcards ([#104](https://github.com/jwilger/eventcore/issues/104)) | No |
+| `StreamPrefix` | `try_new` | Same as `StreamId`. `EventFilter::prefix` matches literally and case-sensitively, including `_` and `%` | No |
 | `StreamPattern` | `try_new` | Not empty, at most 255 characters, a valid glob pattern | No |
 | `CommandStateSnapshotId` | `try_new` | Not empty, at most 255 characters | Yes |
 | `ProjectorName`, `DeliverySourceId`, `ProjectionSelectionId`, `EventTypeName` | `try_new` | Not empty. No length limit | By `eventcore_postgres::projections` |

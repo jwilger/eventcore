@@ -219,9 +219,9 @@ impl ProjectionSource for PostgresProjectionSource {
     ///
     /// An event is selected when its type name is one of the selection's event
     /// types and its stream passes the selection's filter. A prefix is compared
-    /// literally and case-sensitively, unlike the `LIKE` match of
-    /// [`EventReader::read_events`](eventcore_types::EventReader::read_events)
-    /// ([#104](https://github.com/jwilger/eventcore/issues/104)); a pattern is translated to an anchored regular
+    /// literally and case-sensitively, as in
+    /// [`EventReader::read_events`](eventcore_types::EventReader::read_events);
+    /// a pattern is translated to an anchored regular
     /// expression. The limit counts selected events, so an empty result means
     /// no selected event remains in the range. Payload and metadata are
     /// returned as the stored JSON text, undecoded.

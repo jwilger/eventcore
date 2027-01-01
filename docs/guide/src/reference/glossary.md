@@ -163,8 +163,8 @@ appends to; "the store" for short. See
 [Choose a backend](../how-to/choose-a-backend.md).
 
 **Event type name.** The string returned by `Event::event_type_name()`, stored
-with every event of that Rust type. `run_projection` uses it to select the
-events a projector receives, and a command's read ignores it. See
+with every event of that Rust type. `run_projection` selects it and any
+names in `Event::PREVIOUS_EVENT_TYPE_NAMES`. A command's read ignores it. See
 [Events](../concepts/events.md#how-projections-read-events).
 
 **Eventual consistency.** The property of a read model that it will reflect

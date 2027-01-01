@@ -984,12 +984,11 @@ impl EventReader for PostgresEventStore {
     ///
     /// The page starts after [`EventPage::after_position`], or at the first
     /// event when that is `None`. Events are selected in SQL by event type
-    /// name (the one set on the filter, or `E::event_type_name()` when the
-    /// filter sets none) and by stream, and the page limit counts selected
-    /// rows.
+    /// name (an explicit filter or the current and previous names of `E`)
+    /// and by stream, and the page limit counts selected rows.
     ///
-    /// A stream prefix is matched with SQL `LIKE`, so `_` and `%` in the prefix
-    /// are wildcards ([#104](https://github.com/jwilger/eventcore/issues/104)). A stream pattern is translated to an
+    /// A stream prefix is literal and case-sensitive, including `_` and `%`.
+    /// A stream pattern is translated to an
     /// anchored regular expression, in which `*` also matches `/`.
     ///
     /// # Errors
@@ -1018,10 +1017,7 @@ impl EventReader for PostgresEventStore {
         let after_event_id: Option<Uuid> = page.after_position().map(|p| p.into_inner());
         let limit: i64 = page.limit().into_inner() as i64;
 
-        // Filter by event_type in SQL so non-matching types don't consume
-        // batch slots (fixes issue #372). Use explicit filter if set,
-        // otherwise derive from E::event_type_name().
-        let type_filter = filter.event_type().unwrap_or_else(|| E::event_type_name());
+        let names = filter.event_type_names::<E>();
 
         // Glob pattern pushdown translates the pattern to an anchored POSIX
         // regex matched with the `~` operator (ADR-0047). The translation
@@ -1035,9 +1031,9 @@ impl EventReader for PostgresEventStore {
         // cursor, and the event_type predicate compose without a combinatorial
         // explosion of hand-written query strings.
         let mut builder = QueryBuilder::<Postgres>::new(
-            "SELECT event_id, event_data, stream_id FROM eventcore_events WHERE event_type = ",
+            "SELECT event_id, event_data, stream_id, event_type FROM eventcore_events WHERE event_type = ANY(",
         );
-        let _ = builder.push_bind(type_filter);
+        let _ = builder.push_bind(names).push(")");
 
         if let Some(after_id) = after_event_id {
             let _ = builder.push(" AND event_id > ").push_bind(after_id);
@@ -1045,9 +1041,9 @@ impl EventReader for PostgresEventStore {
 
         if let Some(prefix) = filter.stream_prefix() {
             let _ = builder
-                .push(" AND stream_id LIKE ")
-                .push_bind(prefix.as_ref().to_string())
-                .push(" || '%'");
+                .push(" AND starts_with(stream_id, ")
+                .push_bind(prefix.as_ref())
+                .push(")");
         } else if let Some(regex) = pattern_regex {
             let _ = builder.push(" AND stream_id ~ ").push_bind(regex);
         }
@@ -1071,7 +1067,7 @@ impl EventReader for PostgresEventStore {
                 EventDecodeError::at_position(
                     StreamPosition::new(event_id),
                     stream_id,
-                    type_filter,
+                    row.try_get("event_type").map_err(read_error)?,
                     serde_json::from_str(event_data.0.get()),
                 )
             })

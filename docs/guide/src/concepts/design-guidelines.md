@@ -297,7 +297,7 @@ first deployment.
 | Name | Where it is used | If you change it |
 | --- | --- | --- |
 | Stream ID | The key of a stream. | You are addressing a different, empty stream. |
-| [`Event::event_type_name()`] | Stored with every event; `run_projection` selects events by it. | Projectors stop receiving events stored under the old name, without an error ([#73]). |
+| [`Event::event_type_name()`] | Stored with every event; `run_projection` selects events by it. | Projectors silently miss earlier names unless you [declare them and rebuild](../how-to/schema-evolution.md#recover-history-written-under-an-earlier-name). |
 | Variant and field names | Inside every stored payload. | Old events fail to deserialize, unless a serde attribute keeps the old name. |
 | [`Projector::name()`] | Key of the checkpoint and of the leadership lock. | The projector starts again from the first event. |
 | [`command_state_snapshot_id`] | Key of a command's snapshot. | The command replays in full and stores a new snapshot. The hazard is keeping it when the state's shape changes; see [Command-state snapshots](snapshots.md). |
@@ -313,5 +313,4 @@ moves.
 [`command_state_snapshot_id`]: https://docs.rs/eventcore/latest/eventcore/trait.CommandLogic.html#method.command_state_snapshot_id
 [#58]: https://github.com/jwilger/eventcore/issues/58
 [#72]: https://github.com/jwilger/eventcore/issues/72
-[#73]: https://github.com/jwilger/eventcore/issues/73
 [#101]: https://github.com/jwilger/eventcore/issues/101

@@ -35,7 +35,8 @@ type name they were stored under; one that fails ends the command with
 `EventStoreError::DeserializationFailed`, and every later command on that
 stream fails the same way until the code is fixed.
 
-`run_projection` selects only events stored under the projector's type name.
+`run_projection` selects events stored under the current or declared previous
+names of the projector's event type.
 If one fails to decode, the default `Projector::on_decode_error` stops the
 run with `ProjectionError::Failed` before saving that position. A projector
 can [skip the event](projections-in-production.md#when-the-event-cannot-be-decoded),
@@ -54,7 +55,7 @@ policy.
 | Remove a field | Ignore the old key unless unknown fields are denied | Same as commands |
 | Change a field's type | Fail unless the old JSON still fits | Stop unless the old JSON still fits |
 | Change what a field means | Read old events with the new meaning | Read old events with the new meaning |
-| Change `event_type_name` | Read old events as before | Receive none of the old events |
+| Change `event_type_name` without declaring previous names | Read old events as before | Silently miss events under the previous names |
 
 ## Make an additive change
 
@@ -118,12 +119,32 @@ writing. `#[serde(alias = "...")]` on a field accepts the old key when reading
 while new events are written under the new one. After an alias the store
 holds both keys, so the alias stays for as long as the old events do.
 
-`event_type_name` needs the same care. Projections select events by it, so
-changing the string cuts every projection over that type off from the events
-stored before the change, with no error, a known defect
-([#73](https://github.com/jwilger/eventcore/issues/73)). Choose the name
-once, keep it when the type moves or is renamed, and never give two event
-types the same name.
+`event_type_name` is a routing key, separate from the JSON. Choose it once,
+never change it after writing events, and never reuse it for another type.
+Renaming the Rust type or moving it to another module is safe if you keep
+returning the same string.
+
+## Recover history written under an earlier name
+
+Suppose a release already changed `LibraryEvent` to `CatalogEvent`. Commands
+still read the old events, but a rebuilt projector misses them without an
+error. Declare the old name in the current `impl Event`:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/schema_evolution.rs:previous_names}}
+```
+
+New events use only `CatalogEvent`. `run_projection` reads both names in
+one ordered history. Keep the old name and a decoder for its JSON as long as
+those events exist. A direct read with `with_event_type` selects exactly the
+specified name instead, which is useful for checking the old records.
+
+[Rebuild the read model](projections-in-production.md#rebuild-a-read-model)
+if a checkpoint could have passed a missed event. Adding a name does not
+rewind it. For [transactional PostgreSQL projections](postgres-transactional-projections.md),
+list both names explicitly in the selection and use a new selection identity
+when rebuilding. Custom backends must [match all the names](custom-backend.md)
+before limiting a page.
 
 ## Make an incompatible change
 

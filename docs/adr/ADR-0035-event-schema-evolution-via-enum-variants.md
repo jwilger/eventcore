@@ -19,9 +19,16 @@ JSON key:
 { "MoneyDeposited": { "account_id": "acct-123", "amount": 100 } }
 ```
 
-Deserialization is driven entirely by the JSON structure — the
-`event_type` column stored alongside event data is informational
-metadata, not used for routing.
+Deserialization is driven by the JSON structure. Commands ignore the stored
+`event_type` when reading a stream, but projections use it as a **routing
+key** before decoding. `Event::event_type_name()` must never change once
+events are stored, even when the Rust type moves or is renamed.
+
+If the name has already changed, declare the earlier keys through
+`Event::PREVIOUS_EVENT_TYPE_NAMES` and rebuild affected read models.
+`run_projection` selects the current and previous keys in one history;
+transactional PostgreSQL projections require all keys explicitly in their
+selection. Neither mechanism changes payloads or rewinds a checkpoint.
 
 ### Additive Changes
 
@@ -114,6 +121,6 @@ was considered and rejected:
 - Transforms historical events, violating immutability
 - Version metadata would need to be stored alongside events, changing
   the storage schema across all backends
-- The `event_type` column currently uses `std::any::type_name` which
-  is not stable — upcasting would depend on stable type identification
+- The stored routing key identifies the entire event enum, not the
+  variant or schema version an upcaster would need
 - Enum variants achieve the same result with zero infrastructure

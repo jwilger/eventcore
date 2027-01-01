@@ -652,11 +652,8 @@ pub struct StreamId(String);
 /// with `member-`. `StreamPrefix::try_new` applies the rules of [`StreamId`].
 /// For wildcard matching use [`StreamPattern`].
 ///
-/// The comparison is meant to be an exact, case-sensitive "starts with". The
-/// in-memory and filesystem backends implement it that way. The SQLite and
-/// PostgreSQL backends pass the prefix to `LIKE` unescaped, so `_` and `%` in
-/// a prefix act as wildcards there, and SQLite also ignores ASCII case
-/// ([#104](https://github.com/jwilger/eventcore/issues/104)).
+/// All shipped backends compare case-sensitively from the start of the ID.
+/// `_` and `%` are literal characters, including on SQLite and PostgreSQL.
 ///
 /// # Examples
 ///

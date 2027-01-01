@@ -346,16 +346,24 @@ pub trait Event: Clone + Send + Serialize + DeserializeOwned + 'static {
     /// and no others. Commands do not consult the name when they read a
     /// stream.
     ///
-    /// Treat the name as part of the storage format. If a later version of
-    /// the program returns a different string, commands keep working and every
-    /// projector for the type stops receiving the events stored under the old
-    /// name, with no error
-    /// ([#73](https://github.com/jwilger/eventcore/issues/73)). Return a fixed
-    /// literal that does not depend on the module path, and keep returning it
-    /// if the Rust type is renamed.
+    /// This is a persistent routing key. Return a fixed literal independent of
+    /// the module path and never change it after writing events, even when
+    /// renaming the Rust type. If the key has already changed, declare the old
+    /// names in [`PREVIOUS_EVENT_TYPE_NAMES`](Self::PREVIOUS_EVENT_TYPE_NAMES)
+    /// or projections silently miss those events.
     fn event_type_name() -> &'static str
     where
         Self: Sized;
+
+    /// Earlier routing keys accepted for projection reads, never for writes.
+    ///
+    /// List only historical names whose payloads this type can decode. Shipped
+    /// [`EventReader`](crate::EventReader) implementations select these names
+    /// together with the current name unless given an explicit type filter.
+    /// Rebuild any model that may have passed omitted events: adding names
+    /// does not rewind a checkpoint. PostgreSQL transactional projections
+    /// instead require every accepted name in their explicit selection.
+    const PREVIOUS_EVENT_TYPE_NAMES: &'static [&'static str] = &[];
 }
 
 /// The decision a command makes: how to fold events into state, and which

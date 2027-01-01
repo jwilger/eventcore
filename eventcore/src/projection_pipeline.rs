@@ -178,8 +178,8 @@ where
                 ctx,
                 consecutive_failures,
             } => {
-                let filter = EventFilter::all()
-                    .with_event_type(<P::Event as Event>::event_type_name().to_string());
+                // Let the reader select all routing keys for P::Event in one page.
+                let filter = EventFilter::all();
                 let page = match last_checkpoint {
                     Some(position) => EventPage::after(position, BatchSize::new(1000)),
                     None => EventPage::first(BatchSize::new(1000)),

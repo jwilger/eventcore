@@ -269,7 +269,11 @@ reading through a type that
 [accepts any JSON](observability.md#measure-projection-lag) so the count
 includes events the projector cannot decode. (On PostgreSQL and SQLite,
 `SELECT count(*) FROM eventcore_events WHERE event_type = 'LibraryEvent'`
-gives the same number.) The rebuild is complete when the two counts agree:
+gives the same number.) This example uses one routing key. If the event type
+has [previous names](schema-evolution.md#recover-history-written-under-an-earlier-name),
+include each distinct name once in both counts of stored events, for example
+with `WHERE event_type IN ('LibraryEvent', 'CatalogEvent')`. The rebuild is
+complete when the stored and applied counts agree:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_howto/projections.rs:stored_events}}

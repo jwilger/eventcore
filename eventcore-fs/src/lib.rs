@@ -799,8 +799,8 @@ impl EventReader for FileEventStore {
     /// The page starts after [`EventPage::after_position`], or at the first
     /// event when that is `None`. Events are selected by stream prefix (a
     /// plain, case-sensitive string prefix), by stream pattern, and by event
-    /// type name: the one set on the filter, or `E::event_type_name()` when the
-    /// filter sets none. The page limit counts selected events.
+    /// type name: the explicit filter or the current and previous names of `E`.
+    /// The page limit counts selected events.
     ///
     /// # Errors
     ///
@@ -836,7 +836,7 @@ impl EventReader for FileEventStore {
         let limit = page.limit().into_inner();
         let prefix = filter.stream_prefix();
         let pattern = filter.stream_pattern();
-        let explicit_type = filter.event_type();
+        let names = filter.event_type_names::<E>();
 
         // Pagination walks local-ingestion order (ADR-0043(c)): events are
         // delivered in the order this replica became aware of them, and the
@@ -861,10 +861,7 @@ impl EventReader for FileEventStore {
                 None => true,
                 Some(pattern) => pattern.matches(&indexed.stream_id),
             })
-            .filter(|(_, indexed)| {
-                let wanted = explicit_type.unwrap_or_else(|| E::event_type_name());
-                indexed.event_type == wanted
-            })
+            .filter(|(_, indexed)| names.contains(&indexed.event_type.as_str()))
             .take(limit)
             .map(|(position, indexed)| {
                 EventDecodeError::at_position(

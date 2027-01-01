@@ -199,8 +199,10 @@ readable.
 A [`ProjectionSelection`][selection] tells the source which events to deliver.
 It has an identifier, a stream filter (`All`, a `Prefix` or a glob `Pattern`)
 and a non-empty list of event type names without duplicates, the values your
-events return from `Event::event_type_name`. A prefix is compared literally
-here, unlike in `read_events` and `read_event_results` ([#104]).
+events return from `Event::event_type_name`. List any previous names
+explicitly: this selection does not consult `Event::PREVIOUS_EVENT_TYPE_NAMES`.
+A prefix is literal and case-sensitive, just as in `read_events` and
+`read_event_results`.
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_backends/postgres_projections.rs:selection}}
@@ -454,4 +456,3 @@ configuration and `ProjectionRetryPolicy::new` return
 [#64]: https://github.com/jwilger/eventcore/issues/64
 [#85]: https://github.com/jwilger/eventcore/issues/85
 [#87]: https://github.com/jwilger/eventcore/issues/87
-[#104]: https://github.com/jwilger/eventcore/issues/104

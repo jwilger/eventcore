@@ -121,23 +121,19 @@ or the backend you deploy.
 
 A [projector](projections.md) also names one event type, but the selection
 works the other way round. The runner asks the store for events from all
-streams whose stored event type equals the projector's `event_type_name()`,
-and decodes only those:
+streams whose stored name matches the projector's `event_type_name()` or
+one of its `PREVIOUS_EVENT_TYPE_NAMES`, and decodes only those:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_concepts/events.rs:projector_selects_by_type}}
 ```
 
-In `run_projection` this is the only use of the event type name, and it is
-why the name must be stable. The name is written with every event at append
-time. If you later change what `event_type_name()` returns, commands continue
-to work, since they do not consult it, but every projector for that type stops
-receiving the events stored under the old name. Nothing reports it: no error,
-no log line, a read model that quietly stops at the rename. EventCore has no
-alias for an old name and no check that a name is still in use, a known defect
-([#73]). Choose a name that does not depend on the module path
-or on anything else you might refactor, treat it as part of your storage
-format, and if you must rename the Rust type, keep returning the old string.
+The name is a persistent routing key. Never change it after writing events,
+even if you rename the Rust type. Choose a literal independent of the module
+path. If a past release changed the name, commands can still work while a
+rebuilt projection silently misses older events. [Declare the old names and
+rebuild](../how-to/schema-evolution.md#recover-history-written-under-an-earlier-name)
+so the projector reads the full history.
 
 A matching name with an incompatible payload is different: the row is
 selected, but decoding fails. All four shipped stores deserialize JSON for
@@ -207,5 +203,4 @@ lists which changes are compatible and gives the procedure for the ones that
 are not.
 
 [#62]: https://github.com/jwilger/eventcore/issues/62
-[#73]: https://github.com/jwilger/eventcore/issues/73
 [#101]: https://github.com/jwilger/eventcore/issues/101

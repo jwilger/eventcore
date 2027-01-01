@@ -178,16 +178,19 @@ snapshot with an older one.
 Both `EventReader` methods select the same page from all streams in
 ascending position order. From the
 [`EventPage`][event-page], honor `after_position()` as an exclusive lower
-bound and `limit()` as the maximum number of events. `run_projection` always
-asks for pages of 1,000 and always sets the event type filter.
+bound and `limit()` as the maximum number of events. `run_projection` asks
+for pages of 1,000 with `EventFilter::all()`. It leaves `event_type()` unset
+so the reader selects the routing keys declared by the projector's event type.
 
-From the [`EventFilter`][event-filter], honor three optional criteria:
-`stream_prefix()`, `stream_pattern()` (a glob with `*`, `?` and character
-classes, whose type has a `matches` method) and `event_type()`, the stored
-type name to return. When it is absent, return `E::event_type_name()`.
-Compare the prefix literally. The shipped SQLite and PostgreSQL stores pass
-it to `LIKE` unescaped, so `_` and `%` act as wildcards there and SQLite
-also ignores ASCII case, a known defect ([#104]).
+Honor the [`EventFilter`][event-filter]'s `stream_prefix()` or
+`stream_pattern()` when present. Compare a prefix literally and
+case-sensitively, including `_` and `%`. A pattern is a glob with `*`, `?`
+and character classes; its type has a `matches` method.
+
+Use `filter.event_type_names::<E>()` for the routing keys. It returns the
+explicit override alone or, by default, the current and previous names of
+`E`. Test membership, not multiplicity: even if a name is repeated, return
+each matching row once. Use one order, cursor and limit across all names.
 
 Filter before applying the limit. A row stored under another type name does
 not take a slot. A selected row that fails to decode **does** take a slot:
@@ -265,7 +268,7 @@ there.
 {{#include ../../../../eventcore-examples/tests/guide_backends/custom_backend.rs:contract_suite}}
 ```
 
-[`backend_contract_tests!`][contract-suite] expands to 28 Tokio tests on a
+[`backend_contract_tests!`][contract-suite] expands to 30 Tokio tests on a
 multi-threaded runtime, and later releases may add more. Each test calls a
 factory and expects a store to itself, so a durable backend's factory must
 return a store on fresh storage, such as a new temporary directory or a
@@ -295,7 +298,7 @@ The suite never runs two appends at the same time, a known defect ([#108]).
 Its test named `concurrent_version_conflicts` appends twice in sequence, the
 second time with a stale expected version. A store that checks the version
 and then writes without any lock, the mistake obligation 3 describes, passes
-all 28 tests. Write a racing test of your own and run it against the real
+all 30 tests. Write a racing test of your own and run it against the real
 storage:
 
 ```rust,ignore
@@ -342,7 +345,6 @@ Last, run your application's commands and a projection on the store through
 [#77]: https://github.com/jwilger/eventcore/issues/77
 [#88]: https://github.com/jwilger/eventcore/issues/88
 [#95]: https://github.com/jwilger/eventcore/issues/95
-[#104]: https://github.com/jwilger/eventcore/issues/104
 [#105]: https://github.com/jwilger/eventcore/issues/105
 [#107]: https://github.com/jwilger/eventcore/issues/107
 [#108]: https://github.com/jwilger/eventcore/issues/108

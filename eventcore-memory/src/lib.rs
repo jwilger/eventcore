@@ -449,7 +449,7 @@ impl EventReader for InMemoryEventStore {
     ///
     /// Events are selected by stream prefix (a plain, case-sensitive string
     /// prefix), by stream pattern, and by event type name: the one set on the
-    /// filter, or `E::event_type_name()` when the filter sets none. The page
+    /// filter, or the current and previous names of `E` by default. The page
     /// limit counts selected events.
     ///
     /// # Errors
@@ -483,6 +483,7 @@ impl EventReader for InMemoryEventStore {
 
         let after_event_id = page.after_position().map(|p| p.into_inner());
 
+        let names = filter.event_type_names::<E>();
         data.global_log
             .iter()
             .filter(|entry| {
@@ -507,13 +508,7 @@ impl EventReader for InMemoryEventStore {
                     Some(pattern) => pattern.matches(&entry.stream_id),
                 }
             })
-            .filter(|entry| {
-                // Filter by event_type BEFORE take() so non-matching types
-                // don't consume batch slots (fixes issue #372).
-                // Use explicit filter if set, otherwise derive from E::event_type_name().
-                let type_filter = filter.event_type().unwrap_or_else(|| E::event_type_name());
-                entry.event_type == type_filter
-            })
+            .filter(|entry| names.contains(&entry.event_type.as_str()))
             .take(page.limit().into_inner())
             .map(|entry| {
                 EventDecodeError::at_position(

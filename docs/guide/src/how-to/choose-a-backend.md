@@ -121,14 +121,15 @@ in-memory store describes a retry your durable store does not perform;
 [Commands that emit nothing](../concepts/command-execution.md#commands-that-emit-nothing)
 has the full account.
 
-Two more defects divide the stores differently. The in-memory and file
+One more defect divides the stores differently. The in-memory and file
 stores build a whole stream in memory before `read_stream` returns, where
 SQLite and PostgreSQL yield events as the command folds them ([#107]), so on
 those two a command's memory grows with the length of the streams it reads.
-And SQLite and PostgreSQL treat a stream-prefix filter given to either
-`EventReader` method (`read_events` or `read_event_results`) as a SQL `LIKE`
-pattern, in which `_` and `%` are wildcards and SQLite ignores ASCII case
-([#104]). `run_projection` never filters by prefix.
+
+**Upgrading from 3.1.0:** SQL readers now match prefixes literally and
+case-sensitively. If a model built by a direct `EventReader` caller could
+include unwanted streams because `_` or `%` acted as wildcards, or SQLite
+ignored ASCII case, rebuild it. `run_projection` never filters by prefix.
 
 The suite also does not test durability across a restart or leadership across
 processes; the table at the top of this guide records those differences.
@@ -149,5 +150,4 @@ shows how to build your own and hold it to the same suite.
 [#79]: https://github.com/jwilger/eventcore/issues/79
 [#89]: https://github.com/jwilger/eventcore/issues/89
 [#101]: https://github.com/jwilger/eventcore/issues/101
-[#104]: https://github.com/jwilger/eventcore/issues/104
 [#107]: https://github.com/jwilger/eventcore/issues/107
