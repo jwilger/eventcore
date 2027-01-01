@@ -113,6 +113,13 @@ A resolution header also names the fork it settles in `resolves`. Each
 following line is one event. The store computes stream order and versions
 from the graph of parents when it opens.
 
+New transactions preserve JSON integers such as `u128::MAX` without first
+converting them to floating point. This also applies to resolution events.
+Version 3.1.0 could round integers outside the `i64` and `u64` ranges before
+writing the file. Reopening cannot recover digits already lost. If you stored
+such numbers, compare them with an independent source before relying on
+replayed state. Do not edit the transaction files in place.
+
 A transaction file is never modified after the rename. New headers carry a
 SHA-256 hash of the event lines, and a file whose events no longer match it
 is left out and listed by `integrity_failures()`. The hash does not cover the
@@ -490,11 +497,13 @@ same histories. A fork that used to look settled may therefore reappear.
 
 The index is built by reading every file in `events/` at open and lives in
 memory, so startup time and memory grow with the total number of events, and
-the repository grows by a file per transaction. `read_stream` also decodes a
-whole stream before it returns the first event, a known defect
-([#107](https://github.com/jwilger/eventcore/issues/107)). For reads and
-appends the store suits histories in the thousands or tens of thousands of
-commands.
+the repository grows by a file per transaction. For reads and appends the
+store suits histories in the thousands or tens of thousands of commands.
+
+`read_stream` and `read_stream_after` do not make a second copy of that
+history. Each read stops at the end of the stream as it stood when the read
+opened, excluding later appends. The store decodes one event at a time as
+you poll, outside the index lock.
 
 The store indexes forks, missing parents and replica warnings at open and
 updates the index on local writes. Repeated `status()` and `detect_forks()`

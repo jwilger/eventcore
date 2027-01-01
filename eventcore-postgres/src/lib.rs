@@ -535,7 +535,8 @@ impl EventStore for PostgresEventStore {
     /// [`EventStoreError::StoreFailure`], and a payload that does not
     /// deserialize as `E` as [`EventStoreError::DeserializationFailed`]. An
     /// event stored as a different type is returned as `E` whenever its JSON
-    /// happens to fit ([#62](https://github.com/jwilger/eventcore/issues/62)).
+    /// fits, regardless of routing name. JSONB is decoded directly into `E`,
+    /// without rounding large integers through a floating-point value.
     #[instrument(name = "postgres.read_stream", skip(self))]
     async fn read_stream<E: Event>(
         &self,
@@ -569,7 +570,8 @@ impl EventStore for PostgresEventStore {
                     }
                 };
 
-                let payload: Value = match row.try_get("event_data") {
+                // Decode JSONB directly: Value can round a valid u128 to f64.
+                let payload: Json<&RawValue> = match row.try_get("event_data") {
                     Ok(payload) => payload,
                     Err(error) => {
                         yield Err(map_sqlx_error(error, Operation::ReadStream));
@@ -577,10 +579,7 @@ impl EventStore for PostgresEventStore {
                     }
                 };
 
-                // A per-row decode failure surfaces as an `Err` item, matching
-                // the previous behavior where a type mismatch failed the read
-                // (see the read_stream_errors_on_type_mismatch contract test).
-                match serde_json::from_value::<E>(payload) {
+                match serde_json::from_str::<E>(payload.0.get()) {
                     Ok(event) => yield Ok(event),
                     Err(error) => {
                         yield Err(EventStoreError::DeserializationFailed {
@@ -629,7 +628,7 @@ impl EventStore for PostgresEventStore {
                     }
                 };
 
-                let payload: Value = match row.try_get("event_data") {
+                let payload: Json<&RawValue> = match row.try_get("event_data") {
                     Ok(payload) => payload,
                     Err(error) => {
                         yield Err(map_sqlx_error(error, Operation::ReadStream));
@@ -637,7 +636,7 @@ impl EventStore for PostgresEventStore {
                     }
                 };
 
-                match serde_json::from_value::<E>(payload) {
+                match serde_json::from_str::<E>(payload.0.get()) {
                     Ok(event) => yield Ok(event),
                     Err(error) => {
                         yield Err(EventStoreError::DeserializationFailed {
@@ -723,9 +722,8 @@ impl EventStore for PostgresEventStore {
         // exactly as it did for the previous per-event loop — replacing N
         // round-trips with one statement. Chunking keeps the bound-parameter
         // count well under Postgres' 65535-parameter limit (5 binds/event).
-        // Drop the type-erased event payload (only the in-memory store needs
-        // it) and keep just the Send + Sync fields used for SQL binding, so the
-        // borrows held by the insert loop stay Send across the awaits.
+        // Drop the type-erased event value and keep just the Send + Sync
+        // fields used for SQL binding, so the insert loop stays Send.
         let rows: Vec<(StreamId, &'static str, Box<RawValue>)> = entries
             .into_iter()
             .map(|entry| (entry.stream_id, entry.event_type, entry.event_data))

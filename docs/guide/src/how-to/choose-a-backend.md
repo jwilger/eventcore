@@ -47,11 +47,13 @@ own.
 mutex and forgets everything when the process exits. It needs no setup, which
 makes it the store for unit tests, the tutorial and prototypes.
 
-A test suite that runs only on it does not prove that your events survive
-storage: its `read_stream` hands commands the typed values it was given and
-never deserializes them ([#101]), as
-[Events](../concepts/events.md#how-commands-read-events) explains. Run the
-tests that matter against the backend you deploy as well.
+Command reads decode stored JSON here too, so you can test an old event
+against a new command without a database. Test migrations, restarts and
+concurrent writers on the backend you deploy.
+
+**Upgrading from 3.1.0:** [Rerun in-memory tests](schema-evolution.md#upgrading-in-memory-tests-from-310).
+Events that do not round-trip through JSON may now fail to read, and a
+compatible payload may now read successfully as a different Rust type.
 
 ## SQLite
 
@@ -120,22 +122,17 @@ four check every expected version even when a command
 [emits nothing](../concepts/command-execution.md#commands-that-emit-nothing),
 so a stale read triggers the same retry on each.
 
-Two known differences lie outside the suite. If `read_stream` asks for an
-event type other than the stored one and the stored JSON happens to fit it,
-the in-memory store returns an error but SQLite, PostgreSQL and the file
-store return the events as the other type ([#62]).
-
-The in-memory and file stores build a whole stream in memory before
-`read_stream` returns, so a command's memory use grows with the length of
-the streams it reads. SQLite and PostgreSQL yield events as the command
-folds them ([#107]).
+All four [stream events to the command](../concepts/command-execution.md#the-lifecycle-of-one-attempt)
+without making a second copy of the stream. The in-memory and file stores
+still keep the history or its index in the process, so their memory use
+grows with the total history even when no commands are running.
 
 **Upgrading from 3.1.0:** SQL readers now match prefixes literally and
 case-sensitively. If a model built by a direct `EventReader` caller could
 include unwanted streams because `_` or `%` acted as wildcards, or SQLite
 ignored ASCII case, rebuild it. `run_projection` never filters by prefix.
 
-The suite also does not test durability across a restart or leadership across
+The suite does not test durability across a restart or leadership across
 processes; the table at the top of this guide records those differences.
 
 If none of the four fits, [Write an event store backend](custom-backend.md)
@@ -148,8 +145,5 @@ shows how to build your own and hold it to the same suite.
 [sqlite-store]: https://docs.rs/eventcore-sqlite/latest/eventcore_sqlite/struct.SqliteEventStore.html
 [postgres-store]: https://docs.rs/eventcore-postgres/latest/eventcore_postgres/struct.PostgresEventStore.html
 [file-store]: https://docs.rs/eventcore-fs/latest/eventcore_fs/struct.FileEventStore.html
-[#62]: https://github.com/jwilger/eventcore/issues/62
 [#79]: https://github.com/jwilger/eventcore/issues/79
 [#89]: https://github.com/jwilger/eventcore/issues/89
-[#101]: https://github.com/jwilger/eventcore/issues/101
-[#107]: https://github.com/jwilger/eventcore/issues/107

@@ -114,8 +114,8 @@ where
 }
 
 #[tokio::test]
-async fn a_command_cannot_read_a_stream_that_holds_another_event_type() {
-    // In memory, the stored value is not a `LibraryEvent`.
+async fn a_command_cannot_read_a_stream_with_incompatible_json() {
+    // In memory, the stored JSON does not deserialize as a `LibraryEvent`.
     let memory = InMemoryEventStore::new();
     let error = lend_a_copy_whose_stream_holds_another_event_type(&memory).await;
     assert!(matches!(error, CommandError::EventStoreError(_)));

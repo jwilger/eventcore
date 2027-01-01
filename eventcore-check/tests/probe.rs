@@ -156,7 +156,7 @@ async fn undeclared_write_is_a_run_failure() {
 
 #[tokio::test]
 async fn unreadable_history_fails_before_command_execution() {
-    // Given a record that the typed stream can clone but the log cannot decode
+    // Given a record that serializes but cannot be decoded
     let given = vec![Entry(id("main"), 0)];
     // When probing a command that would reject an empty history
     let failure = command(Run::default(), given).await.unwrap_err();

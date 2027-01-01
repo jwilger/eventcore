@@ -380,12 +380,10 @@ pub async fn command<C: CommandLogic>(
     }
     let history = given.len();
     let mut records = logical_events(&given)?;
-    let decoded = replay(given, &records).await?;
-    // Memory stream reads clone typed values. Seed those reads with the same
-    // representation a projector receives, never the original fixture.
-    let store = seed(decoded.into_iter().map(|(event, _)| event).collect())
-        .await
-        .map_err(|_| "history seeding failed")?;
+    let store = seed(given).await.map_err(|_| "history seeding failed")?;
+    // Verify the entire history before execution. Command reads now decode
+    // the very same bytes, so there is no need to reseed a second store.
+    let _ = log::<C::Event>(&store, &records).await?;
     let observed = ObservedStore {
         store: &store,
         reads: Mutex::default(),

@@ -7,11 +7,13 @@ use eventcore_memory::InMemoryEventStore;
 use eventcore_testing::contract::{
     backend_contract_tests, test_command_state_snapshot_round_trip_and_monotonic,
     test_coordination_leadership_released_on_guard_drop, test_empty_append_validates_versions,
-    test_positioned_decode_failure, test_selected_decode_failure,
+    test_positioned_decode_failure, test_read_stream_decodes_stored_json,
+    test_read_stream_errors_on_type_mismatch, test_selected_decode_failure,
 };
 use eventcore_types::{
-    Event, EventFilter, EventPage, EventReader, EventStore, EventStoreError, EventStream,
-    EventStreamSlice, ProjectorCoordinator, StreamId, StreamPosition, StreamWrites,
+    BatchSize, Event, EventFilter, EventPage, EventReader, EventStore, EventStoreError,
+    EventStream, EventStreamSlice, ProjectorCoordinator, StreamId, StreamPosition, StreamVersion,
+    StreamWrites,
 };
 
 backend_contract_tests! {
@@ -114,6 +116,90 @@ async fn empty_append_contract_rejects_the_wrong_conflict_versions() {
             .to_string()
             .contains("expected conflict on changed stream")
     );
+}
+
+/// Faults a backend can introduce while still decoding compatible data.
+#[derive(Clone, Copy)]
+enum ReadFault {
+    MissingRow,
+    WrongErrorStream,
+    EmptySuffix,
+}
+
+struct FaultyReads(InMemoryEventStore, ReadFault);
+
+impl EventStore for FaultyReads {
+    async fn read_stream<E: Event>(&self, id: StreamId) -> Result<EventStream<E>, EventStoreError> {
+        use futures::StreamExt;
+
+        let stream = self.0.read_stream(id).await?;
+        match self.1 {
+            ReadFault::MissingRow => Ok(EventStream::new(stream.skip(1))),
+            ReadFault::WrongErrorStream => Ok(EventStream::new(stream.map(|item| {
+                item.map_err(|_| EventStoreError::DeserializationFailed {
+                    stream_id: StreamId::try_new("unrelated").unwrap(),
+                    detail: "missing field".into(),
+                })
+            }))),
+            ReadFault::EmptySuffix => Ok(stream),
+        }
+    }
+
+    async fn read_stream_after<E: Event>(
+        &self,
+        id: StreamId,
+        version: StreamVersion,
+    ) -> Result<EventStream<E>, EventStoreError> {
+        if matches!(self.1, ReadFault::EmptySuffix) {
+            return Ok(EventStream::new(futures::stream::empty()));
+        }
+        self.0.read_stream_after(id, version).await
+    }
+
+    async fn append_events(
+        &self,
+        writes: StreamWrites,
+    ) -> Result<EventStreamSlice, EventStoreError> {
+        let result = self.0.append_events(writes).await?;
+        if matches!(self.1, ReadFault::EmptySuffix) {
+            // The compatibility test must actually write both rows under a
+            // routing key different from the one used to read them back.
+            let rows = self
+                .0
+                .read_events::<eventcore_testing::contract::ContractTestEvent>(
+                    EventFilter::all().with_event_type("Writer".into()),
+                    EventPage::first(BatchSize::new(3)),
+                )
+                .await?;
+            assert_eq!(rows.len(), 2);
+        }
+        Ok(result)
+    }
+}
+
+#[tokio::test]
+async fn read_contracts_reject_missing_rows_and_misattributed_errors() {
+    // Given: a store can lose a row, name the wrong stream, or lose the suffix.
+    for (fault, expected) in [
+        (ReadFault::MissingRow, "expected 2 compatible events"),
+        (ReadFault::WrongErrorStream, "decode incomplete JSON"),
+        (ReadFault::EmptySuffix, "expected 1 compatible events"),
+    ] {
+        // When the contract exercises both compatible and incompatible readers,
+        let failure = test_read_stream_decodes_stored_json(move || {
+            FaultyReads(InMemoryEventStore::new(), fault)
+        })
+        .await
+        .expect_err("faulty reader");
+        // Then it identifies the failed obligation.
+        assert!(failure.to_string().contains(expected), "{failure}");
+    }
+    let failure = test_read_stream_errors_on_type_mismatch(|| {
+        FaultyReads(InMemoryEventStore::new(), ReadFault::MissingRow)
+    })
+    .await
+    .expect_err("discarded error");
+    assert!(failure.to_string().contains("empty results"));
 }
 
 /// A backend with the old behavior: a failed decode looks like an empty page.

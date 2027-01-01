@@ -393,7 +393,7 @@ async fn serde_attributes_rename_in_rust_without_renaming_in_storage() {
 }
 
 #[tokio::test]
-async fn the_in_memory_store_does_not_replay_across_rust_types() {
+async fn the_in_memory_store_replays_across_compatible_rust_types() {
     // Given: an event written to the in-memory store through the v1 type
     let store = InMemoryEventStore::new();
     let copy = stream("copy-7");
@@ -409,16 +409,30 @@ async fn the_in_memory_store_does_not_replay_across_rust_types() {
     .expect("copy acquired");
 
     // When: a command with the compatible v2 type reads that stream
-    let result = execute(&store, v2::WithdrawCopy { copy }, RetryPolicy::new()).await;
+    let _ = execute(
+        &store,
+        v2::WithdrawCopy { copy: copy.clone() },
+        RetryPolicy::new(),
+    )
+    .await
+    .expect("v2 can withdraw a copy acquired by v1");
 
-    // Then: the read fails, because this store hands back the value it was
-    // given and a v1 value is not a v2 value, whatever its JSON looks like
-    assert!(matches!(
-        result,
-        Err(CommandError::EventStoreError(
-            EventStoreError::DeserializationFailed { .. }
-        ))
-    ));
+    // Then: the old JSON supplies the default, and the new event follows it.
+    let history = store
+        .read_stream::<v2::LibraryEvent>(copy.clone())
+        .await
+        .expect("open");
+    assert_eq!(
+        collect_events(history).await.expect("read"),
+        vec![
+            v2::LibraryEvent::CopyAcquired {
+                copy: copy.clone(),
+                title: "Dune".into(),
+                shelf_mark: None
+            },
+            v2::LibraryEvent::CopyWithdrawn { copy },
+        ]
+    );
 }
 
 #[tokio::test]

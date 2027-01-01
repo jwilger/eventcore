@@ -131,10 +131,11 @@ gives the reason.
 
 `CommandLogic` has one associated `Event` type. Every event in every stream
 the command reads is deserialized into it, and one that does not deserialize
-fails the command with `CommandError::EventStoreError`. Streams that one
-command might read together therefore share an enum, which for most
-applications means one enum. Its name is the stored type name of every
-variant, and the variant is in the JSON payload (`{"CopyLent": {...}}`).
+fails the command with `CommandError::EventStoreError`. Only the JSON has to
+fit: the store checks neither the original Rust type nor the stored type name.
+A common design is one enum for streams a command might read together. The
+stored name routes the whole enum to projectors; the variant is in the JSON
+payload (`{"CopyLent": {...}}`).
 
 A command folds a few of the variants, so `apply` usually ends in a wildcard
 arm, and a variant added later is then ignored by that fold without a compiler
@@ -345,9 +346,10 @@ order projections deliver.
 EventCore is at version 3.1.
 [Experimental features](../experimental/overview.md) are outside the stable
 API's compatibility promise. The `backend_contract_tests!` macro in
-`eventcore-testing` runs the same 31 tests against all four backends
-(in-memory, SQLite, PostgreSQL and file), including checks for stale versions
-on empty appends and selected payloads that fail to decode. The suite never
+`eventcore-testing` runs the same 32 tests against all four backends
+(in-memory, SQLite, PostgreSQL and file), including checks for JSON round
+trips, reads through compatible types, stale versions on empty appends and
+selected payloads that fail to decode. The suite never
 runs two appends at once, so it does not test that a backend's version check
 is atomic ([#108]).
 The contribution rules require zero surviving mutants under `cargo mutants`,

@@ -82,10 +82,12 @@ Return the events of one stream, oldest first, as an
 [`EventStream<E>`][event-stream]. `EventStream::new` wraps any
 `futures::Stream` of `Result<E, EventStoreError>` that is `Send + 'static`,
 so a database cursor can be streamed row by row if the stream owns its
-connection. Do that where you can, because `execute` folds events as they
-arrive. `LedgerStore` collects the stream into a vector first, which costs
-memory in proportion to stream length and is a known defect of the in-memory
-and file stores ([#107]).
+connection. `execute` folds events as they arrive. For simplicity the example
+`LedgerStore` collects them into a vector first, which costs memory in
+proportion to stream length. For a long-lived store, follow the shipped
+in-memory and file stores instead: record the end of the stream when the
+read opens, then fetch one payload per poll and decode it outside the lock.
+Later appends must not extend an open read.
 
 A stream that does not exist is an empty stream: return `Ok` with no items.
 If the stream cannot be opened at all, return
@@ -93,9 +95,12 @@ If the stream cannot be opened at all, return
 a stored event does not deserialize into `E`, yield
 `Err(EventStoreError::DeserializationFailed { .. })` as an item. Do not skip
 the event: a command that rebuilt its state from a history with a hole in it
-would decide on false premises. A different type whose shape happens to fit
-the stored JSON is not detected this way, here or in the shipped durable
-backends ([#62]).
+would decide on false premises.
+
+For both `read_stream` and `read_stream_after`, deserialize the stored JSON
+into `E` even if you have the original Rust value. Accept any payload that
+`E` can decode. Do not compare Rust types or filter by `event_type`: the
+stored name routes events to projections, not commands.
 
 The number of events `execute` receives from `read_stream` is the version it
 will expect when it appends, so `read_stream` and the version check in
@@ -305,7 +310,7 @@ there.
 {{#include ../../../../eventcore-examples/tests/guide_backends/custom_backend.rs:contract_suite}}
 ```
 
-[`backend_contract_tests!`][contract-suite] expands to 31 Tokio tests on a
+[`backend_contract_tests!`][contract-suite] expands to 32 Tokio tests on a
 multi-threaded runtime, and later releases may add more. Each test calls a
 factory and expects a store to itself, so a durable backend's factory must
 return a store on fresh storage, such as a new temporary directory or a
@@ -324,6 +329,11 @@ that is granted once without blocking and can be acquired again after release.
 The suite also checks that an append with no events rejects a stale expected
 version and succeeds with current versions.
 
+`read_stream_decodes_stored_json_contract` checks both full and suffix reads.
+The writer omits a required field when serializing, so reading the event as
+the writer's own type must fail. A compatible type with a different name
+must be able to read the same JSON.
+
 A store that keeps the default snapshot methods fails the suite, although
 the trait permits the defaults, a known defect ([#77]). The macro has no
 switch to leave a test out, so if you do not implement snapshots, write a
@@ -337,7 +347,7 @@ The suite never runs two appends at the same time, a known defect ([#108]).
 Its test named `concurrent_version_conflicts` appends twice in sequence, the
 second time with a stale expected version. A store that checks the version
 and then writes without any lock, the mistake obligation 3 describes, passes
-all 31 tests. Write a racing test of your own and run it against the real
+all 32 tests. Write a racing test of your own and run it against the real
 storage:
 
 ```rust,ignore
@@ -376,11 +386,9 @@ Last, run your application's commands and a projection on the store through
 [event-page]: https://docs.rs/eventcore-types/latest/eventcore_types/struct.EventPage.html
 [event-filter]: https://docs.rs/eventcore-types/latest/eventcore_types/struct.EventFilter.html
 [contract-suite]: https://docs.rs/eventcore-testing/latest/eventcore_testing/contract/index.html
-[#62]: https://github.com/jwilger/eventcore/issues/62
 [#67]: https://github.com/jwilger/eventcore/issues/67
 [#77]: https://github.com/jwilger/eventcore/issues/77
 [#88]: https://github.com/jwilger/eventcore/issues/88
 [#95]: https://github.com/jwilger/eventcore/issues/95
 [#105]: https://github.com/jwilger/eventcore/issues/105
-[#107]: https://github.com/jwilger/eventcore/issues/107
 [#108]: https://github.com/jwilger/eventcore/issues/108

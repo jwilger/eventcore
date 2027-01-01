@@ -40,8 +40,9 @@ the value of `event_type_name()`, and a payload, which is the `serde_json`
 serialization of the event value. The store also fixes the event's place in
 its stream and its position.
 
-The payload is exactly what `serde_json` produces for your type, so serde
-attributes on the type control the stored form. An enum with serde's default
+Serde attributes on your type control the JSON shape. Do not rely on exact
+bytes: PostgreSQL's JSONB can change whitespace and key order, and the file
+store puts each event on one line. An enum with serde's default
 representation is stored with the variant name as the single key:
 
 ```rust,ignore
@@ -55,6 +56,10 @@ and a query against the SQL tables has to look inside the JSON.
 Serialization happens once, when the write is built. An event that cannot be
 represented as JSON (a map whose keys are structs or tuples, for example)
 fails the command with a serialization error before anything is appended.
+For integers outside the `i64` and `u64` ranges, use a type that can read
+those values directly, such as `u128` for a large positive integer. Going
+through `serde_json::Value` can round them. See the [file-store upgrade
+note](../how-to/file-store.md#what-is-on-disk) for older histories.
 
 Beyond those parts the backends differ. The in-memory, SQLite and PostgreSQL
 stores give each event a UUIDv7 during the append, which is also its
@@ -77,11 +82,12 @@ stores it in `CopyLent` for this reason.
 
 ## How commands read events
 
-A command names one event type, `CommandLogic::Event`, and EventCore reads
-every stream in the command's boundary as that type. It reads the whole
-stream: every stored event, whatever type name it was stored under, is decoded
-into the command's event type, and if one cannot be, the read fails and so
-does the command. The event type name plays no part in a command's read.
+A command names one event type, `CommandLogic::Event`, for every stream it
+reads. On all four backends, `read_stream::<E>` and `read_stream_after::<E>`
+deserialize each stored JSON payload in the requested range into `E`. Neither
+checks the writer's Rust type or the stored event type name. If serde accepts
+the payload, the command gets an `E`. If not, the stream yields
+`EventStoreError::DeserializationFailed` and the command fails.
 
 Suppose a stock-taking feature is added with its own event type, and it
 records a fact in a copy's stream. `ConditionChecked` is not part of the
@@ -98,24 +104,16 @@ execute:
 {{#include ../../../../eventcore-examples/tests/guide_concepts/events.rs:mixed_stream}}
 ```
 
-The failure is `CommandError::EventStoreError`, it is not retried, and it
-persists until the code can read the stream, because the offending event is
-permanent.
+`ConditionChecked` serializes as an object with `copy` and `condition`
+fields, not a tagged `LibraryEvent` variant. That is why the read fails on
+both stores. The command returns `CommandError::EventStoreError` without a
+retry and keeps failing until the code can read that payload.
 
-The backends disagree about which events can be read this way, a known defect
-([#62], [#101]). The SQLite, PostgreSQL and file stores deserialize the stored
-JSON into the command's type. They do not check which type wrote it, so an
-event of another type whose JSON happens to fit is read as the command's type
-with no error. The in-memory store never deserializes on a command's read. It
-keeps the original Rust value and fails the read if that value is of any
-other type, even one whose JSON would have fitted.
-
-A command test against the in-memory store cannot tell you whether a changed
-event type still reads old data, because no JSON is decoded. It also fails
-on a mixed stream that a durable store might accept. Keep to one
-event type per stream, which behaves the same everywhere, and run any test
-that is about reading stored events against `SqliteEventStore::in_memory()`
-or the backend you deploy.
+Conversely, another struct that accepts the same `copy` and `condition`
+fields can read that event even under a different type name. This lets a
+[new version of an event](../how-to/schema-evolution.md#make-an-additive-change)
+read old data. It also means a successful read is no proof that you chose
+the right stream.
 
 ## How projections read events
 
@@ -156,21 +154,20 @@ runner as a failed poll rather than a decision about one row.
 
 ## Designing event types
 
-`LendCopy` reads a copy stream and a member stream in one execution, and a
-command has one event type, so member facts and copy facts must be variants of
-the same type. Following that relation outward, any two streams that some
-command reads together must share a type, which usually yields one enum for
-an application or for each independent subsystem. A projector that builds a
-read model from several kinds of fact needs them in one type for the same
-reason.
+`LendCopy` reads a copy stream and a member stream in one execution, so its
+event type must decode both copy facts and member facts. The simplest way to
+ensure that is to use one enum for streams that a command reads together.
+Following that relation outward usually yields one enum for an application
+or for each independent subsystem. A projector that builds a read model from
+several kinds of fact also needs to decode them into one type.
 
 One enum has costs. Every projector for the type receives every event of the
 type, and the store deserializes each one before the projector discards the
 variants it does not want, so a projector interested in `CopyLent` still pays
 for every `MemberJoined`. Every exhaustive match over the enum must be edited
 when a variant is added. Split the enum only along a line that no command and
-no projector will ever need to cross, because a stream holding two types
-cannot be read by a command at all.
+no projector will ever need to cross, or plan how a single reader will
+decode both sets of events.
 
 The enum grows by adding variants. Each command matches the variants it cares
 about in `apply` and ignores the rest with a wildcard arm. The arm means a new
@@ -201,6 +198,3 @@ ignored that variant. Test old payloads against new code before you ship it.
 [Evolve event schemas](../how-to/schema-evolution.md)
 lists which changes are compatible and gives the procedure for the ones that
 are not.
-
-[#62]: https://github.com/jwilger/eventcore/issues/62
-[#101]: https://github.com/jwilger/eventcore/issues/101

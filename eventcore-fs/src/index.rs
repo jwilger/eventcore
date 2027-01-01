@@ -3,13 +3,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::sync::Arc;
 
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::config::{FsyncPolicy, Roots};
 use crate::error::FsEventStoreError;
-use crate::format::{EventEnvelope, LoadedTransaction, TransactionHeader, load_transaction};
+use crate::format::{
+    EventEnvelope, EventRecord, LoadedTransaction, TransactionHeader, load_transaction,
+};
 use crate::ingestion::{DeliveryPrefix, IngestionLog};
 use crate::merge_index::MergeIndex;
 
@@ -19,7 +23,7 @@ pub(crate) struct IndexedEvent {
     pub(crate) event_id: Uuid,
     pub(crate) stream_id: String,
     pub(crate) event_type: String,
-    pub(crate) event_data: serde_json::Value,
+    pub(crate) event_data: Arc<RawValue>,
 }
 
 /// A canonical stream and the identity of each prefix (ADR-0054). Compute
@@ -37,8 +41,10 @@ impl CanonicalStream {
         self.0.push((event, hash.finalize().into()));
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &IndexedEvent> {
-        self.0.iter().map(|(event, _)| event)
+    pub(crate) fn payload(&self, offset: usize) -> Option<Arc<RawValue>> {
+        self.0
+            .get(offset)
+            .map(|(event, _)| Arc::clone(&event.event_data))
     }
 }
 
@@ -232,7 +238,7 @@ fn build_index(
                 event_id: envelope.event_id,
                 stream_id: envelope.stream_id,
                 event_type: envelope.event_type,
-                event_data: envelope.event_data,
+                event_data: Arc::from(envelope.event_data),
             };
             streams
                 .entry(indexed.stream_id.clone())
@@ -289,7 +295,7 @@ fn build_index(
 /// arithmetic is computed — and tested — in exactly one place.
 pub(crate) fn build_envelopes(
     index: &Index,
-    items: Vec<(String, &'static str, serde_json::Value)>,
+    items: Vec<(String, &'static str, Box<RawValue>)>,
 ) -> (Vec<EventEnvelope>, Vec<IndexedEvent>) {
     let mut added: HashMap<String, usize> = HashMap::new();
     let mut envelopes: Vec<EventEnvelope> = Vec::with_capacity(items.len());
@@ -301,6 +307,7 @@ pub(crate) fn build_envelopes(
         let stream_version = head + *offset;
         let event_id = Uuid::now_v7();
         envelopes.push(EventEnvelope {
+            record: EventRecord::Event,
             event_id,
             stream_id: key.clone(),
             stream_version,
@@ -312,7 +319,7 @@ pub(crate) fn build_envelopes(
             event_id,
             stream_id: key,
             event_type: event_type.to_string(),
-            event_data,
+            event_data: Arc::from(event_data),
         });
     }
     (envelopes, new_events)

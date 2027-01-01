@@ -54,7 +54,7 @@ re-exported by `eventcore` ([#64]). It reaches an application inside
 | `ConflictingExpectedVersions { stream_id, first_version, second_version }` | One write batch registers the same stream with two different expected versions | No | Fix the code that builds `StreamWrites`. Applications that use `execute` never build it |
 | `UndeclaredStream { stream_id }` | A write batch holds an event for a stream that was not registered with an expected version. Through `execute`, `handle` emitted an event to a stream the command did not declare | No | Declare the stream with `#[stream]` or discover it through a `StreamResolver` |
 | `SerializationFailed { stream_id, detail }` | An event could not be serialized for storage | No | Fix the event type's `Serialize` implementation |
-| `DeserializationFailed { stream_id, detail }` | `read_stream` on PostgreSQL, SQLite, or the file store could not deserialize a stored payload into the requested event type. The in-memory store never deserializes ([#101]); it yields this error when the stored event's Rust type differs from the requested one, even where the JSON would fit ([#62]). All shipped implementations of `EventReader::read_events` also return it for a selected event they cannot decode. `read_event_results` reports that row as an `EventDecodeError` instead | No | Make the event type match the stored data, as [Evolve event schemas](../how-to/schema-evolution.md) describes |
+| `DeserializationFailed { stream_id, detail }` | On all four stores, `read_stream` and `read_stream_after` yield this error when stored JSON cannot decode into the requested type, not merely because the writer's Rust type or stored event type name differs. `EventReader::read_events` also returns it for a selected event it cannot decode. `read_event_results` reports that row as an `EventDecodeError` instead | No | Make the event type match the stored data, as [Evolve event schemas](../how-to/schema-evolution.md) describes |
 | `StoreFailure { operation }` | The backend failed: a dropped connection, an I/O error, a failed transaction. The error carries the step and not the cause ([#95]). On PostgreSQL, an unexpected column type fails a global read. On SQLite, a selected event ID that is not a lowercase, hyphenated UUID fails the read. An SQLite append that loses a race between two connections also arrives here and is not retried ([#88]). The file store rejects appends on missing parents or rejected files before writing; inspect `status()`, restore the files and reopen. A failed directory flush can leave a visible transaction. An ingestion log failure stops global reads, not the committed append; fix storage and reopen. A file checkpoint with a changed or unverifiable history also fails the read; [rebuild the model and checkpoint](../how-to/file-store.md#recover-a-file-projection) | No | Look for the cause in the backend's log events. Retry at the application level if the operation is safe to repeat |
 
 [`Operation`](https://docs.rs/eventcore-types/3.1.0/eventcore_types/enum.Operation.html) names the step that
@@ -307,7 +307,6 @@ for invalid input and a list of `Finding` values for scenario mismatches, both
 covered in
 [Checking scenarios with eventcore-check](../experimental/eventcore-check.md).
 
-[#62]: https://github.com/jwilger/eventcore/issues/62
 [#64]: https://github.com/jwilger/eventcore/issues/64
 [#71]: https://github.com/jwilger/eventcore/issues/71
 [#75]: https://github.com/jwilger/eventcore/issues/75
@@ -319,6 +318,5 @@ covered in
 [#90]: https://github.com/jwilger/eventcore/issues/90
 [#95]: https://github.com/jwilger/eventcore/issues/95
 [#100]: https://github.com/jwilger/eventcore/issues/100
-[#101]: https://github.com/jwilger/eventcore/issues/101
 [#105]: https://github.com/jwilger/eventcore/issues/105
 [#115]: https://github.com/jwilger/eventcore/issues/115

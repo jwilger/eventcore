@@ -65,9 +65,9 @@ store is dropped. It still needs `migrate`.
 {{#include ../../../../eventcore-examples/tests/guide_backends/sqlite.rs:open_in_memory}}
 ```
 
-Unlike `InMemoryEventStore`, this store writes your events as JSON and reads
-them back through SQL, which makes it the better choice for tests of an
-application that ships on SQLite.
+Both this store and `InMemoryEventStore` decode stored JSON on reads. Use
+`SqliteEventStore::in_memory()` to test SQLite migrations and queries too,
+without creating a database file.
 
 ## Bring your own connection
 

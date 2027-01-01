@@ -11,8 +11,9 @@ use std::time::Duration;
 use eventcore_postgres::{PostgresCheckpointError, PostgresCheckpointStore, PostgresEventStore};
 use eventcore_testing::contract::ContractTestEvent;
 use eventcore_types::{
-    BatchSize, CheckpointStore, EventFilter, EventPage, EventReader, EventStoreError, Operation,
-    StreamPosition,
+    BatchSize, CheckpointStore, Event, EventFilter, EventPage, EventReader, EventStore,
+    EventStoreError, Operation, StreamId, StreamPosition, StreamVersion, StreamWrites,
+    collect_events,
 };
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use uuid::Uuid;
@@ -168,6 +169,51 @@ async fn positioned_decode_failure() {
     )
     .await
     .expect("positioned decode failure");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn read_stream_preserves_wide_jsonb_integers() {
+    #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+    struct Wide {
+        id: StreamId,
+        amount: u128,
+    }
+    impl Event for Wide {
+        fn stream_id(&self) -> &StreamId {
+            &self.id
+        }
+        fn event_type_name() -> &'static str {
+            "Wide"
+        }
+    }
+    // Given: JSONB can represent integer values beyond the range of u64.
+    let schema = ContractSchema::create().await;
+    let store = (schema.factory(PostgresEventStore::from_pool).await)();
+    let id = StreamId::try_new("wide").expect("id");
+    let event = Wide {
+        id: id.clone(),
+        amount: u128::MAX,
+    };
+    let writes = StreamWrites::new()
+        .register_stream(id.clone(), StreamVersion::new(0))
+        .expect("register")
+        .append(event.clone())
+        .expect("first")
+        .append(event)
+        .expect("second");
+    let _ = store.append_events(writes).await.expect("append");
+    // When: replaying the full stream and the suffix.
+    let full = store.read_stream::<Wide>(id.clone()).await.expect("full");
+    let suffix = store
+        .read_stream_after::<Wide>(id, StreamVersion::new(1))
+        .await
+        .expect("suffix");
+    // Then: neither path converts the integer to a float.
+    for (stream, count) in [(full, 2), (suffix, 1)] {
+        let rows = collect_events(stream).await.expect("decode");
+        assert_eq!(rows.len(), count);
+        assert!(rows.iter().all(|row| row.amount == u128::MAX));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

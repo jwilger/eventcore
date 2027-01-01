@@ -78,6 +78,10 @@ the second release then folds a stream written by the first:
 {{#include ../../../../eventcore-examples/tests/guide_howto/schema_evolution.rs:additive_read}}
 ```
 
+This works on `InMemoryEventStore` too. The two releases use different Rust
+types, but the second can read the first's JSON: `shelf_mark` comes back as
+`None`, and `WithdrawCopy` sees that the library owns the copy.
+
 An additive change is safe for old data and not necessarily for old code.
 While two releases run side by side, in a rolling deployment or after a
 rollback, the older one meets JSON it has never seen. An unknown field is
@@ -213,10 +217,24 @@ deserializes it:
 A test that builds the event from today's Rust type and round-trips it says
 nothing about yesterday's events, so the fixture must be text.
 
-> **Warning:** `InMemoryEventStore` cannot stand in for a real store here.
-> Its stream reads return the Rust value they were given and never parse
-> JSON ([#101](https://github.com/jwilger/eventcore/issues/101);
-> [Events](../concepts/events.md) explains), so a compatible change can fail
-> and an incompatible one can pass. For an end-to-end test of a schema change
-> use a backend that stores JSON: `SqliteEventStore::in_memory()` needs no
-> files and no server ([Run on SQLite](sqlite.md)).
+Also test the command end to end: write an event with the old type, then
+run the new command against the same `InMemoryEventStore`, as in the
+[additive change](#make-an-additive-change). Check the decision, not just
+that decoding succeeded.
+
+## Upgrading in-memory tests from 3.1.0
+
+`InMemoryEventStore` used to return the original Rust values on command
+reads. Rerun tests that append events and then read them back. Two results
+may change:
+
+- A read of the **same type** may now fail with `DeserializationFailed` or
+  return a different value. Check that `Serialize` writes everything
+  `Deserialize` needs. For example, if `#[serde(skip_serializing)]` omits a
+  required field, store the field or supply a default that preserves the
+  meaning of the event.
+- A read of a **different type** may now succeed. Neither the writer's Rust
+  type nor `event_type_name` protects against a mix-up. If a test needs to
+  distinguish two facts, give them distinct tags in the JSON, for example
+  by making them variants of one enum. To test a decode failure, use a
+  payload the reader actually rejects.

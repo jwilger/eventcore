@@ -75,6 +75,11 @@ create these objects in the schema that is first on the connection's
 > connect the application with the
 > [restricted role](#give-the-application-a-restricted-role).
 
+Command reads deserialize `event_data` directly from PostgreSQL's JSONB
+representation. If 3.1.0 rejected a stored integer such as `u128::MAX` as a
+floating-point value, retry the read after upgrading. No rewrite is needed
+when the exact integer is already in JSONB.
+
 ### When to run them
 
 `try_migrate` is idempotent: SQLx takes an advisory lock, compares the ledger

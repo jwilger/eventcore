@@ -95,11 +95,17 @@ policy.
 A command that reads five streams makes five reads one after another, and
 every event in those streams passes through `apply`, on every attempt.
 EventCore sets no limit on the number of streams a command reads or on their
-length. How much memory a read takes depends on the backend. SQLite and
-PostgreSQL stream rows to the fold, so a long stream costs time and little
-memory. The in-memory store and the file store build the whole stream as a
-list before the fold sees its first event, a known defect ([#107]), so on
-those two a stream of a million events is a million events in memory.
+length. A long stream costs time, but none of the four stores buffers a
+second copy of the stream for the fold. The state itself can still grow
+with the history if `apply` keeps every event.
+
+SQLite and PostgreSQL stream rows to the fold. The in-memory store keeps
+the history in memory and the file store keeps an in-process index. On
+these two backends, `read_stream` and `read_stream_after` capture the end
+of the stream when the read opens. As you poll, the store decodes one
+event at a time outside the lock.
+An append after the read opens is not part of that read, even if it happens
+before the first poll.
 
 A command that opts into [command-state snapshots](snapshots.md) replaces
 steps 1 to 4 with a shorter reconstruction that arrives at the same state and
@@ -266,4 +272,3 @@ On failure you get a [`CommandError`](errors.md), which says whether the cause
 was your rule, a lost race, or the store.
 
 [#63]: https://github.com/jwilger/eventcore/issues/63
-[#107]: https://github.com/jwilger/eventcore/issues/107

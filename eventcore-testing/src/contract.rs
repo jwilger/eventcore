@@ -938,6 +938,107 @@ where
     }
 }
 
+/// Checks that full and suffix reads decode stored JSON, not the original
+/// Rust value or a type selected by the projection routing name.
+///
+/// The writer omits a required field. Its stored events fit [`ContractTestEvent`]
+/// but can no longer be read as the writer's own type.
+pub async fn test_read_stream_decodes_stored_json<F, S>(make_store: F) -> ContractTestResult
+where
+    F: Fn() -> S + Send + Sync + Clone + 'static,
+    S: EventStore + Send + Sync + 'static,
+{
+    const SCENARIO: &str = "read_stream_decodes_stored_json";
+
+    #[derive(Clone, Serialize, Deserialize)]
+    struct Writer {
+        stream_id: StreamId,
+        #[serde(skip_serializing)]
+        required: u32,
+    }
+
+    impl Event for Writer {
+        fn stream_id(&self) -> &StreamId {
+            &self.stream_id
+        }
+        fn event_type_name() -> &'static str {
+            "Writer"
+        }
+    }
+
+    let store = make_store();
+    let id = contract_stream_id(SCENARIO, "json")?;
+    let mut writes =
+        register_contract_stream(SCENARIO, StreamWrites::new(), &id, StreamVersion::new(0))?;
+    for required in [1, 2] {
+        writes = writes
+            .append(Writer {
+                stream_id: id.clone(),
+                required,
+            })
+            .map_err(|error| ContractTestFailure::builder_error(SCENARIO, "append", error))?;
+    }
+    let _ = store
+        .append_events(writes)
+        .await
+        .map_err(|error| ContractTestFailure::store_error(SCENARIO, "append_events", error))?;
+
+    for (skip, expected) in [(0, 2), (1, 1)] {
+        let compatible = if skip == 0 {
+            store.read_stream::<ContractTestEvent>(id.clone()).await
+        } else {
+            store
+                .read_stream_after::<ContractTestEvent>(id.clone(), StreamVersion::new(skip))
+                .await
+        };
+        let events = collect_events(compatible.map_err(|error| {
+            ContractTestFailure::store_error(SCENARIO, "open compatible stream", error)
+        })?)
+        .await
+        .map_err(|error| {
+            ContractTestFailure::store_error(SCENARIO, "decode compatible JSON", error)
+        })?;
+        if events.len() != expected || events.iter().any(|event| event.stream_id() != &id) {
+            return Err(ContractTestFailure::assertion(
+                SCENARIO,
+                format!("expected {expected} compatible events for {id}"),
+            ));
+        }
+
+        let original = if skip == 0 {
+            store.read_stream::<Writer>(id.clone()).await
+        } else {
+            store
+                .read_stream_after::<Writer>(id.clone(), StreamVersion::new(skip))
+                .await
+        };
+        let result = match original {
+            Ok(stream) => collect_events(stream).await,
+            Err(error) => Err(error),
+        };
+        match result {
+            Err(EventStoreError::DeserializationFailed { stream_id, .. }) if stream_id == id => {}
+            Err(other) => {
+                return Err(ContractTestFailure::store_error(
+                    SCENARIO,
+                    "decode incomplete JSON",
+                    other,
+                ));
+            }
+            Ok(events) => {
+                return Err(ContractTestFailure::assertion(
+                    SCENARIO,
+                    format!(
+                        "missing required field went unnoticed: {:?}",
+                        events.first().map(|event| event.required)
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// An event type whose JSON shape differs from [`ContractTestEvent`] by one
 /// required field.
 ///
@@ -969,10 +1070,8 @@ impl Event for MismatchedEvent {
 /// that rebuilt its state from a history with a gap would decide on false
 /// premises.
 ///
-/// The mismatch is detected through the JSON shape. The test does not require
-/// a store to compare stored type names, and a different type whose shape fits
-/// the stored JSON is read without error on the JSON backends
-/// ([#62](https://github.com/jwilger/eventcore/issues/62)).
+/// The mismatch is detected through the JSON shape, not the routing name.
+/// See [`test_read_stream_decodes_stored_json`] for the compatible case.
 pub async fn test_read_stream_errors_on_type_mismatch<F, S>(make_store: F) -> ContractTestResult
 where
     F: Fn() -> S + Send + Sync + Clone + 'static,
@@ -1001,7 +1100,7 @@ where
     // stream may succeed; the type mismatch surfaces as a per-event decode
     // failure when the stream is consumed. Either path (an open-time error or
     // an item-level error during collection) is acceptable, but the stream
-    // MUST NOT silently yield events of the wrong type.
+    // must not silently skip an incompatible payload.
     let result = match store.read_stream::<MismatchedEvent>(stream_id).await {
         Ok(stream) => collect_events(stream).await,
         Err(error) => Err(error),
@@ -1075,7 +1174,7 @@ where
 ///
 /// # What is generated
 ///
-/// The macro expands to `mod <suite>` containing 31 functions marked
+/// The macro expands to `mod <suite>` containing 32 functions marked
 /// `#[tokio::test(flavor = "multi_thread")]`, one per required contract.
 /// Run [`test_positioned_decode_failure`](crate::contract::test_positioned_decode_failure)
 /// separately for readers that support per-row errors. A generated test is named after the
@@ -1131,10 +1230,11 @@ macro_rules! backend_contract_tests {
                 test_position_based_resumption,
                 test_read_only_participant_conflict_preserves_atomicity,
                 test_read_stream_after_excludes_reconstructed_events,
-                test_read_stream_errors_on_type_mismatch, test_selected_decode_failure,
-                test_stream_isolation, test_stream_pattern_char_class,
-                test_stream_pattern_filtering, test_stream_pattern_single_char,
-                test_stream_prefix_filtering, test_stream_prefix_requires_prefix_match,
+                test_read_stream_decodes_stored_json, test_read_stream_errors_on_type_mismatch,
+                test_selected_decode_failure, test_stream_isolation,
+                test_stream_pattern_char_class, test_stream_pattern_filtering,
+                test_stream_pattern_single_char, test_stream_prefix_filtering,
+                test_stream_prefix_requires_prefix_match,
             };
 
             #[tokio::test(flavor = "multi_thread")]
@@ -1189,6 +1289,13 @@ macro_rules! backend_contract_tests {
             #[tokio::test(flavor = "multi_thread")]
             async fn conflict_preserves_atomicity_contract() {
                 test_conflict_preserves_atomicity($make_store)
+                    .await
+                    .expect("event store contract failed");
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn read_stream_decodes_stored_json_contract() {
+                test_read_stream_decodes_stored_json($make_store)
                     .await
                     .expect("event store contract failed");
             }

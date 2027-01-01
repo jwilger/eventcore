@@ -78,13 +78,12 @@ disk.
 
 The code did not change. What it can rely on did.
 
-The event type is now a storage format. The in-memory store hands a command
-back clones of the Rust values that were appended. A database store hands
-back JSON decoded with `serde`, possibly written by an older version of your
-program. From now on, renaming a variant, removing a field or changing a
-field's type can make stored events undecodable. A command that reads such an
-event fails with `CommandError::EventStoreError`. A projection that selects
-it stops by default with `ProjectionError::Failed`, leaving the checkpoint
+Both stores decode events from JSON with `serde`. What changes is that the
+JSON now outlives the program that wrote it. Renaming a variant, adding a
+required field or changing a field's type can make events from an earlier
+release undecodable. A command that reads such an event fails with
+`CommandError::EventStoreError`. A projection that selects it stops by
+default with `ProjectionError::Failed`, leaving the checkpoint
 before that event. Read [Evolve event schemas](../how-to/schema-evolution.md)
 before changing an event that has been stored, and treat the string returned by
 `event_type_name` as permanent.

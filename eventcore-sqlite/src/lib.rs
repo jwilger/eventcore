@@ -789,8 +789,7 @@ impl EventStore for SqliteEventStore {
     /// deserialize as `E` yields [`EventStoreError::DeserializationFailed`], and
     /// a SQLite error, including a missing table, yields
     /// [`EventStoreError::StoreFailure`]. An event stored as a different type
-    /// is returned as `E` whenever its JSON happens to fit
-    /// ([#62](https://github.com/jwilger/eventcore/issues/62)).
+    /// is returned as `E` whenever its JSON fits, regardless of routing name.
     ///
     /// The read holds the store's connection until the returned stream is
     /// exhausted or dropped, with at most 64 events buffered ahead of the

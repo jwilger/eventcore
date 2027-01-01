@@ -97,7 +97,7 @@ commands.
 Member facts and copy facts share one enum because a command names a single
 `Event` type, and EventCore decodes every stream the command reads as that
 type. Lending, in the next chapter, reads a member's stream and a copy's stream
-in one decision, so both streams must hold the same Rust type. The rule of
+in one decision, so its event type must decode both histories. The rule of
 thumb is one event enum for each set of streams that any command reads
 together, which for this library is one enum for everything.
 [Events](../concepts/events.md) covers how that scales.

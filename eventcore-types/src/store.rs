@@ -88,9 +88,9 @@ pub struct StreamWriteEntry {
     pub stream_id: StreamId,
     /// The event value itself, type-erased.
     ///
-    /// A backend that keeps events in memory can store this box and downcast
-    /// it when the stream is read. A backend that stores JSON ignores it and
-    /// uses [`event_data`](Self::event_data).
+    /// Retained for compatibility. Persist [`event_data`](Self::event_data)
+    /// for replay: downcasting this box would skip deserialization and reject
+    /// compatible readers written as a different Rust type.
     pub event: Box<dyn std::any::Any + Send>,
     /// The event's type name, from [`Event::event_type_name`]. Store it with
     /// the event, because [`EventReader::read_events`](crate::EventReader::read_events)
@@ -419,21 +419,18 @@ pub trait EventStore: Sync {
     ///
     /// The returned [`EventStream`] yields the stream's events oldest first,
     /// each deserialized into `E`. The executor folds the items as they
-    /// arrive, so a backend should produce them incrementally where it can;
-    /// the in-memory and filesystem backends build the whole stream first
-    /// ([#107](https://github.com/jwilger/eventcore/issues/107)). A stream
-    /// that has never been written to is not an error: return `Ok` with a
+    /// arrive, so produce them incrementally. The memory and file stores
+    /// capture the current length and decode one item per poll; later appends
+    /// are not part of that read. For an unwritten stream, return `Ok` with a
     /// stream that yields nothing. For a stream of more than 64 events the
     /// SQLite backend holds its one connection until the returned stream is
     /// drained or dropped, so every other call on that store waits meanwhile
     /// ([#121](https://github.com/jwilger/eventcore/issues/121)).
     ///
     /// `E` is the reader's event type, which need not be the type that wrote
-    /// the events. The durable backends accept any stored event whose JSON
-    /// deserializes into `E`, while the in-memory backend compares Rust types
-    /// and never deserializes
-    /// ([#62](https://github.com/jwilger/eventcore/issues/62),
-    /// [#101](https://github.com/jwilger/eventcore/issues/101)).
+    /// the events. Deserialize the stored JSON into `E` without checking
+    /// Rust type identity or the routing name. Include a discriminant in the
+    /// payload if otherwise compatible shapes must not be interchanged.
     ///
     /// # Errors
     ///

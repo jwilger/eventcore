@@ -37,8 +37,8 @@
 //!   [`StoreStatus::integrity_failures`].
 //!
 //! The store reads every transaction file when it opens and keeps the history
-//! in memory, and [`read_stream`](eventcore_types::EventStore::read_stream)
-//! decodes a whole stream before it returns ([#107](https://github.com/jwilger/eventcore/issues/107)). Reads
+//! in memory. [`read_stream`](eventcore_types::EventStore::read_stream)
+//! decodes one event per poll from that index, outside the lock. Reads
 //! and appends suit histories of thousands or tens of thousands of commands,
 //! not millions, and not a service that runs as several writing processes.
 //!
@@ -234,7 +234,7 @@ use std::sync::{Arc, RwLock};
 use eventcore_types::{
     CommandStateSnapshot, CommandStateSnapshotId, Event, EventDecodeError, EventFilter, EventPage,
     EventRead, EventReader, EventStore, EventStoreError, EventStream, EventStreamSlice, Operation,
-    StreamId, StreamPosition, StreamVersion, StreamWriteEntry, StreamWrites,
+    StreamId, StreamPosition, StreamVersion, StreamWrites,
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -251,7 +251,7 @@ use config::Roots;
 use coordination::StoreLockGuard;
 use format::{
     Decision, FORMAT_VERSION, TransactionHeader, WriteFailure, parse_transaction, replace_file,
-    serialize_transaction,
+    serialize_transaction, single_line_payload,
 };
 use index::{Index, IndexedEvent, build_envelopes, scan_index};
 
@@ -260,7 +260,7 @@ struct Shared {
     roots: Roots,
     replica_id: Uuid,
     config: FsConfig,
-    index: RwLock<Index>,
+    index: Arc<RwLock<Index>>,
     append_lock: Arc<tokio::sync::Mutex<()>>,
     _store_lock: StoreLockGuard,
 }
@@ -355,7 +355,7 @@ impl FileEventStore {
                 roots,
                 replica_id,
                 config,
-                index: RwLock::new(index),
+                index: Arc::new(RwLock::new(index)),
                 append_lock: Arc::new(tokio::sync::Mutex::new(())),
                 _store_lock: store_lock,
             }),
@@ -410,47 +410,18 @@ impl EventStore for FileEventStore {
     /// Returns the events of one stream in the store's computed order,
     /// deserialized from their stored JSON as `E`.
     ///
-    /// A stream that was never written yields no events. The whole stream is
-    /// deserialized before this method returns ([#107](https://github.com/jwilger/eventcore/issues/107)). An event
-    /// whose JSON does not deserialize as `E` is yielded as an
-    /// [`EventStoreError::DeserializationFailed`] item; the read itself still
-    /// returns `Ok`. An event stored as a different type is returned as `E`
-    /// whenever its JSON happens to fit ([#62](https://github.com/jwilger/eventcore/issues/62)).
+    /// Captures the current length, then decodes one event per poll outside
+    /// the index lock. The stream keeps the index alive, not the directory
+    /// lock. A missing stream yields no events. JSON incompatible with `E`
+    /// yields [`EventStoreError::DeserializationFailed`] regardless of the
+    /// stored routing name. New writes preserve wide JSON integers. Digits
+    /// already rounded by version 3.1.0 cannot be recovered from the file.
     async fn read_stream<E: Event>(
         &self,
         stream_id: StreamId,
     ) -> Result<EventStream<E>, EventStoreError> {
-        // Events live in an in-memory index behind an `RwLock`. We deserialize
-        // each indexed event into the requested type while holding the read
-        // guard (preserving read-time linearization order), then release the
-        // lock and yield the per-event results one at a time. A per-event
-        // decode failure surfaces as an `Err` item. The executor consumes the
-        // stream incrementally; only this local index is read up front.
-        let items: Vec<Result<E, EventStoreError>> = {
-            let index = self
-                .shared
-                .index
-                .read()
-                .map_err(|_| EventStoreError::StoreFailure {
-                    operation: Operation::ReadStream,
-                })?;
-            match index.streams.get(stream_id.as_ref()) {
-                None => Vec::new(),
-                Some(stream) => stream
-                    .iter()
-                    .map(|indexed| {
-                        serde_json::from_value::<E>(indexed.event_data.clone()).map_err(|error| {
-                            EventStoreError::DeserializationFailed {
-                                stream_id: stream_id.clone(),
-                                detail: error.to_string(),
-                            }
-                        })
-                    })
-                    .collect(),
-            }
-        };
-
-        Ok(EventStream::new(futures::stream::iter(items)))
+        self.read_stream_after(stream_id, StreamVersion::new(0))
+            .await
     }
 
     /// Returns the events of one stream after the first `exclusive_version`
@@ -462,32 +433,31 @@ impl EventStore for FileEventStore {
         stream_id: StreamId,
         exclusive_version: StreamVersion,
     ) -> Result<EventStream<E>, EventStoreError> {
-        let items: Vec<Result<E, EventStoreError>> = {
-            let index = self
-                .shared
-                .index
-                .read()
-                .map_err(|_| EventStoreError::StoreFailure {
-                    operation: Operation::ReadStream,
-                })?;
-            let count: usize = exclusive_version.into();
-            match index.streams.get(stream_id.as_ref()) {
-                None => Vec::new(),
-                Some(stream) => stream
-                    .iter()
-                    .skip(count)
-                    .map(|indexed| {
-                        serde_json::from_value::<E>(indexed.event_data.clone()).map_err(|error| {
-                            EventStoreError::DeserializationFailed {
-                                stream_id: stream_id.clone(),
-                                detail: error.to_string(),
-                            }
-                        })
-                    })
-                    .collect(),
-            }
+        // Reopening after a merge creates a new index. This one only grows.
+        let index = Arc::clone(&self.shared.index);
+        let failed = || EventStoreError::StoreFailure {
+            operation: Operation::ReadStream,
         };
-
+        let start: usize = exclusive_version.into();
+        let end = index
+            .read()
+            .map_err(|_| failed())?
+            .stream_head(stream_id.as_ref());
+        let items = (start..end).map(move |offset| {
+            let payload = index
+                .read()
+                .map_err(|_| failed())?
+                .streams
+                .get(stream_id.as_ref())
+                .and_then(|stream| stream.payload(offset))
+                .ok_or_else(failed)?;
+            serde_json::from_str(payload.get()).map_err(|error| {
+                EventStoreError::DeserializationFailed {
+                    stream_id: stream_id.clone(),
+                    detail: error.to_string(),
+                }
+            })
+        });
         Ok(EventStream::new(futures::stream::iter(items)))
     }
 
@@ -572,23 +542,16 @@ impl EventStore for FileEventStore {
                 })
                 .collect();
 
-            let items: Vec<(String, &'static str, serde_json::Value)> = entries
+            let items = entries
                 .into_iter()
                 .map(|entry| {
-                    let StreamWriteEntry {
-                        stream_id,
-                        event_type,
-                        event_data,
-                        ..
-                    } = entry;
-                    // event_data is pre-serialized JSON. Parse it back into a
-                    // Value so the on-disk envelope (and its integrity anchor)
-                    // stays byte-identical to the historical representation.
-                    let event_data = serde_json::from_str::<serde_json::Value>(event_data.get())
-                        .map_err(|_| EventStoreError::StoreFailure {
-                            operation: Operation::AppendEvents,
-                        })?;
-                    Ok((stream_id.as_ref().to_string(), event_type, event_data))
+                    let data = single_line_payload(entry.event_data).map_err(|error| {
+                        EventStoreError::SerializationFailed {
+                            stream_id: entry.stream_id.clone(),
+                            detail: error.to_string(),
+                        }
+                    })?;
+                    Ok((entry.stream_id.as_ref().to_owned(), entry.event_type, data))
                 })
                 .collect::<Result<Vec<_>, EventStoreError>>()?;
             let (envelopes, new_events) = build_envelopes(&index, items);
@@ -882,7 +845,7 @@ impl EventReader for FileEventStore {
                     StreamPosition::new(*position),
                     &indexed.stream_id,
                     &indexed.event_type,
-                    serde_json::from_value(indexed.event_data.clone()),
+                    serde_json::from_str(indexed.event_data.get()),
                 )
             })
             .collect()
@@ -1197,15 +1160,14 @@ impl FileEventStore {
                 let (_, envelopes) = parse_transaction(&path)?;
                 for envelope in envelopes {
                     if envelope.stream_id == fork.stream_id().as_ref() {
-                        let event =
-                            serde_json::from_value::<E>(envelope.event_data).map_err(|error| {
-                                FsEventStoreError::Corrupted {
-                                    path: path.clone(),
-                                    detail: format!(
-                                        "branch event does not match resolver type: {error}"
-                                    ),
-                                }
-                            })?;
+                        let event = serde_json::from_str::<E>(envelope.event_data.get()).map_err(
+                            |error| FsEventStoreError::Corrupted {
+                                path: path.clone(),
+                                detail: format!(
+                                    "branch event does not match resolver type: {error}"
+                                ),
+                            },
+                        )?;
                         events.push(event);
                     }
                 }
@@ -1229,11 +1191,11 @@ impl FileEventStore {
     ) -> Result<(), FsEventStoreError> {
         let transaction_id = Uuid::now_v7();
 
-        let mut items: Vec<(String, &'static str, serde_json::Value)> =
-            Vec::with_capacity(events.len());
+        let mut items = Vec::with_capacity(events.len());
         for event in events {
-            let event_data =
-                serde_json::to_value(event).map_err(|error| FsEventStoreError::Corrupted {
+            let event_data = serde_json::value::to_raw_value(event)
+                .and_then(single_line_payload)
+                .map_err(|error| FsEventStoreError::Corrupted {
                     path: self.shared.roots.root.clone(),
                     detail: format!("failed to serialize resolution event: {error}"),
                 })?;

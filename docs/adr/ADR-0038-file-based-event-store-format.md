@@ -143,7 +143,7 @@ one event envelope per line**, in entry order.
   one.
 - `event_type` — the static event-type name, mirroring the value backends
   already persist for filtering.
-- `event_data` — the serialized event payload (`serde_json::Value`).
+- `event_data` — the serialized event payload, embedded as JSON, not a quoted string. Implementation update (#209): retain the raw JSON rather than converting through `serde_json::Value`, which could round wide integers. Literal line breaks in JSON whitespace are removed to maintain one record per line. The format and the integrity check over the stored bytes are unchanged.
 - `metadata` — `{}` in Layer 1, mirroring the sqlite backend's current
   behavior; present in the schema for forward compatibility.
 

@@ -24,12 +24,18 @@ use crate::merge::Fork;
 /// existed still deserialize — they simply skip the read-time fsck.
 pub(crate) const FORMAT_VERSION: u32 = 2;
 
-/// One line of a transaction file: either the header (line 1) or an event.
+/// Only the header uses an internally tagged enum. Serde buffers the contents
+/// of such enums, so using one for events would lose the raw JSON payload.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "record", rename_all = "snake_case")]
-enum Line {
+enum HeaderLine {
     Header(TransactionHeader),
-    Event(EventEnvelope),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EventRecord {
+    Event,
 }
 
 /// A decision covers precisely the divergent stream writes presented to the
@@ -69,13 +75,14 @@ pub(crate) struct TransactionHeader {
 /// One event envelope (lines 2..N of a transaction file).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct EventEnvelope {
+    pub(crate) record: EventRecord,
     pub(crate) event_id: Uuid,
     pub(crate) stream_id: String,
     /// Writer's locally-assigned version. Advisory: the authoritative version
     /// is computed at read time by linearization (ADR-0039).
     pub(crate) stream_version: usize,
     pub(crate) event_type: String,
-    pub(crate) event_data: serde_json::Value,
+    pub(crate) event_data: Box<serde_json::value::RawValue>,
     pub(crate) metadata: serde_json::Value,
 }
 
@@ -123,12 +130,8 @@ fn split_header_payload<'a>(
 }
 
 fn parse_header(header_line: &str, path: &Path) -> Result<TransactionHeader, FsEventStoreError> {
-    match serde_json::from_str::<Line>(header_line) {
-        Ok(Line::Header(header)) => Ok(header),
-        Ok(Line::Event(_)) => Err(FsEventStoreError::Corrupted {
-            path: path.to_path_buf(),
-            detail: "first line is not a header".to_string(),
-        }),
+    match serde_json::from_str::<HeaderLine>(header_line) {
+        Ok(HeaderLine::Header(header)) => Ok(header),
         Err(error) => Err(FsEventStoreError::Corrupted {
             path: path.to_path_buf(),
             detail: format!("invalid header line: {error}"),
@@ -142,14 +145,8 @@ fn parse_events(payload: &str, path: &Path) -> Result<Vec<EventEnvelope>, FsEven
         if line.trim().is_empty() {
             continue;
         }
-        match serde_json::from_str::<Line>(line) {
-            Ok(Line::Event(event)) => events.push(event),
-            Ok(Line::Header(_)) => {
-                return Err(FsEventStoreError::Corrupted {
-                    path: path.to_path_buf(),
-                    detail: "unexpected header record among events".to_string(),
-                });
-            }
+        match serde_json::from_str::<EventEnvelope>(line) {
+            Ok(event) => events.push(event),
             Err(error) => {
                 return Err(FsEventStoreError::Corrupted {
                     path: path.to_path_buf(),
@@ -210,7 +207,7 @@ pub(crate) fn serialize_transaction(
 ) -> Result<String, EventStoreError> {
     let mut event_lines: Vec<String> = Vec::with_capacity(events.len());
     for event in events {
-        event_lines.push(serialize_line(&Line::Event(event.clone()))?);
+        event_lines.push(serialize_line(event)?);
     }
     // The payload is the event lines plus the trailing newline — exactly the
     // bytes loaded as `payload` on read, so the anchor recomputes identically.
@@ -219,14 +216,28 @@ pub(crate) fn serialize_transaction(
 
     let mut header = header.clone();
     header.content_hash = Some(content_hash(&payload));
-    let header_line = serialize_line(&Line::Header(header))?;
+    let header_line = serialize_line(&HeaderLine::Header(header))?;
     Ok(format!("{header_line}\n{payload}"))
 }
 
-fn serialize_line(line: &Line) -> Result<String, EventStoreError> {
+fn serialize_line(line: &impl Serialize) -> Result<String, EventStoreError> {
     serde_json::to_string(line).map_err(|_| EventStoreError::StoreFailure {
         operation: Operation::AppendEvents,
     })
+}
+
+/// A nested RawValue can contain literal line breaks. In valid JSON these
+/// are whitespace outside strings. Normalize before indexing as well as
+/// writing so that reopening the transaction gives the very same payload.
+pub(crate) fn single_line_payload(
+    payload: Box<serde_json::value::RawValue>,
+) -> serde_json::Result<Box<serde_json::value::RawValue>> {
+    if !payload.get().contains(['\r', '\n']) {
+        return Ok(payload);
+    }
+    let mut json = String::from(Box::<str>::from(payload));
+    json.retain(|ch| !matches!(ch, '\r' | '\n'));
+    serde_json::value::RawValue::from_string(json)
 }
 
 /// A rename publishes the entire transaction, even if the directory flush

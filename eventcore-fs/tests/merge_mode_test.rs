@@ -80,6 +80,87 @@ async fn canonical_order(root: &Path, stream: &StreamId) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn reads_a_pre_raw_payload_transaction_with_its_original_integrity_anchor() {
+    // Given: a fixed v2 envelope, independent of the current writer.
+    let root = TempDir::new().expect("root");
+    let events = root.path().join("events");
+    fs::create_dir(&events).expect("events");
+    let path = events.join("01937777-1111-7222-8333-444444444443.jsonl");
+    let transaction = concat!(
+        r#"{"record":"header","format_version":2,"transaction_id":"01937777-1111-7222-8333-444444444443","replica_id":"01937777-1111-7222-8333-444444444442","parent_transaction_ids":[],"created_at":"2024-11-30T00:00:00Z","stream_bases":{"legacy":0},"content_hash":"b68470309db7df1d9cb83e13dc56924b47fe35f84ae16f9c40e9ac56fe2d7c88"}"#,
+        "\n",
+        r#"{"record":"event","event_id":"01937777-1111-7222-8333-444444444444","stream_id":"legacy","stream_version":1,"event_type":"Note","event_data":{"stream_id":"legacy","text":"hello"},"metadata":{}}"#,
+        "\n",
+    );
+    fs::write(&path, transaction).expect("transaction");
+    // When: opening and replaying the existing transaction.
+    let stream = StreamId::try_new("legacy").expect("stream");
+    let texts = canonical_order(root.path(), &stream).await;
+    // Then: no conversion or rewrite is needed.
+    assert_eq!(texts, ["hello"]);
+    assert_eq!(fs::read_to_string(path).expect("read back"), transaction);
+}
+
+#[tokio::test]
+async fn merge_resolver_reads_and_emits_wide_integers_without_rounding() {
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct Balance {
+        stream: StreamId,
+        amount: u128,
+    }
+    impl Event for Balance {
+        fn stream_id(&self) -> &StreamId {
+            &self.stream
+        }
+        fn event_type_name() -> &'static str {
+            "Balance"
+        }
+    }
+    // Given: independent writes to the same stream, both outside u64.
+    let a = TempDir::new().expect("a");
+    let b = TempDir::new().expect("b");
+    let stream = StreamId::try_new("balance").expect("id");
+    for (dir, amount) in [(&a, u128::MAX), (&b, u128::MAX - 1)] {
+        let store = FileEventStore::open(dir.path()).expect("open");
+        let writes = StreamWrites::new()
+            .register_stream(stream.clone(), StreamVersion::new(0))
+            .expect("register")
+            .append(Balance {
+                stream: stream.clone(),
+                amount,
+            })
+            .expect("write");
+        let _ = store.append_events(writes).await.expect("append");
+    }
+    union_events(b.path(), a.path());
+    // When: the resolver selects the higher balance.
+    let store = FileEventStore::open(a.path()).expect("merged");
+    let report = store
+        .reconcile::<Balance, _>(|context| {
+            let mut rows: Vec<_> = context.branches().iter().flat_map(|b| b.events()).collect();
+            rows.sort_by_key(|event| event.amount);
+            assert_eq!([rows[0].amount, rows[1].amount], [u128::MAX - 1, u128::MAX]);
+            ResolutionOutcome::Resolve(vec![rows[1].clone()])
+        })
+        .await
+        .expect("resolve");
+    assert_eq!(report.resolved_count(), 1);
+    drop(store);
+    // Then: the separately serialized resolution survives reopening.
+    let reopened = FileEventStore::open(a.path()).expect("reopen");
+    let rows = collect_events(
+        reopened
+            .read_stream::<Balance>(stream)
+            .await
+            .expect("stream"),
+    )
+    .await
+    .expect("replay");
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[2].amount, u128::MAX);
+}
+
+#[tokio::test]
 async fn two_clones_converge_after_union_merge() {
     let dir_a = TempDir::new().expect("temp a");
     let dir_b = TempDir::new().expect("temp b");

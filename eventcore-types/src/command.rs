@@ -508,10 +508,9 @@ pub trait CommandLogic: CommandStreams + Send + Sync {
     /// stream that holds an event of another shape fails the read, and with it
     /// the command, with
     /// [`EventStoreError::DeserializationFailed`](crate::EventStoreError::DeserializationFailed).
-    /// The durable backends decide this by deserializing the stored JSON and
-    /// the in-memory backend by comparing Rust types, so they disagree about
-    /// a stream that holds two event types with compatible JSON
-    /// ([#62](https://github.com/jwilger/eventcore/issues/62)).
+    /// All shipped stores accept compatible JSON even when the original
+    /// Rust type or routing name differs. Use a tagged enum when the meaning
+    /// of a record depends on which event was written.
     type Event: Event;
 
     /// The command state: what [`handle`](Self::handle) needs to know about

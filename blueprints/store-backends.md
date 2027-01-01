@@ -37,8 +37,8 @@ Per-backend streaming behavior:
 | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
 | PostgreSQL | Lazy `sqlx` `query(...).fetch(&pool)` over a cloned pool — rows pulled incrementally (real win)                                          |
 | SQLite     | `spawn_blocking` reads rows and sends them over a bounded `tokio::sync::mpsc` channel (backpressure); the async stream deserializes each |
-| In-Memory  | Per-event downcast + clone materialized under the lock, then yielded one at a time (data already in memory)                              |
-| File       | Per-event deserialize under the index read guard preserving linearization order, then yielded one at a time                              |
+| In-Memory  | Capture the stream length at open, then decode one shared JSON payload per poll outside the mutex                                        |
+| File       | Capture the length in the current index at open, then decode one indexed payload per poll outside the read lock                          |
 
 A per-row/per-event decode failure is yielded as `EventStoreError::DeserializationFailed`, preserving the cross-backend type-mismatch contract.
 
@@ -85,12 +85,12 @@ A per-row/per-event decode failure is yielded as `EventStoreError::Deserializati
 
 ## In-Memory Backend
 
-**Storage:** `Mutex<StoreData>` with `HashMap<StreamId, Vec<Box<dyn Any>>>` per stream and a `Vec<GlobalLogEntry>` for global ordering.
+**Storage:** `Arc<Mutex<StoreData>>` with `HashMap<StreamId, Vec<Arc<RawValue>>>` and a `Vec<GlobalLogEntry>` for global ordering.
 
 **Key features:**
 
-- Type erasure via `Box<dyn Any + Send>` with downcast on read
-- Zero dependencies beyond std
+- Both indexes share the same serialized event. As in the durable stores,
+  command reads accept compatible JSON regardless of the stored routing name.
 - All-or-nothing atomicity via single mutex lock
 - Suitable for testing and single-process development
 

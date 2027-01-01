@@ -267,19 +267,17 @@ part of the stored format.
 > **Warning:** If you tighten such a rule, stored events that break the new
 > rule stop deserializing. Commands that read those streams fail with
 > `EventStoreError::DeserializationFailed`, and `run_projection` by default
-> stops at the first such event it selects. The in-memory store deserializes
-> for projections but not for commands ([#101]), so test command reads against
-> a durable store. To tighten a rule, add a new variant with a new type, as
-> [Evolve event schemas](../how-to/schema-evolution.md) describes.
+> stops at the first such event it selects. You can test both paths with old
+> events in the in-memory store. To tighten a rule, add a new variant with
+> a new type, as [Evolve event schemas](../how-to/schema-evolution.md) describes.
 
 ## Share one event enum, and review every fold when it grows
 
 A command has a single `Event` type, and every event in every stream it reads
-is deserialized into it ([Events](events.md#how-commands-read-events)). Streams
-that any command might read together therefore share one enum, which for most
-applications means one enum. A second enum is safe only for streams that no
-command will ever combine with the first, such as a separate bounded context
-with its own stream ID prefix.
+is deserialized into it ([Events](events.md#how-commands-read-events)). Use
+one enum for streams that any command might read together so that the command
+can decode them all. A separate bounded context with its own stream ID prefix
+and no shared commands is a natural place for a second enum.
 
 A wildcard arm in `apply` is the norm, because a command folds only the
 variants its decision needs. Its cost is that a newly added variant is ignored
@@ -310,4 +308,3 @@ moves.
 [`Event::event_type_name()`]: https://docs.rs/eventcore/latest/eventcore/trait.Event.html#tymethod.event_type_name
 [`Projector::name()`]: https://docs.rs/eventcore/latest/eventcore/trait.Projector.html#tymethod.name
 [`command_state_snapshot_id`]: https://docs.rs/eventcore/latest/eventcore/trait.CommandLogic.html#method.command_state_snapshot_id
-[#101]: https://github.com/jwilger/eventcore/issues/101
