@@ -215,7 +215,7 @@ None of these errors is retried.
 
 | Type | Variant | Occurs when | What to do |
 | --- | --- | --- | --- |
-| [`SqliteEventStoreError`](https://docs.rs/eventcore-sqlite/3.1.0/eventcore_sqlite/enum.SqliteEventStoreError.html) | `ConnectionFailed(rusqlite::Error)` | The database file could not be opened or configured | Check the path, permissions, and encryption key |
+| [`SqliteEventStoreError`](https://docs.rs/eventcore-sqlite/3.1.0/eventcore_sqlite/enum.SqliteEventStoreError.html) | `ConnectionFailed(rusqlite::Error)` | The event or checkpoint store could not open or configure the file. A key was supplied but SQLCipher was unavailable, or the key did not unlock the file | Check the path and permissions. For a keyed database, [enable SQLCipher](../how-to/sqlite.md#encrypt-the-database) and verify the key |
 | `SqliteEventStoreError` | `MigrationFailed(rusqlite::Error)` | `migrate` failed | Read the wrapped error |
 | `SqliteEventStoreError` | `TaskFailed(String)` | The blocking task that runs the database call panicked or was cancelled | Read the message |
 | [`SqliteCheckpointError`](https://docs.rs/eventcore-sqlite/3.1.0/eventcore_sqlite/enum.SqliteCheckpointError.html) | `DatabaseError(rusqlite::Error)` | A checkpoint query failed | Read the wrapped error |
