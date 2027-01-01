@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v1.0.1
 
 ## [Unreleased]
 
+## [4.0.0](https://github.com/jwilger/eventcore/compare/eventcore-v3.1.0...eventcore-v4.0.0) - 2027-01-01
+
+### Bug Fixes
+
+- *(sqlite)* reject configured keys when SQLCipher is unavailable
+- *(projection)* account for every selected row before advancing
+- *(postgres)* deprecate UUID-checkpointed projection runs
+- *(projection)* select historical event names and match literal prefixes
+- *(command)* validate no-ops and multi-stream refusals
+- *(postgres)* [**breaking**] share projector locks and await leadership handoff
+- *(projections)* [**breaking**] distinguish standby contention and fence lost leaders
+- *(stores)* [**breaking**] preserve backend causes and identify the failed operation
+- *(snapshots)* replay unusable caches before reading stream tails
+
+### Documentation
+
+- *(guide)* add the EventCore guide as a tested mdBook
+- rewrite the API documentation for every crate
+
 ## [3.1.0](https://github.com/jwilger/eventcore/compare/eventcore-v3.0.0...eventcore-v3.1.0) - 2026-12-31
 
 ### Dependencies

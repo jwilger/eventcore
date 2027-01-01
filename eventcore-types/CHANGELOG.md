@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v1.0.1
 
 ## [Unreleased]
 
+## [4.0.0](https://github.com/jwilger/eventcore/compare/eventcore-types-v3.1.0...eventcore-types-v4.0.0) - 2027-01-01
+
+### Bug Fixes
+
+- *(projection)* account for every selected row before advancing
+- *(postgres)* deprecate UUID-checkpointed projection runs
+- *(projection)* select historical event names and match literal prefixes
+- *(command)* validate no-ops and multi-stream refusals
+- *(fs)* bind cached command state to canonical stream prefixes
+- *(fs)* publish renamed transactions even when bookkeeping fails
+- *(fs)* [**breaking**] validate file projection positions against visible history
+- *(sqlite)* [**breaking**] coordinate projector leadership across file openers
+- *(postgres)* [**breaking**] share projector locks and await leadership handoff
+- *(projections)* [**breaking**] distinguish standby contention and fence lost leaders
+- *(stores)* match stream globs consistently before pagination
+- *(stores)* [**breaking**] replay stored JSON incrementally without rounding integers
+- *(stores)* protect SQL event history and allow append-only PostgreSQL roles
+- *(postgres)* verify version conflicts before retrying an insert
+- *(stores)* [**breaking**] preserve backend causes and identify the failed operation
+- *(sqlite)* reserve writes before validation and release paged reads
+- *(snapshots)* replay unusable caches before reading stream tails
+
+### Documentation
+
+- rewrite the API documentation for every crate
+
 ## [3.1.0](https://github.com/jwilger/eventcore/compare/eventcore-types-v3.0.0...eventcore-types-v3.1.0) - 2026-12-31
 
 ### Dependencies
