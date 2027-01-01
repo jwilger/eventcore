@@ -17,7 +17,7 @@ Git is a textual, line-oriented merge tool. It knows nothing about event sourcin
 **Key forces:**
 
 1. **Merges must never produce textual conflicts.** A conflicting merge halts the user mid-flow, demands manual resolution of a file format they should never have to read, and risks them "resolving" the conflict by hand-editing immutable event data. The format must make conflicts structurally impossible for the additive case.
-2. **The events directory is the single source of truth.** Everything else the store writes — staging files, the rebuildable index, projection checkpoints, coordinator lock files, this clone's replica identity — is derived or machine-local. Committing any of it pollutes history, causes spurious merge churn, and (in the case of replica identity, ADR-0044) actively breaks the merge-mode causality model by sharing a per-clone identity across clones.
+2. **The events directory is the single source of truth.** Everything else the store writes — staging files, the local ingestion log, projection checkpoints, coordinator lock files, this clone's replica identity — is derived or machine-local. Committing any of it pollutes history, causes spurious merge churn, and (in the case of replica identity, ADR-0044) actively breaks the merge-mode causality model by sharing a per-clone identity across clones.
 3. **Git is not a trusted, well-behaved peer.** A user can hand-edit a committed file, a `git merge` can be aborted partway, a `merge=union` driver can silently splice two files together, and a fresh clone arrives with none of the local state the store normally maintains. The store cannot assume the file set on disk is the file set it last wrote. It must treat whatever files are present as authoritative at read time and degrade gracefully — surfacing problems through diagnostics, never through a crash or a silent data loss.
 4. **Safety must be layered.** No single mechanism is sufficient. File immutability prevents conflicts in the common case; a defensive merge driver protects the additive case when git tooling is involved; a read-time integrity check catches edits that a merge driver would otherwise mask; dangling-transaction handling absorbs incomplete merges. Each layer covers a failure mode the others do not.
 
@@ -49,7 +49,7 @@ locks/
 ```
 
 - `tmp/` — atomic-write staging; never part of history.
-- `index/` — the rebuildable read-model cache; fully reconstructable from `events/` (ADR-0039), so committing it would be redundant and would generate merge churn.
+- `index/` — this clone's ingestion order. Unlike canonical order (ADR-0039), it cannot be recovered exactly from `events/`. Rebuilding it may invalidate local checkpoints (ADR-0055).
 - `checkpoints/` — per-subscription projection progress; local to each clone's projections.
 - `locks/` — projector coordinator advisory lock files (ADR-0040); meaningless outside the running process.
 - `.eventcore/replica_id` — **this clone's identity** (ADR-0044). Committing it would share one identity across every clone, defeating merge-mode causality. It is intentionally per-clone and gitignored.
@@ -127,7 +127,7 @@ Trust the union merge driver to keep merges safe and skip the content-hash integ
 
 Commit the rebuildable index and per-clone state so a fresh clone need not rebuild on open.
 
-**Rejected because** every one of those artifacts is either derived (the index and checkpoints, fully reconstructable from `events/`) or machine-local (replica identity, locks). Committing derived state causes constant merge churn and the risk of an index that disagrees with the events it indexes. Committing replica identity is actively harmful: it would share one identity across every clone, breaking the per-clone attribution that merge-mode causality (ADR-0044) depends on. The startup cost of rebuilding from the source of truth is the correct price for keeping history clean and identity per-clone.
+**Rejected because** the canonical index is derived and the ingestion log, checkpoints, replica identity and locks are machine-local. Committing derived state causes constant merge churn and the risk of an index that disagrees with the events it indexes. Committing replica identity is actively harmful: it would share one identity across every clone, breaking the per-clone attribution that merge-mode causality (ADR-0044) depends on. The startup cost of rebuilding from the source of truth is the correct price for keeping history clean and identity per-clone.
 
 ### Alternative 4: Treat a missing-parent transaction as a hard error on open
 

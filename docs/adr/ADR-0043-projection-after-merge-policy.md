@@ -137,10 +137,11 @@ canonical position. This resolves the corruption from the Context section:
 the merge-introduced event is _behind_ in canonical order but _ahead_ in
 local-ingestion order, so the cursor reaches it.
 
-Because local-ingestion order is per-replica, it is machine-local and
-gitignored (it is part of the rebuildable index, ADR-0039); it is never
-committed and never expected to agree across replicas. Only canonical order —
-derived from immutable recorded fields — is shared.
+Local-ingestion order is machine-local and gitignored. Only canonical order
+is reconstructable from the shared files. The fresh-position guarantee applies
+only to previously unseen events. Restoring a hidden event or rebuilding a
+lost log can change a checkpoint's prefix. ADR-0055 requires rejecting that
+resume and rebuilding the model and checkpoint together.
 
 ### (b) A topology-generation counter enables rebuild-from-zero
 

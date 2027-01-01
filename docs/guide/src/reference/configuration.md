@@ -272,8 +272,9 @@ can also produce this warning; it does not affect `is_clean()`.
 | Store lock | `<root>/.lock` | No |
 | Generated on first open, if absent | `<root>/.gitignore`, `<root>/.gitattributes` | Yes |
 
-[Store events in files and merge with git](../how-to/file-store.md) describes
-the layout and the `git` workflow.
+Keep the local ingestion log with your checkpoints. Losing it can change
+which events a position covers. The reader rejects mismatched checkpoints
+and sequence-only positions from 3.1.0. See [Recover a file projection](../how-to/file-store.md#recover-a-file-projection).
 
 ## Test stores
 

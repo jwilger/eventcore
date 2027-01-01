@@ -194,8 +194,11 @@ naturally repeatable, and incrementing a counter is not.
 [Make `apply` idempotent](../how-to/projections-in-production.md#make-apply-idempotent)
 gives the techniques. The same holds for anything else `apply` does: a
 projector that sends an email or calls another service does so at least once
-per event. `apply` receives the event and its position and no event ID, so use
-the position as the deduplication key on the receiving side.
+per event. `apply` receives the event and its position but no separate event
+ID. A position can identify a retry within one delivery history, but file
+positions can change after a checkout or rebuild. Use a stable identifier in
+the event to deduplicate external effects across histories, or disable those
+effects when [replaying a file projection](../how-to/file-store.md#recover-a-file-projection).
 
 The checkpoint and the read model must have the same lifetime. The runner
 cannot tell that a read model has been lost:

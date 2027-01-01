@@ -37,13 +37,14 @@ pub enum FsEventStoreError {
     /// A file the store depends on does not have the expected content.
     ///
     /// Raised when a transaction file, the replica identity or the ingestion
-    /// log does not parse. A cycle in the transaction graph names the
-    /// `events/` directory instead of one file. Restore the affected files from
-    /// git history or a backup. Opening repairs an unterminated final line of
-    /// `index/ingestion.log` but rejects malformed complete records.
-    /// Rebuilding `index/` may renumber positions
-    /// ([#137](https://github.com/jwilger/eventcore/issues/137)), so delete `checkpoints/` with them and let every projector
-    /// rebuild. Deleting `.eventcore/` gives the clone a new replica identity
+    /// log does not parse. A cycle or a repeated transaction or event ID names
+    /// the `events/` directory. Restore the intended files from git or a backup.
+    /// Opening repairs a torn final line of `index/ingestion.log` but rejects
+    /// malformed records, repeated event IDs and sequences that do not count
+    /// up from one. Restore a matching log or rebuild the index. If that
+    /// changes a checkpoint's history, the reader rejects it; replay into an
+    /// empty model with a fresh checkpoint.
+    /// Deleting `.eventcore/` gives the clone a new replica identity
     /// and discards its command-state snapshots.
     ///
     /// `reconcile` rejects histories with missing parents or rejected files

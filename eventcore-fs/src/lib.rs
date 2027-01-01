@@ -188,9 +188,11 @@
 //! traits, so wrap the three in a struct of your own that forwards to them.
 //! Events are delivered in the order this clone first saw them; after a merge
 //! that is not stream order, and two clones deliver the same events in
-//! different orders. A branch switch that removes transactions can invalidate
-//! a checkpoint. Use separate working directories or rebuild affected models
-//! from the start when switching histories ([#193](https://github.com/jwilger/eventcore/issues/193)).
+//! different orders. The reader rejects checkpoints whose history changed
+//! after a branch switch or index rebuild. It also rejects sequence-only
+//! checkpoints from 3.1.0. Start with an empty read model and a fresh
+//! checkpoint in those cases. Use separate working directories and models
+//! for branches that replace one another's history.
 //!
 //! # Items
 //!
@@ -315,8 +317,9 @@ impl FileEventStore {
     ///   created, read, locked or flushed. `Full` requires a Unix filesystem
     ///   supporting directory sync; this is checked before accepting writes.
     /// - [`FsEventStoreError::Corrupted`] if a transaction file, the replica
-    ///   identity or a complete ingestion log record does not parse, or if transaction
-    ///   parent links form a cycle. A transaction file
+    ///   identity or a complete ingestion log record does not parse, if log
+    ///   assignments conflict or have gaps, if transactions or events repeat
+    ///   an ID, or if transaction parent links form a cycle. A transaction file
     ///   whose events merely fail their hash does not fail `open`; it is
     ///   reported by [`StoreStatus::integrity_failures`].
     ///
@@ -782,16 +785,14 @@ fn write_local_file(
 ///
 /// Each event gets a local sequence number when the clone first sees it,
 /// whether it was appended here or arrived through a merge, and the sequence is
-/// kept in `index/`. An event's [`StreamPosition`] encodes that number. A
-/// previously unseen event arrives after everything already ingested, even
-/// when it sorts earlier in its stream. An event removed by a checkout and
-/// restored by a merge keeps its old position, possibly behind the checkpoint.
-/// Use separate working directories or rebuild after switching branches.
+/// kept in `index/`. Previously unseen events arrive after everything already
+/// ingested, even when they sort earlier in a stream. Restored events can
+/// reappear earlier in the sequence. Rebuilding `index/` can change the order.
 ///
-/// A position means something only in the clone that produced it. Do not send
-/// one to another clone or compare positions from two clones. If `index/` is
-/// deleted the numbering is rebuilt from scratch and existing checkpoints
-/// point at the wrong events, so delete `checkpoints/` with it.
+/// Each [`StreamPosition`] identifies both the sequence and the ordered event
+/// IDs visible up to that point, including events outside the filter. Both
+/// read methods check this prefix before selecting a page. Do not transfer
+/// positions between clones or reuse them with a different filter.
 impl EventReader for FileEventStore {
     type Error = EventStoreError;
 
@@ -806,10 +807,12 @@ impl EventReader for FileEventStore {
     ///
     /// # Errors
     ///
-    /// Returns [`EventStoreError::StoreFailure`] if the index lock is poisoned
-    /// or ingestion order could not be persisted (repair storage and reopen),
-    /// or [`EventStoreError::DeserializationFailed`] if a selected event does
-    /// not decode as `E`.
+    /// Returns [`EventStoreError::StoreFailure`] if the index lock is poisoned,
+    /// ingestion order could not be persisted (repair storage and reopen), or
+    /// the position is absent, predates prefix checks or no longer matches
+    /// the history (rebuild the model and checkpoint from the beginning).
+    /// Returns [`EventStoreError::DeserializationFailed`] if a selected event
+    /// does not decode as `E`.
     async fn read_events<E: Event>(
         &self,
         filter: EventFilter,
@@ -853,13 +856,14 @@ impl EventReader for FileEventStore {
         // delivered in the order this replica became aware of them, and the
         // cursor is the local-ingestion position — not the canonical event id.
         // Only events new to this working copy receive fresh positions.
-        index
-            .by_ingestion
+        let remaining = index.events_after(after).ok_or_else(|| {
+            tracing::error!(?after, "file checkpoint does not match the current delivery history; rebuild the read model and checkpoint from the beginning");
+            EventStoreError::StoreFailure {
+                operation: Operation::ReadStream,
+            }
+        })?;
+        remaining
             .iter()
-            .filter(|(position, _)| match after {
-                None => true,
-                Some(after_position) => *position > after_position,
-            })
             .filter(|(_, indexed)| match prefix {
                 None => true,
                 Some(prefix) => indexed.stream_id.starts_with(prefix.as_ref()),
@@ -1322,8 +1326,7 @@ impl FileEventStore {
                 .entry(indexed.stream_id.clone())
                 .or_default()
                 .push(indexed.clone());
-            let (_position, entry) = index.ingest_appended(indexed);
-            new_entries.push(entry);
+            new_entries.push(index.ingest_appended(indexed));
         }
         if !index.ingestion_failed
             && let Err(error) = index.log.persist(roots, &new_entries, fsync)

@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::config::{FsyncPolicy, Roots};
 use crate::error::FsEventStoreError;
 use crate::format::{EventEnvelope, LoadedTransaction, TransactionHeader, load_transaction};
-use crate::ingestion::{IngestionLog, position_from_seq};
+use crate::ingestion::{DeliveryPrefix, IngestionLog};
 use crate::merge_index::MergeIndex;
 
 /// An event as held in the in-memory linearized index.
@@ -52,7 +52,8 @@ pub(crate) struct Index {
     /// This is the order the `EventReader` cursor advances through, so it is
     /// sorted ascending by position. Only previously unseen events sort
     /// after everything already ingested.
-    pub(crate) by_ingestion: Vec<(Uuid, IndexedEvent)>,
+    by_ingestion: Vec<(Uuid, IndexedEvent)>,
+    delivery_prefix: DeliveryPrefix,
     /// Per-stream events in canonical order.
     pub(crate) streams: HashMap<String, CanonicalStream>,
     /// Transactions with no children — the current head(s).
@@ -97,17 +98,27 @@ impl Index {
         Some(self.streams.get(stream_id)?.0.get(offset)?.1)
     }
 
-    /// Record a newly-appended event in local-ingestion order: allocate the
-    /// next local sequence, append it to the ingestion view at the largest
-    /// position (so the view stays sorted), and return both the position UUID
-    /// to use as the cursor key and the `(event_id, seq)` entry the caller must
-    /// persist to the ingestion log.
-    pub(crate) fn ingest_appended(&mut self, indexed: IndexedEvent) -> (Uuid, (Uuid, u64)) {
+    /// Validate the complete position before filtering. A sequence alone can
+    /// refer to a different prefix after a checkout or local index rebuild.
+    pub(crate) fn events_after(&self, after: Option<Uuid>) -> Option<&[(Uuid, IndexedEvent)]> {
+        let Some(after) = after else {
+            return Some(&self.by_ingestion);
+        };
+        let offset = self
+            .by_ingestion
+            .binary_search_by_key(&after, |(position, _)| *position)
+            .ok()?;
+        Some(&self.by_ingestion[offset + 1..])
+    }
+
+    /// Extend the same visible prefix used on reopen and return the assignment
+    /// the caller must persist to the ingestion log.
+    pub(crate) fn ingest_appended(&mut self, indexed: IndexedEvent) -> (Uuid, u64) {
         let event_id = indexed.event_id;
         let seq = self.log.allocate(event_id);
-        let position = position_from_seq(seq);
+        let position = self.delivery_prefix.push(seq, event_id);
         self.by_ingestion.push((position, indexed));
-        (position, (event_id, seq))
+        (event_id, seq)
     }
 }
 
@@ -190,7 +201,12 @@ fn build_index(
             .stream_bases
             .retain(|stream, _| written.contains(stream.as_str()));
         let id = header.transaction_id;
-        let _ = headers.insert(id, header);
+        if headers.insert(id, header).is_some() {
+            return Err(FsEventStoreError::Corrupted {
+                path: roots.events.clone(),
+                detail: format!("duplicate transaction ID {id}"),
+            });
+        }
         let _ = events_by_txn.insert(id, events);
     }
 
@@ -202,12 +218,12 @@ fn build_index(
 
     // Walk events in canonical order to build the per-stream canonical view and
     // to assign a local-ingestion sequence to every event not already in the
-    // log. Events already known keep their persisted sequence (a projection
-    // checkpoint stays valid across reopen); events new to this replica — newly
+    // log. Events already known keep their persisted sequence even if the
+    // visible prefix has changed. Events new to this replica — newly
     // appended or arrived via a `git merge` — get fresh, larger sequences so a
     // cursor advances forward to cover them (ADR-0043(c)).
     let mut streams: HashMap<String, CanonicalStream> = HashMap::new();
-    let mut positioned: Vec<(Uuid, IndexedEvent)> = Vec::new();
+    let mut positioned = Vec::new();
     let mut new_entries: Vec<(Uuid, u64)> = Vec::new();
     for &transaction_id in &order {
         let events = events_by_txn.remove(&transaction_id).unwrap_or_default();
@@ -230,18 +246,33 @@ fn build_index(
                     seq
                 }
             };
-            positioned.push((position_from_seq(seq), indexed));
+            positioned.push((seq, indexed));
         }
     }
     // Local-ingestion order is the assigned sequence; sort so the cursor walks
     // events in the order this replica became aware of them.
-    positioned.sort_by_key(|(position, _)| *position);
+    positioned.sort_unstable_by_key(|(seq, _)| *seq);
+    let mut delivery_prefix = DeliveryPrefix::default();
+    let mut by_ingestion = Vec::with_capacity(positioned.len());
+    let mut previous = None;
+    for (seq, indexed) in positioned {
+        // The log is one-to-one, so equal sequences imply repeated event IDs.
+        if previous == Some(seq) {
+            return Err(FsEventStoreError::Corrupted {
+                path: roots.events.clone(),
+                detail: format!("duplicate event ID {}", indexed.event_id),
+            });
+        }
+        previous = Some(seq);
+        by_ingestion.push((delivery_prefix.push(seq, indexed.event_id), indexed));
+    }
 
     Ok((
         Index {
             merge: MergeIndex::build(&headers, order)?,
             headers,
-            by_ingestion: positioned,
+            by_ingestion,
+            delivery_prefix,
             streams,
             tips,
             log,

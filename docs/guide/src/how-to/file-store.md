@@ -321,10 +321,10 @@ notice one.
 
 > **Switching branches is different.** A checkout can remove events without
 > removing them from your read model. If a merge later restores them, they
-> keep their original positions. A projector that advanced on the other
-> branch can skip them entirely ([#193](https://github.com/jwilger/eventcore/issues/193)).
-> Use separate working directories and read models, or rebuild affected
-> models from scratch with fresh checkpoints when switching histories.
+> keep their old sequence numbers. The reader refuses to resume if events
+> disappeared or returned behind the checkpoint, even when the checkpoint
+> event itself is unchanged. Use separate working directories and models,
+> or [rebuild the affected projections](#recover-a-file-projection).
 > This applies even to projections that tolerate out-of-order delivery.
 
 ```rust,ignore
@@ -372,10 +372,38 @@ event store does not change the checkpoint policy. Leadership
 is an operating-system lock on a file in `locks/`, so it excludes other
 processes on the same machine and is released if the holder dies.
 
-Checkpoints are positions in the order `index/` records. If you delete
-`index/`, delete `checkpoints/` as well and let projectors rebuild; a
-checkpoint that outlives its index points at the wrong events
-([#137](https://github.com/jwilger/eventcore/issues/137)).
+### Recover a file projection
+
+`index/ingestion.log` records when this working copy first saw each event.
+Keep it: the transaction files alone cannot recover that order. If the log
+is lost, opening the store assigns new sequence numbers in canonical order.
+
+`FileCheckpointStore::load` reads a position, not the history. On the next
+page read the store checks the sequence number and a fingerprint of all
+visible event IDs through that position, **before filtering**. A mismatch
+returns `StoreFailure` (`ReadStream`) and logs that the checkpoint does not
+match. Retrying against the same history will not help. `status()` can be
+clean in either case.
+
+A match verifies only the history **through the checkpoint**. If `apply`
+updated the model but its checkpoint save failed, restoring a branch can
+insert an event between the checkpoint and that update. A last-applied
+position in the model could then hide the restored event. After a history
+change, resume only if the prefix matches and the model is known to agree
+with the checkpoint. If it might be ahead, rebuild even if the read succeeds.
+
+**Upgrading from 3.1.0:** old positions contain only a sequence number and
+are rejected even on a linear history. Rebuild once. Do not share checkpoints
+between versions; older readers cannot check the new positions.
+
+1. Stop the projector and close the store before restoring files. Confirm
+   that `events/` contains the intended history, then reopen and check `status()`.
+2. Start the projector under a new name with an **empty** read model. Do not
+   reset just the checkpoint and apply history twice to the old model.
+   Suppress external effects during replay or deduplicate them by a stable
+   business identifier. Positions can change on rebuild or upgrade.
+3. Verify the rebuilt model before switching readers to it. For a model that
+   needs canonical order, use stream reads instead of the global reader.
 
 With `Full`, the store flushes `index/ingestion.log` and `index/` before
 serving new positions. If it cannot persist this order after a commit, the
@@ -383,9 +411,15 @@ append still succeeds. Stream reads and writes continue, but global reads
 return `StoreFailure` rather than let a projector save an unstable position.
 Check the logged I/O error, repair storage and reopen. Opening keeps complete
 assignments, repairs an unterminated final record and assigns positions to
-missing events. A malformed newline-terminated record still fails `open`
-with `Corrupted`; restore the log from a matching backup or rebuild every
-projection and its checkpoint.
+missing events. A malformed complete record, repeated event ID or sequence
+that does not count up from one fails `open` with `Corrupted`. Restore a
+matching log or set the damaged log aside while closed and follow the
+recovery procedure above.
+
+If `Corrupted` names `events/` and a duplicate transaction or event ID, the
+problem is in the history, not the index. Compare the files with git or a
+backup and restore the intended transactions before reopening. Do not
+renumber IDs or delete the index to try to resolve conflicting histories.
 
 ## Replica identity and copied directories
 

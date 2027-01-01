@@ -87,10 +87,13 @@ What a position orders depends on the backend:
 | `eventcore-memory` | The event's UUIDv7 ID, generated during the append | The order in which events were appended |
 | `eventcore-sqlite` | The same | The order in which events were appended through one store value |
 | `eventcore-postgres` | The same, generated in the application process that writes, before its transaction commits | The order in which IDs were generated, by each writing process's clock. It is not commit order |
-| `eventcore-fs` | A sequence number local to one clone of the store directory | The order in which this clone first saw each event; another clone of the same history numbers them differently |
+| `eventcore-fs` | A clone-local sequence number and a fingerprint of the visible event IDs through that number | The order in which this clone first saw each event; another clone of the same history numbers them differently |
 
 Never compare positions taken from different stores or from different clones
-of a file store. Never treat position order as the order in which things
+of a file store, or across a change in its delivery history. A file reader
+rejects an unverifiable checkpoint, including one from 3.1.0; see
+[Recover a file projection](../how-to/file-store.md#recover-a-file-projection).
+Never treat position order as the order in which things
 happened in the business: it is a delivery order for one reader. If a read
 model needs to know when a copy was lent, that date belongs in the `CopyLent`
 event. The PostgreSQL row has a serious consequence for projections, which

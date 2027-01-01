@@ -38,7 +38,7 @@ Each option violates a project invariant. Panicking breaks no-panics-in-producti
 
 **There is one subtlety: the `EventReader` cursor is genuinely shared surface.**
 
-`EventReader::read_events` already exposes ordering through `EventFilter`'s `after_position` cursor, where `StreamPosition` is a `nutype(Uuid)` (UUID7). The file store reinterprets that ordering as _linearization order_ rather than raw UUID7 order. This reinterpretation must not break the shared contract. It does not: in single-writer mode the transaction DAG is a chain with no forks, so the computed linearization equals append order equals UUID7 order (ADR-0039). The existing `EventReader` contract tests — exclusive `after_position` filtering, prefix filtering, type filtering before `take(limit)`, global ordering — therefore pass unchanged. The merge-specific cursor concern (a per-replica local-ingestion-order cursor that prevents a live projection from rewinding when a merge inserts causally-earlier events, ADR-0043) is an **fs-specific extension**, not a change to the shared `after_position` semantics. The shared cursor keeps its contract; the local-ingestion cursor is additional fs surface.
+`EventReader` exposes ordering through `EventPage::after_position`. Both file reader methods use the same opaque `StreamPosition` as other backends. They encode local ingestion order and a fingerprint of visible history, not canonical order or an event UUID (ADR-0043, ADR-0055). A valid cursor is exclusive. The file-specific check for changed history happens before filtering or limiting the next page.
 
 **Why this decision now.**
 
@@ -92,7 +92,7 @@ The workspace-wide requirement that `cargo nextest run --workspace` stays green 
 - **The contract suite mechanically proves additivity.** "Merge mode does not touch normal mode" is verified by an unchanged 19-test pass, not merely asserted in prose. Regressions surface as contract-test failures.
 - **Future backends are unburdened.** Anyone implementing a new `EventStore` inherits no merge obligation. The trait stays as small as ADR-002 intended.
 - **Consistent with the free-function API direction (ADR-010).** Merge operations take their dependencies explicitly and live where they make sense — on the backend that can actually perform them — rather than being smeared across a shared trait via dynamic dispatch.
-- **The shared cursor contract is genuinely shared.** Reinterpreting `after_position` ordering as linearization order is contract-compatible in single-writer mode, so no cross-backend change is needed; the merge-specific local-ingestion cursor is cleanly isolated as fs surface.
+- **The shared cursor contract is genuinely shared.** Local ingestion order preserves append order on a single linear history. The encoding is specific to the file store; no cross-backend API change is needed.
 
 ### Negative
 

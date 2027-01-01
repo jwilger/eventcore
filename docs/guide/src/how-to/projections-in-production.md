@@ -181,7 +181,10 @@ it:
 The comparison works because a store delivers events in increasing position.
 The position and the data it protects must be written together, under one
 lock here and in one transaction for a database, or a crash between the two
-writes brings the duplicate back.
+writes brings the duplicate back. Compare positions only within one delivery
+history. If a file checkout or index rebuild changes history while the model
+might be ahead of its checkpoint, [rebuild both](file-store.md#recover-a-file-projection)
+instead of carrying the last-applied position forward.
 
 ## Choose what happens when an event cannot be applied
 

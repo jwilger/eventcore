@@ -62,8 +62,11 @@ fn map_try_lock_to_store_locked(error: fs4::TryLockError, path: &Path) -> FsEven
 /// A clone refers to the same directory.
 ///
 /// Checkpoints are positions in one clone's ingestion order. They are excluded
-/// from git by the generated `.gitignore` and must stay that way, and they must
-/// be deleted together with `<root>/index`, whose order they refer to.
+/// from git by the generated `.gitignore` and must stay that way. This store
+/// loads opaque positions without opening the history. [`FileEventStore`](crate::FileEventStore)
+/// checks them when reading the next page. If a checkout or a rebuilt index
+/// changed the prefix, or the position predates prefix checks, start over with
+/// both an empty read model and a fresh checkpoint.
 ///
 /// # Examples
 ///

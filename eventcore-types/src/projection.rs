@@ -114,8 +114,10 @@ pub enum FailureStrategy {
 /// Backend authors create positions with `StreamPosition::new` and read the
 /// UUID back with `into_inner`. The in-memory, SQLite and PostgreSQL backends
 /// use the UUIDv7 they generate for each event at append time, and the
-/// filesystem backend assigns positions as a clone reads transaction files
-/// in. The PostgreSQL UUID is not a commit frontier: a later commit can
+/// filesystem backend combines a clone-local sequence with a fingerprint of
+/// the visible event IDs through that sequence. Rebuilding or changing the
+/// history can change file positions. The PostgreSQL UUID is not a commit
+/// frontier: a later commit can
 /// have a smaller ID. See [`EventReader`] for the ordering contract.
 ///
 /// A [`StreamVersion`](crate::StreamVersion), by contrast, places an event
@@ -344,10 +346,11 @@ pub trait Projector: Send + 'static {
 
     /// Updates the read model for one event.
     ///
-    /// `position` is the event's place in the store's delivery order. It is
-    /// the only identifier `apply` receives for the event, which makes it the
-    /// value to use as a deduplication key when an effect must not be
-    /// repeated. Events arrive in increasing position, one at a time.
+    /// Events arrive one at a time in increasing `position`. Use it to
+    /// identify retries within one delivery history, not as a permanent
+    /// event ID. File positions can change after a checkout or rebuild.
+    /// Suppress external effects during replay or deduplicate them with
+    /// a stable identifier carried in the event.
     ///
     /// The method is synchronous and cannot await. A projector that must
     /// await, for example to write to a database through an async client,
@@ -787,9 +790,13 @@ impl EventFilter {
 ///
 /// # What an implementation must guarantee
 ///
-/// 1. **One total order.** Every stored event has a [`StreamPosition`], and
-///    positions never change. [`read_events`](Self::read_events) returns
-///    events in ascending position.
+/// 1. **One total order.** Every stored event has a [`StreamPosition`] stable
+///    within one delivery history. [`read_events`](Self::read_events) returns
+///    events in ascending position. A filesystem checkout or index rebuild
+///    can change that history. A file reader rejects a missing or mismatched
+///    prefix and legacy sequence-only positions; rebuild the model and
+///    checkpoint together. A matching prefix says nothing about updates
+///    applied but not yet checkpointed.
 /// 2. **Nothing appears behind a reader.** An event that becomes readable
 ///    later must have a greater position than every event that a read could
 ///    already have returned. A runner resumes strictly after its checkpoint

@@ -177,11 +177,9 @@ each event's computed `(StreamPosition, StreamVersion)`. In Layer 1 this index i
 **rebuilt from scratch on every `open()`** (simple and always correct). It is a
 read model in the CQRS sense and shares no code with the write path.
 
-Crucially, the index is **fully reconstructable from `events/` alone** — this is
-the load-bearing invariant for git interoperability. The `index/` directory is
-reserved (and gitignored) for a future validated on-disk cache, but is not relied
-upon for correctness today; if it is missing, stale, or corrupt, the store simply
-rebuilds from `events/`. Only `events/` is committed to git; the linearization,
+The canonical index is **fully reconstructable from `events/` alone**. The
+separate local ingestion order in `index/` is not. Rebuilding it can invalidate
+projection checkpoints (ADR-0055). Only `events/` is committed to git; the linearization,
 the cache, and all identity/lock/checkpoint state are gitignored, so a fresh clone
 recomputes identical canonical state from the committed events alone.
 

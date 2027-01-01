@@ -204,7 +204,7 @@ machine-local and is gitignored:
   events/                    # ONLY committed source of truth
     <transaction_id>.jsonl   # one file per append_events
   tmp/                       # atomic-write staging (gitignored)
-  index/                     # rebuildable derived cache (gitignored)
+  index/                     # local ingestion order (gitignored; ADR-0055)
   checkpoints/               # projection progress (gitignored)
   locks/                     # coordinator advisory locks (gitignored)
   .eventcore/replica_id      # this clone's identity, lazily on write (gitignored)

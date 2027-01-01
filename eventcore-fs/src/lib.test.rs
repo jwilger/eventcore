@@ -328,6 +328,45 @@ async fn a_torn_ingestion_tail_is_repaired_but_a_broken_complete_record_is_not()
 }
 
 #[tokio::test]
+async fn repeated_transaction_or_event_ids_do_not_define_a_delivery_order() {
+    let dir = TempDir::new().expect("root");
+    let store = FileEventStore::open(dir.path()).expect("open");
+    append_one(&store, &stream("notes"), 0, "first").await;
+    drop(store);
+    let events = dir.path().join("events");
+    let original = transaction_files(&events).remove(0);
+    let (mut header, mut entries) = parse_transaction(&original).expect("transaction");
+    let id = Uuid::now_v7();
+    let other = events.join(format!("{id}.jsonl"));
+    let log = dir.path().join("index/ingestion.log");
+    fs::remove_file(&log).expect("force rebuild");
+    let assert_corruption = |kind: &str| {
+        assert!(
+            matches!(FileEventStore::open(dir.path()), Err(FsEventStoreError::Corrupted { path, detail }) if path == events && detail.contains(kind)),
+            "{kind}"
+        );
+        assert!(!log.exists());
+    };
+    let _ = fs::copy(&original, &other).expect("duplicate transaction");
+    assert_corruption("duplicate transaction");
+    header.transaction_id = id;
+    fs::write(
+        &other,
+        serialize_transaction(&header, &entries).expect("body"),
+    )
+    .expect("duplicate event");
+    assert_corruption("duplicate event");
+    fs::remove_file(&original).expect("remove original");
+    entries.push(entries[0].clone());
+    fs::write(
+        &other,
+        serialize_transaction(&header, &entries).expect("body"),
+    )
+    .expect("repeat within transaction");
+    assert_corruption("duplicate event");
+}
+
+#[tokio::test]
 async fn transaction_file_records_reserved_header_fields() {
     let dir = TempDir::new().expect("temp dir");
     let store = FileEventStore::open(dir.path()).expect("open");
