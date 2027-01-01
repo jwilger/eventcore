@@ -167,8 +167,8 @@ impl EventStore for ObservedStore<'_> {
     async fn read_stream<E: Event>(&self, id: StreamId) -> Result<EventStream<E>, EventStoreError> {
         self.reads
             .lock()
-            .map_err(|_| EventStoreError::StoreFailure {
-                operation: Operation::ReadStream,
+            .map_err(|_| {
+                EventStoreError::store_failure(Operation::ReadStream, "read trace mutex poisoned")
             })?
             .push(id.clone());
         self.store.read_stream(id).await

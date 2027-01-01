@@ -384,7 +384,7 @@ fn apply_encryption_key(
 /// Map a `JoinError` from `spawn_blocking` into an `EventStoreError`.
 fn map_join_error(e: tokio::task::JoinError, operation: Operation) -> EventStoreError {
     error!(error = %e, ?operation, "[sqlite] spawn_blocking task failed");
-    EventStoreError::StoreFailure { operation }
+    EventStoreError::store_failure(operation, e)
 }
 
 /// Map a `JoinError` from `spawn_blocking` into a `SqliteEventStoreError`.
@@ -737,7 +737,7 @@ impl SqliteEventStore {
         let sid = stream_id.clone();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<String, EventStoreError>>(64);
 
-        let _read_task = tokio::task::spawn_blocking(move || {
+        let read_task = tokio::task::spawn_blocking(move || {
             let conn = conn.blocking_lock();
             let sql = match exclusive_version {
                 Some(_) => {
@@ -751,9 +751,10 @@ impl SqliteEventStore {
                 Ok(stmt) => stmt,
                 Err(e) => {
                     error!(error = %e, "[sqlite.read_stream] prepare failed");
-                    let _ = tx.blocking_send(Err(EventStoreError::StoreFailure {
-                        operation: Operation::ReadStream,
-                    }));
+                    let _ = tx.blocking_send(Err(EventStoreError::store_failure(
+                        Operation::ReadStream,
+                        e,
+                    )));
                     return;
                 }
             };
@@ -766,9 +767,10 @@ impl SqliteEventStore {
                 Ok(rows) => rows,
                 Err(e) => {
                     error!(error = %e, "[sqlite.read_stream] query failed");
-                    let _ = tx.blocking_send(Err(EventStoreError::StoreFailure {
-                        operation: Operation::ReadStream,
-                    }));
+                    let _ = tx.blocking_send(Err(EventStoreError::store_failure(
+                        Operation::ReadStream,
+                        e,
+                    )));
                     return;
                 }
             };
@@ -783,18 +785,20 @@ impl SqliteEventStore {
                         }
                         Err(e) => {
                             error!(error = %e, "[sqlite.read_stream] row extraction failed");
-                            let _ = tx.blocking_send(Err(EventStoreError::StoreFailure {
-                                operation: Operation::ReadStream,
-                            }));
+                            let _ = tx.blocking_send(Err(EventStoreError::store_failure(
+                                Operation::ReadStream,
+                                e,
+                            )));
                             break;
                         }
                     },
                     Ok(None) => break,
                     Err(e) => {
                         error!(error = %e, "[sqlite.read_stream] row iteration failed");
-                        let _ = tx.blocking_send(Err(EventStoreError::StoreFailure {
-                            operation: Operation::ReadStream,
-                        }));
+                        let _ = tx.blocking_send(Err(EventStoreError::store_failure(
+                            Operation::ReadStream,
+                            e,
+                        )));
                         break;
                     }
                 }
@@ -811,14 +815,18 @@ impl SqliteEventStore {
                                 stream_id: stream_id.clone(),
                                 detail: e.to_string(),
                             });
-                            break;
+                            return;
                         }
                     },
                     Err(e) => {
                         yield Err(e);
-                        break;
+                        return;
                     }
                 }
+            }
+            // A closed channel can also mean the blocking reader panicked.
+            if let Err(e) = read_task.await {
+                yield Err(map_join_error(e, Operation::ReadStream));
             }
         };
 
@@ -831,9 +839,10 @@ impl SqliteEventStore {
 ///
 /// A stream's version is the number of events in it; the first event of a
 /// stream has `stream_version` 1. Every SQLite error is reported as
-/// [`EventStoreError::StoreFailure`] with the operation that failed. The
-/// underlying error is written to the log at error level and is not carried in
-/// the returned value ([#95](https://github.com/jwilger/eventcore/issues/95)).
+/// [`EventStoreError::StoreFailure`] with the operation that failed. Use
+/// [`std::error::Error::source`] to recover the underlying [`rusqlite::Error`],
+/// a [`serde_json::Error`] for snapshot conversion, or a [`tokio::task::JoinError`]
+/// if the blocking task failed.
 impl EventStore for SqliteEventStore {
     /// Returns the events of one stream, oldest first, deserialized from their
     /// stored JSON as `E`.
@@ -843,7 +852,8 @@ impl EventStore for SqliteEventStore {
     /// the stream, after which the stream ends. An event whose JSON does not
     /// deserialize as `E` yields [`EventStoreError::DeserializationFailed`], and
     /// a SQLite error, including a missing table, yields
-    /// [`EventStoreError::StoreFailure`]. An event stored as a different type
+    /// [`EventStoreError::StoreFailure`] with [`Operation::ReadStream`].
+    /// An event stored as a different type
     /// is returned as `E` whenever its JSON fits, regardless of routing name.
     ///
     /// The read holds the store's connection until the returned stream is
@@ -921,9 +931,7 @@ impl EventStore for SqliteEventStore {
             let conn = conn.blocking_lock();
             let tx = conn.unchecked_transaction().map_err(|e| {
                 error!(error = %e, "[sqlite.append_events] begin transaction failed");
-                EventStoreError::StoreFailure {
-                    operation: Operation::BeginTransaction,
-                }
+                EventStoreError::store_failure(Operation::BeginTransaction, e)
             })?;
 
             for (stream_id, expected_version) in &expected_versions {
@@ -935,9 +943,7 @@ impl EventStore for SqliteEventStore {
                     )
                     .map_err(|e| {
                         error!(error = %e, "[sqlite.append_events] version check failed");
-                        EventStoreError::StoreFailure {
-                            operation: Operation::AppendEvents,
-                        }
+                        EventStoreError::store_failure(Operation::AppendEvents, e)
                     })?;
 
                 if current != expected_version.into_inner() {
@@ -1012,17 +1018,13 @@ impl EventStore for SqliteEventStore {
                     .execute(&sql, params_from_iter(chunk.iter()))
                     .map_err(|e| {
                         error!(error = %e, "[sqlite.append_events] insert failed");
-                        EventStoreError::StoreFailure {
-                            operation: Operation::AppendEvents,
-                        }
+                        EventStoreError::store_failure(Operation::AppendEvents, e)
                     })?;
             }
 
             tx.commit().map_err(|e| {
                 error!(error = %e, "[sqlite.append_events] commit failed");
-                EventStoreError::StoreFailure {
-                    operation: Operation::CommitTransaction,
-                }
+                EventStoreError::store_failure(Operation::CommitTransaction, e)
             })?;
 
             Ok(EventStreamSlice)
@@ -1036,8 +1038,9 @@ impl EventStore for SqliteEventStore {
     ///
     /// # Errors
     ///
-    /// Returns [`EventStoreError::StoreFailure`] if the query fails or the
-    /// stored JSON is not a snapshot. `execute` does not fall back to a full
+    /// Returns [`EventStoreError::StoreFailure`] with
+    /// [`Operation::LoadCommandStateSnapshot`] if the query fails or the stored
+    /// JSON is not a snapshot. `execute` does not fall back to a full
     /// replay in that case ([#71](https://github.com/jwilger/eventcore/issues/71)).
     #[instrument(name = "sqlite.snapshot.load", skip(self))]
     async fn load_command_state_snapshot(
@@ -1056,24 +1059,20 @@ impl EventStore for SqliteEventStore {
                 .optional()
                 .map_err(|e| {
                     error!(error = %e, "[sqlite.snapshot.load] query failed");
-                    EventStoreError::StoreFailure {
-                        operation: Operation::ReadStream,
-                    }
+                    EventStoreError::store_failure(Operation::LoadCommandStateSnapshot, e)
                 })?;
 
             snapshot_data
                 .map(|data| {
                     serde_json::from_str(&data).map_err(|e| {
                         error!(error = %e, "[sqlite.snapshot.load] snapshot deserialization failed");
-                        EventStoreError::StoreFailure {
-                            operation: Operation::ReadStream,
-                        }
+                        EventStoreError::store_failure(Operation::LoadCommandStateSnapshot, e)
                     })
                 })
                 .transpose()
         })
         .await
-        .map_err(|e| map_join_error(e, Operation::ReadStream))?
+        .map_err(|e| map_join_error(e, Operation::LoadCommandStateSnapshot))?
     }
 
     /// Stores a snapshot under `snapshot_id` unless a newer one is already
@@ -1086,9 +1085,10 @@ impl EventStore for SqliteEventStore {
     ///
     /// # Errors
     ///
-    /// Returns [`EventStoreError::StoreFailure`] if the snapshot cannot be
-    /// serialized, if the existing row is not a readable snapshot, or if SQLite
-    /// rejects a statement.
+    /// Returns [`EventStoreError::StoreFailure`] with
+    /// [`Operation::SaveCommandStateSnapshot`] if the snapshot cannot be
+    /// serialized, the existing row is not a readable snapshot, or SQLite
+    /// rejects a statement, including the transaction's begin or commit.
     #[instrument(name = "sqlite.snapshot.save", skip(self, snapshot))]
     async fn save_command_state_snapshot(
         &self,
@@ -1097,9 +1097,7 @@ impl EventStore for SqliteEventStore {
     ) -> Result<(), EventStoreError> {
         let serialized_snapshot = serde_json::to_string(&snapshot).map_err(|e| {
             error!(error = %e, "[sqlite.snapshot.save] snapshot serialization failed");
-            EventStoreError::StoreFailure {
-                operation: Operation::AppendEvents,
-            }
+            EventStoreError::store_failure(Operation::SaveCommandStateSnapshot, e)
         })?;
         let conn = self.conn.clone();
 
@@ -1107,9 +1105,7 @@ impl EventStore for SqliteEventStore {
             let conn = conn.blocking_lock();
             let tx = conn.unchecked_transaction().map_err(|e| {
                 error!(error = %e, "[sqlite.snapshot.save] begin transaction failed");
-                EventStoreError::StoreFailure {
-                    operation: Operation::BeginTransaction,
-                }
+                EventStoreError::store_failure(Operation::SaveCommandStateSnapshot, e)
             })?;
             let current_data: Option<String> = tx
                 .query_row(
@@ -1120,18 +1116,14 @@ impl EventStore for SqliteEventStore {
                 .optional()
                 .map_err(|e| {
                     error!(error = %e, "[sqlite.snapshot.save] existing snapshot query failed");
-                    EventStoreError::StoreFailure {
-                        operation: Operation::AppendEvents,
-                    }
+                    EventStoreError::store_failure(Operation::SaveCommandStateSnapshot, e)
                 })?;
 
             let should_save = match current_data {
                 Some(data) => {
                     let current: CommandStateSnapshot = serde_json::from_str(&data).map_err(|e| {
                         error!(error = %e, "[sqlite.snapshot.save] existing snapshot deserialization failed");
-                        EventStoreError::StoreFailure {
-                            operation: Operation::AppendEvents,
-                        }
+                        EventStoreError::store_failure(Operation::SaveCommandStateSnapshot, e)
                     })?;
                     snapshot.covers(&current)
                 }
@@ -1150,21 +1142,17 @@ impl EventStore for SqliteEventStore {
                     )
                     .map_err(|e| {
                         error!(error = %e, "[sqlite.snapshot.save] upsert failed");
-                        EventStoreError::StoreFailure {
-                            operation: Operation::AppendEvents,
-                        }
+                        EventStoreError::store_failure(Operation::SaveCommandStateSnapshot, e)
                     })?;
             }
 
             tx.commit().map_err(|e| {
                 error!(error = %e, "[sqlite.snapshot.save] commit failed");
-                EventStoreError::StoreFailure {
-                    operation: Operation::CommitTransaction,
-                }
+                EventStoreError::store_failure(Operation::SaveCommandStateSnapshot, e)
             })
         })
         .await
-        .map_err(|e| map_join_error(e, Operation::AppendEvents))?
+        .map_err(|e| map_join_error(e, Operation::SaveCommandStateSnapshot))?
     }
 }
 
@@ -1173,6 +1161,10 @@ impl EventStore for SqliteEventStore {
 /// Each event's identifier is a UUIDv7 generated when it was appended, and the
 /// same value is its [`StreamPosition`]. With the single connection this store
 /// requires, that order is the order of appends.
+///
+/// Both read methods report [`EventStoreError::StoreFailure`] with
+/// [`Operation::ReadEvents`] for global read failures. The source distinguishes
+/// a SQLite error from, for example, a [`uuid::Error`] parsing a position.
 impl EventReader for SqliteEventStore {
     type Error = EventStoreError;
 
@@ -1246,7 +1238,7 @@ impl EventReader for SqliteEventStore {
                 use rusqlite::functions::FunctionFlags;
                 let compiled = glob::Pattern::new(pattern.as_ref()).map_err(|error| {
                     error!(%error, "[sqlite.read_events] invalid stream pattern");
-                    EventStoreError::StoreFailure { operation: Operation::ReadStream }
+                    EventStoreError::store_failure(Operation::ReadEvents, error)
                 })?;
                 conn.create_scalar_function(
                     c"eventcore_stream_matches",
@@ -1259,7 +1251,7 @@ impl EventReader for SqliteEventStore {
                     },
                 ).map_err(|error| {
                     error!(%error, "[sqlite.read_events] cannot register stream matcher");
-                    EventStoreError::StoreFailure { operation: Operation::ReadStream }
+                    EventStoreError::store_failure(Operation::ReadEvents, error)
                 })?;
                 conditions.push("eventcore_stream_matches(stream_id)".into());
             }
@@ -1285,9 +1277,7 @@ impl EventReader for SqliteEventStore {
 
             let mut stmt = conn.prepare(&sql).map_err(|e| {
                 error!(error = %e, "[sqlite.read_events] prepare failed");
-                EventStoreError::StoreFailure {
-                    operation: Operation::ReadStream,
-                }
+                EventStoreError::store_failure(Operation::ReadEvents, e)
             })?;
 
             let rows: Vec<(String, String, String, String)> = stmt
@@ -1296,38 +1286,33 @@ impl EventReader for SqliteEventStore {
                 })
                 .map_err(|e| {
                     error!(error = %e, "[sqlite.read_events] query failed");
-                    EventStoreError::StoreFailure {
-                        operation: Operation::ReadStream,
-                    }
+                    EventStoreError::store_failure(Operation::ReadEvents, e)
                 })?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| {
                     error!(error = %e, "[sqlite.read_events] row extraction failed");
-                    EventStoreError::StoreFailure {
-                        operation: Operation::ReadStream,
-                    }
+                    EventStoreError::store_failure(Operation::ReadEvents, e)
                 })?;
 
             Ok::<_, EventStoreError>(rows)
         })
         .await
-        .map_err(|e| map_join_error(e, Operation::ReadStream))??;
+        .map_err(|e| map_join_error(e, Operation::ReadEvents))??;
 
         rows.into_iter()
             .map(|(event_id, payload, stream_id, event_type)| {
-                let uuid =
-                    Uuid::parse_str(&event_id).map_err(|_| EventStoreError::StoreFailure {
-                        operation: Operation::ReadStream,
-                    })?;
+                let uuid = Uuid::parse_str(&event_id)
+                    .map_err(|e| EventStoreError::store_failure(Operation::ReadEvents, e))?;
                 // A hyphenless ID sorts after its own hyphenated cursor. Never
                 // hand a caller a position that would select this row again.
                 let mut buffer = Uuid::encode_buffer();
                 let canonical: &str = uuid.hyphenated().encode_lower(&mut buffer);
                 if event_id != canonical {
                     error!(%uuid, "[sqlite.read_events] noncanonical event ID");
-                    return Err(EventStoreError::StoreFailure {
-                        operation: Operation::ReadStream,
-                    });
+                    return Err(EventStoreError::store_failure(
+                        Operation::ReadEvents,
+                        "noncanonical event ID: expected a lowercase, hyphenated UUID",
+                    ));
                 }
                 EventDecodeError::at_position(
                     StreamPosition::new(uuid),

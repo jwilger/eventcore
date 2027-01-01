@@ -4,6 +4,7 @@
 //! When new tests are added to eventcore-testing, they automatically run here.
 
 use std::env;
+use std::error::Error;
 use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -11,9 +12,9 @@ use std::time::Duration;
 use eventcore_postgres::{PostgresCheckpointError, PostgresCheckpointStore, PostgresEventStore};
 use eventcore_testing::contract::ContractTestEvent;
 use eventcore_types::{
-    BatchSize, CheckpointStore, Event, EventFilter, EventPage, EventReader, EventStore,
-    EventStoreError, Operation, StreamId, StreamPosition, StreamVersion, StreamWrites,
-    collect_events,
+    BatchSize, CheckpointStore, CommandError, CommandStateSnapshot, CommandStateSnapshotId, Event,
+    EventFilter, EventPage, EventReader, EventStore, EventStoreError, Operation, StreamId,
+    StreamPosition, StreamVersion, StreamWrites, collect_events,
 };
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use uuid::Uuid;
@@ -376,6 +377,72 @@ async fn selected_decode_failure_in_deep_json_is_positioned_between_valid_rows()
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn command_failure_preserves_the_missing_relation_in_its_source_chain() {
+    // Given a migrated schema whose events table is unavailable
+    let schema = ContractSchema::create().await;
+    let pool = (schema.factory(std::convert::identity).await)();
+    let _ = sqlx::query("ALTER TABLE eventcore_events RENAME TO unavailable")
+        .execute(&pool)
+        .await
+        .expect("rename table");
+    // When the command's stream read fails
+    let store = PostgresEventStore::from_pool(pool);
+    let events = store
+        .read_stream::<ContractTestEvent>(StreamId::try_new("missing").unwrap())
+        .await
+        .unwrap();
+    let error = CommandError::EventStoreError(collect_events(events).await.unwrap_err());
+    // Then the chain exposes the driver error without putting it in Display
+    assert_eq!(
+        error.to_string(),
+        "event store error: read_stream operation failed"
+    );
+    let store = error
+        .source()
+        .unwrap()
+        .downcast_ref::<EventStoreError>()
+        .unwrap();
+    let cause = store
+        .source()
+        .unwrap()
+        .downcast_ref::<sqlx::Error>()
+        .unwrap();
+    let database = cause.as_database_error().unwrap();
+    assert_eq!(database.code().as_deref(), Some("42P01"));
+    assert!(database.message().contains("eventcore_events"));
+}
+
+#[tokio::test]
+async fn snapshot_failures_identify_the_request_and_preserve_the_pool_error() {
+    // Given a pool closed before either request
+    let pool = PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new());
+    pool.close().await;
+    let store = PostgresEventStore::from_pool(pool);
+    let id = CommandStateSnapshotId::try_new("snapshot".to_owned()).unwrap();
+    let snapshot = CommandStateSnapshot::new(serde_json::Value::Null, Default::default());
+    // When loading and saving a snapshot
+    let load = store
+        .load_command_state_snapshot(id.clone())
+        .await
+        .unwrap_err();
+    let save = store
+        .save_command_state_snapshot(id, snapshot)
+        .await
+        .unwrap_err();
+    // Then neither is attributed to the event log
+    for (error, request) in [
+        (load, "load_command_state_snapshot"),
+        (save, "save_command_state_snapshot"),
+    ] {
+        assert_eq!(error.to_string(), format!("{request} operation failed"));
+        assert!(matches!(
+            error.source().unwrap().downcast_ref::<sqlx::Error>(),
+            Some(sqlx::Error::PoolClosed)
+        ));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn schema_drift_is_a_read_error_not_a_payload_error_or_panic() {
     // Given a migrated database whose event_data column no longer holds JSONB
     let schema = ContractSchema::create().await;
@@ -392,12 +459,12 @@ async fn schema_drift_is_a_read_error_not_a_payload_error_or_panic() {
     let result = PostgresEventStore::from_pool(pool)
         .read_events::<ContractTestEvent>(EventFilter::all(), EventPage::first(BatchSize::new(1)))
         .await;
-    // Then the column error fails the read
+    // Then the column error fails the global read, not a stream read
+    let error = result.unwrap_err();
+    assert_eq!(error.to_string(), "read_events operation failed");
     assert!(matches!(
-        result,
-        Err(EventStoreError::StoreFailure {
-            operation: Operation::ReadStream
-        })
+        error.source().unwrap().downcast_ref::<sqlx::Error>(),
+        Some(sqlx::Error::ColumnDecode { .. })
     ));
 }
 

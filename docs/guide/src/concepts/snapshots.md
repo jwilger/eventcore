@@ -195,10 +195,12 @@ for its part, fails a custom store that relies on the defaults, also a known
 defect ([#77]), which
 [Write an event store backend](../how-to/custom-backend.md) covers.
 
-Snapshot storage is on the execution path. If loading or saving a snapshot
-fails, the command fails with an `EventStoreError` before `handle` runs, even
-though the events themselves could have been read, so a command that opts in
-is exposed to one more kind of outage than one that does not.
+Snapshot storage is on the execution path. A storage failure stops the
+command before `handle` runs, even if all events are readable. Look for
+`Operation::LoadCommandStateSnapshot` or `Operation::SaveCommandStateSnapshot`
+on the [store failure](../reference/errors.md#eventstoreerror). A storage
+failure reading the stream after the snapshot still reports
+`Operation::ReadStream`.
 
 A file-store merge can change which events are the first 100 in a stream.
 Suppose a hold from another desk lands before the hundredth event. Restoring

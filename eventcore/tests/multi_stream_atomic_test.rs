@@ -456,6 +456,7 @@ impl EventStore for TransferBetweenReads {
         if self.fail_validation {
             return Err(EventStoreError::StoreFailure {
                 operation: Operation::AppendEvents,
+                source: None,
             });
         }
         self.inner.append_events(writes).await
@@ -587,6 +588,7 @@ async fn only_multi_stream_refusals_depend_on_the_validation_call() {
             Err(CommandError::EventStoreError(
                 EventStoreError::StoreFailure {
                     operation: Operation::AppendEvents,
+                    ..
                 }
             ))
         ));

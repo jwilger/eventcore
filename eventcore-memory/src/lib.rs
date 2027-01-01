@@ -238,9 +238,8 @@ impl EventStore for InMemoryEventStore {
         exclusive_version: StreamVersion,
     ) -> Result<EventStream<E>, EventStoreError> {
         let data = Arc::clone(&self.data);
-        let failed = || EventStoreError::StoreFailure {
-            operation: Operation::ReadStream,
-        };
+        let failed =
+            || EventStoreError::store_failure(Operation::ReadStream, "store mutex poisoned");
         let start: usize = exclusive_version.into();
         let end = data
             .lock()
@@ -256,7 +255,12 @@ impl EventStore for InMemoryEventStore {
                 .get(&stream_id)
                 .and_then(|events| events.get(offset))
                 .cloned()
-                .ok_or_else(failed)?;
+                .ok_or_else(|| {
+                    EventStoreError::store_failure(
+                        Operation::ReadStream,
+                        "event missing from stream index",
+                    )
+                })?;
             serde_json::from_str(payload.get()).map_err(|error| {
                 EventStoreError::DeserializationFailed {
                     stream_id: stream_id.clone(),
@@ -304,12 +308,9 @@ impl EventStore for InMemoryEventStore {
                 )
             })
             .collect();
-        let mut data = self
-            .data
-            .lock()
-            .map_err(|_| EventStoreError::StoreFailure {
-                operation: Operation::AppendEvents,
-            })?;
+        let mut data = self.data.lock().map_err(|_| {
+            EventStoreError::store_failure(Operation::AppendEvents, "store mutex poisoned")
+        })?;
 
         // Check all version constraints before writing any events
         for (stream_id, expected_version) in &expected_versions {
@@ -350,12 +351,12 @@ impl EventStore for InMemoryEventStore {
         &self,
         snapshot_id: CommandStateSnapshotId,
     ) -> Result<Option<CommandStateSnapshot>, EventStoreError> {
-        let data = self
-            .data
-            .lock()
-            .map_err(|_| EventStoreError::StoreFailure {
-                operation: Operation::ReadStream,
-            })?;
+        let data = self.data.lock().map_err(|_| {
+            EventStoreError::store_failure(
+                Operation::LoadCommandStateSnapshot,
+                "store mutex poisoned",
+            )
+        })?;
         Ok(data.command_state_snapshots.get(&snapshot_id).cloned())
     }
 
@@ -371,12 +372,12 @@ impl EventStore for InMemoryEventStore {
         snapshot_id: CommandStateSnapshotId,
         snapshot: CommandStateSnapshot,
     ) -> Result<(), EventStoreError> {
-        let mut data = self
-            .data
-            .lock()
-            .map_err(|_| EventStoreError::StoreFailure {
-                operation: Operation::AppendEvents,
-            })?;
+        let mut data = self.data.lock().map_err(|_| {
+            EventStoreError::store_failure(
+                Operation::SaveCommandStateSnapshot,
+                "store mutex poisoned",
+            )
+        })?;
         match data.command_state_snapshots.get(&snapshot_id) {
             Some(current) if !snapshot.covers(current) => {}
             _ => {
@@ -426,12 +427,9 @@ impl EventReader for InMemoryEventStore {
         filter: EventFilter,
         page: EventPage,
     ) -> Result<Vec<EventRead<E>>, Self::Error> {
-        let data = self
-            .data
-            .lock()
-            .map_err(|_| EventStoreError::StoreFailure {
-                operation: Operation::ReadStream,
-            })?;
+        let data = self.data.lock().map_err(|_| {
+            EventStoreError::store_failure(Operation::ReadEvents, "store mutex poisoned")
+        })?;
 
         let after_event_id = page.after_position().map(|p| p.into_inner());
 

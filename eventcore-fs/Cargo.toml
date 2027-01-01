@@ -26,4 +26,5 @@ futures = "0.3.32"
 [dev-dependencies]
 eventcore-testing = { path = "../eventcore-testing" }
 tempfile = "3"
+tracing-test = { version = "0.2.5", features = ["no-env-filter"] }
 tokio = { version = "1.52.1", default-features = false, features = ["macros", "rt-multi-thread", "sync"] }

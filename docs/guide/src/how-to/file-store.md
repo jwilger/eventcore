@@ -66,8 +66,10 @@ if losing recent writes is acceptable.
 
 If the directory flush fails, the append reports `StoreFailure` even though
 the file is visible. The store counts those events in stream versions.
-Check the history before retrying. For `reconcile`, check `status()` first:
-a resolution can be visible even though the flush returned `InitFailed`.
+Inspect the [source chain](observability.md#diagnose-a-store-failure) for
+the I/O error and check the history before retrying. For `reconcile`, check
+`status()` first: a resolution can be visible even though the flush returned
+`InitFailed`.
 Dropping an append future (for example,
 on timeout) does not stop a queued write either. The worker keeps both locks
 through publication, but an immediate read can race it. Wait for the writer
@@ -395,9 +397,9 @@ is lost, opening the store assigns new sequence numbers in canonical order.
 `FileCheckpointStore::load` reads a position, not the history. On the next
 page read the store checks the sequence number and a fingerprint of all
 visible event IDs through that position, **before filtering**. A mismatch
-returns `StoreFailure` (`ReadStream`) and logs that the checkpoint does not
-match. Retrying against the same history will not help. `status()` can be
-clean in either case.
+returns `StoreFailure` (`Operation::ReadEvents`) and logs that the checkpoint
+does not match. Retrying against the same history will not help. `status()`
+can be clean in either case.
 
 A match verifies only the history **through the checkpoint**. If `apply`
 updated the model but its checkpoint save failed, restoring a branch can
@@ -422,11 +424,12 @@ between versions; older readers cannot check the new positions.
 With `Full`, the store flushes `index/ingestion.log` and `index/` before
 serving new positions. If it cannot persist this order after a commit, the
 append still succeeds. Stream reads and writes continue, but global reads
-return `StoreFailure` rather than let a projector save an unstable position.
-Check the logged I/O error, repair storage and reopen. Opening keeps complete
-assignments, repairs an unterminated final record and assigns positions to
-missing events. A malformed complete record, repeated event ID or sequence
-that does not count up from one fails `open` with `Corrupted`. Restore a
+return `StoreFailure` with `Operation::ReadEvents` rather than let a
+projector save an unstable position. Check the I/O error logged at commit,
+repair storage and reopen. Opening keeps complete assignments, repairs an
+unterminated final record and assigns positions to missing events. A
+malformed complete record, repeated event ID or sequence that does not
+count up from one fails `open` with `Corrupted`. Restore a
 matching log or set the damaged log aside while closed and follow the
 recovery procedure above.
 

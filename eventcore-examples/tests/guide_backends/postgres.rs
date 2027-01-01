@@ -423,15 +423,6 @@ async fn acquire_dune(store: &PostgresEventStore) -> Result<(), CommandError> {
     .map(|_| ())
 }
 
-fn is_store_failure(result: &Result<(), CommandError>) -> bool {
-    matches!(
-        result,
-        Err(CommandError::EventStoreError(
-            EventStoreError::StoreFailure { .. }
-        ))
-    )
-}
-
 fn sqlstate(result: Result<sqlx::postgres::PgQueryResult, sqlx::Error>) -> Option<String> {
     let error = result.err()?;
     Some(error.as_database_error()?.code()?.into_owned())
@@ -477,7 +468,15 @@ async fn run_as_an_application_role(
 
     // Then: appends still fail, because the source migration's trigger
     // assigns delivery positions as the inserting role too
-    assert!(is_store_failure(&acquire_dune(&store).await));
+    let failure = acquire_dune(&store).await.unwrap_err();
+    let cause = failure
+        .source()
+        .and_then(|error| error.downcast_ref::<EventStoreError>())
+        .and_then(Error::source)
+        .and_then(|error| error.downcast_ref::<sqlx::Error>())
+        .and_then(sqlx::Error::as_database_error)
+        .ok_or("command should preserve the database error")?;
+    assert_eq!(cause.code().as_deref(), Some("42501"));
 
     // When: it receives the projection grants as well
     let (projection_grants, startup_grants) = projection_grants

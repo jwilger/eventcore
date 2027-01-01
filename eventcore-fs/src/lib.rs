@@ -403,19 +403,27 @@ fn write_if_absent(path: &Path, contents: &str) -> Result<(), FsEventStoreError>
 ///
 /// A stream's version is the number of events in it, as the store orders them
 /// from the graph of transactions. After a merge brings in another clone's
-/// events, the version of an existing event can change. Failures are reported
-/// as [`EventStoreError::StoreFailure`] with the operation, without the
-/// underlying I/O error ([#95](https://github.com/jwilger/eventcore/issues/95)).
+/// events, the version of an existing event can change. Infrastructure
+/// failures return [`EventStoreError::StoreFailure`]. Inspect the operation
+/// and follow [`std::error::Error::source`] to find the cause. For example,
+/// an append that fails to write a file carries an [`FsEventStoreError`]
+/// whose source is the underlying [`std::io::Error`].
 impl EventStore for FileEventStore {
     /// Returns the events of one stream in the store's computed order,
     /// deserialized from their stored JSON as `E`.
     ///
     /// Captures the current length, then decodes one event per poll outside
     /// the index lock. The stream keeps the index alive, not the directory
-    /// lock. A missing stream yields no events. JSON incompatible with `E`
-    /// yields [`EventStoreError::DeserializationFailed`] regardless of the
-    /// stored routing name. New writes preserve wide JSON integers. Digits
-    /// already rounded by version 3.1.0 cannot be recovered from the file.
+    /// lock. A missing stream yields no events. New writes preserve wide JSON
+    /// integers. Digits already rounded by version 3.1.0 cannot be recovered
+    /// from the file.
+    ///
+    /// # Errors
+    ///
+    /// An index failure when opening or polling the stream returns
+    /// [`EventStoreError::StoreFailure`] with [`Operation::ReadStream`].
+    /// JSON incompatible with `E` yields [`EventStoreError::DeserializationFailed`]
+    /// regardless of the stored routing name.
     async fn read_stream<E: Event>(
         &self,
         stream_id: StreamId,
@@ -435,22 +443,26 @@ impl EventStore for FileEventStore {
     ) -> Result<EventStream<E>, EventStoreError> {
         // Reopening after a merge creates a new index. This one only grows.
         let index = Arc::clone(&self.shared.index);
-        let failed = || EventStoreError::StoreFailure {
-            operation: Operation::ReadStream,
-        };
+        let poisoned =
+            || EventStoreError::store_failure(Operation::ReadStream, "index lock poisoned");
         let start: usize = exclusive_version.into();
         let end = index
             .read()
-            .map_err(|_| failed())?
+            .map_err(|_| poisoned())?
             .stream_head(stream_id.as_ref());
         let items = (start..end).map(move |offset| {
             let payload = index
                 .read()
-                .map_err(|_| failed())?
+                .map_err(|_| poisoned())?
                 .streams
                 .get(stream_id.as_ref())
                 .and_then(|stream| stream.payload(offset))
-                .ok_or_else(failed)?;
+                .ok_or_else(|| {
+                    EventStoreError::store_failure(
+                        Operation::ReadStream,
+                        format!("missing indexed event at offset {offset} in stream {stream_id}"),
+                    )
+                })?;
             serde_json::from_str(payload.get()).map_err(|error| {
                 EventStoreError::DeserializationFailed {
                     stream_id: stream_id.clone(),
@@ -489,10 +501,11 @@ impl EventStore for FileEventStore {
     /// history this store loaded, so it cannot conflict with a clone it has
     /// not merged.
     ///
-    /// [`EventStoreError::StoreFailure`] rejects an incomplete history before
-    /// writing: check [`Self::status`] for missing parents or rejected files,
-    /// restore them and reopen. It also reports a file that could not be
-    /// written, flushed or renamed. A failure before rename leaves no event.
+    /// An incomplete history returns [`EventStoreError::StoreFailure`] with
+    /// [`Operation::AppendEvents`] before writing. Check [`Self::status`] for
+    /// missing parents or rejected files, restore them and reopen. The same
+    /// operation covers file write, flush and rename failures. A failure
+    /// before rename leaves no event.
     /// If flushing `events/` fails after rename, the events are visible but
     /// their durability is uncertain. Inspect the stream before retrying.
     async fn append_events(
@@ -506,17 +519,14 @@ impl EventStore for FileEventStore {
         let transaction_id = Uuid::now_v7();
         let (header, envelopes, new_events) = {
             let index = self
-                .shared
-                .index
-                .read()
-                .map_err(|_| EventStoreError::StoreFailure {
-                    operation: Operation::AppendEvents,
-                })?;
+                .read_index()
+                .map_err(|error| EventStoreError::store_failure(Operation::AppendEvents, error))?;
 
             if !index.history_is_complete() {
-                return Err(EventStoreError::StoreFailure {
-                    operation: Operation::AppendEvents,
-                });
+                return Err(EventStoreError::store_failure(
+                    Operation::AppendEvents,
+                    "incomplete history: check status, restore missing or rejected files and reopen",
+                ));
             }
             for (stream_id, expected_version) in &expected {
                 let current = StreamVersion::new(index.stream_head(stream_id.as_ref()));
@@ -580,17 +590,13 @@ impl EventStore for FileEventStore {
                 .commit_transaction(header, new_events, &body)
                 .map_err(|error| {
                     tracing::error!(%transaction_id, %error, "file append failed");
-                    EventStoreError::StoreFailure {
-                        operation: Operation::AppendEvents,
-                    }
+                    EventStoreError::store_failure(Operation::AppendEvents, error)
                 })
         })
         .await
         .map_err(|error| {
             tracing::error!(%transaction_id, %error, "file append worker failed");
-            EventStoreError::StoreFailure {
-                operation: Operation::AppendEvents,
-            }
+            EventStoreError::store_failure(Operation::AppendEvents, error)
         })??;
         Ok(EventStreamSlice)
     }
@@ -605,7 +611,8 @@ impl EventStore for FileEventStore {
     ///
     /// # Errors
     ///
-    /// Returns [`EventStoreError::StoreFailure`] if the file or stream index
+    /// Returns [`EventStoreError::StoreFailure`] with
+    /// [`Operation::LoadCommandStateSnapshot`] if the file or stream index
     /// cannot be read.
     async fn load_command_state_snapshot(
         &self,
@@ -615,25 +622,7 @@ impl EventStore for FileEventStore {
             .shared
             .roots
             .snapshot_path(&snapshot_filename(&snapshot_id));
-        let contents = match fs::read(&path) {
-            Ok(contents) => contents,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => {
-                return Err(EventStoreError::StoreFailure {
-                    operation: Operation::ReadStream,
-                });
-            }
-        };
-        let Ok(stored) = serde_json::from_slice::<StoredSnapshot>(&contents) else {
-            tracing::warn!(%snapshot_id, "ignoring legacy or malformed file snapshot");
-            return Ok(None);
-        };
-        let index = self
-            .read_index()
-            .map_err(|_| EventStoreError::StoreFailure {
-                operation: Operation::ReadStream,
-            })?;
-        Ok(stored.matches(&index).then_some(stored.snapshot))
+        self.read_snapshot(&path, &snapshot_id, Operation::LoadCommandStateSnapshot)
     }
 
     /// Stores a snapshot for `snapshot_id` unless a newer one is already there.
@@ -647,7 +636,8 @@ impl EventStore for FileEventStore {
     ///
     /// # Errors
     ///
-    /// Returns [`EventStoreError::StoreFailure`] if the existing file cannot be
+    /// Returns [`EventStoreError::StoreFailure`] with
+    /// [`Operation::SaveCommandStateSnapshot`] if the existing file cannot be
     /// read or the replacement cannot be written. A replacement that names a
     /// version beyond a stream's head fails this check only if it would
     /// otherwise be stored.
@@ -660,12 +650,8 @@ impl EventStore for FileEventStore {
         let filename = snapshot_filename(&snapshot_id);
         let path = self.shared.roots.snapshot_path(&filename);
 
-        if let Some(stored) = self
-            .load_command_state_snapshot(snapshot_id)
-            .await
-            .map_err(|_| EventStoreError::StoreFailure {
-                operation: Operation::AppendEvents,
-            })?
+        let operation = Operation::SaveCommandStateSnapshot;
+        if let Some(stored) = self.read_snapshot(&path, &snapshot_id, operation)?
             && !snapshot.covers(&stored)
         {
             return Ok(());
@@ -673,30 +659,53 @@ impl EventStore for FileEventStore {
         let prefixes = {
             let index = self
                 .read_index()
-                .map_err(|_| EventStoreError::StoreFailure {
-                    operation: Operation::AppendEvents,
-                })?;
-            snapshot_prefixes(&index, &snapshot).ok_or(EventStoreError::StoreFailure {
-                operation: Operation::AppendEvents,
+                .map_err(|error| snapshot_failure(operation, error))?;
+            snapshot_prefixes(&index, &snapshot).ok_or_else(|| {
+                snapshot_failure(operation, "snapshot version exceeds stream head")
             })?
         };
-        let body = serde_json::to_vec(&StoredSnapshot { snapshot, prefixes }).map_err(|_| {
-            EventStoreError::StoreFailure {
-                operation: Operation::AppendEvents,
-            }
-        })?;
+        let body = serde_json::to_vec(&StoredSnapshot { snapshot, prefixes })
+            .map_err(|error| snapshot_failure(operation, error))?;
         let shared = self.shared.clone();
         tokio::task::spawn_blocking(move || {
             let _append = append;
             write_local_file(&path, &shared.roots.snapshots, &body, shared.config.fsync)
         })
         .await
-        .map_err(|_| EventStoreError::StoreFailure {
-            operation: Operation::AppendEvents,
-        })?
-        .map_err(|_| EventStoreError::StoreFailure {
-            operation: Operation::AppendEvents,
-        })
+        .map_err(|error| snapshot_failure(operation, error))?
+        .map_err(|error| snapshot_failure(operation, error))
+    }
+}
+
+fn snapshot_failure(
+    operation: Operation,
+    error: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> EventStoreError {
+    let error = error.into();
+    tracing::error!(%operation, %error, "file snapshot operation failed");
+    EventStoreError::store_failure(operation, error)
+}
+
+impl FileEventStore {
+    fn read_snapshot(
+        &self,
+        path: &Path,
+        snapshot_id: &CommandStateSnapshotId,
+        operation: Operation,
+    ) -> Result<Option<CommandStateSnapshot>, EventStoreError> {
+        let contents = match fs::read(path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(snapshot_failure(operation, error)),
+        };
+        let Ok(stored) = serde_json::from_slice::<StoredSnapshot>(&contents) else {
+            tracing::warn!(%snapshot_id, "ignoring legacy or malformed file snapshot");
+            return Ok(None);
+        };
+        let index = self
+            .read_index()
+            .map_err(|error| snapshot_failure(operation, error))?;
+        Ok(stored.matches(&index).then_some(stored.snapshot))
     }
 }
 
@@ -740,7 +749,7 @@ fn write_local_file(
 ) -> std::io::Result<()> {
     let tmp = directory.join(format!("{}.tmp", Uuid::now_v7()));
     replace_file(&tmp, final_path, directory, body, fsync).map_err(|failure| match failure {
-        WriteFailure::BeforeRename(error) | WriteFailure::AfterRename(error) => error,
+        WriteFailure::BeforeRename { source, .. } | WriteFailure::AfterRename(source) => source,
     })
 }
 
@@ -770,8 +779,9 @@ impl EventReader for FileEventStore {
     ///
     /// # Errors
     ///
-    /// Returns [`EventStoreError::StoreFailure`] if the index lock is poisoned,
-    /// ingestion order could not be persisted (repair storage and reopen), or
+    /// Both global read methods report [`EventStoreError::StoreFailure`] with
+    /// [`Operation::ReadEvents`] if the index lock is poisoned, ingestion
+    /// order could not be persisted (repair storage and reopen), or
     /// the position is absent, predates prefix checks or no longer matches
     /// the history (rebuild the model and checkpoint from the beginning).
     /// Returns [`EventStoreError::DeserializationFailed`] if a selected event
@@ -794,20 +804,17 @@ impl EventReader for FileEventStore {
         page: EventPage,
     ) -> Result<Vec<EventRead<E>>, Self::Error> {
         let index = self
-            .shared
-            .index
-            .read()
-            .map_err(|_| EventStoreError::StoreFailure {
-                operation: Operation::ReadStream,
-            })?;
+            .read_index()
+            .map_err(|error| EventStoreError::store_failure(Operation::ReadEvents, error))?;
 
-        if index.ingestion_failed {
+        if let Some(error) = &index.ingestion_error {
             tracing::error!(
                 "ingestion log unavailable; repair storage and reopen before projecting"
             );
-            return Err(EventStoreError::StoreFailure {
-                operation: Operation::ReadStream,
-            });
+            return Err(EventStoreError::store_failure(
+                Operation::ReadEvents,
+                Arc::clone(error),
+            ));
         }
         let after = page.after_position().map(|position| position.into_inner());
         let limit = page.limit().into_inner();
@@ -820,10 +827,9 @@ impl EventReader for FileEventStore {
         // cursor is the local-ingestion position — not the canonical event id.
         // Only events new to this working copy receive fresh positions.
         let remaining = index.events_after(after).ok_or_else(|| {
-            tracing::error!(?after, "file checkpoint does not match the current delivery history; rebuild the read model and checkpoint from the beginning");
-            EventStoreError::StoreFailure {
-                operation: Operation::ReadStream,
-            }
+            let message = "file checkpoint does not match the current delivery history; rebuild the read model and checkpoint from the beginning";
+            tracing::error!(?after, "{message}");
+            EventStoreError::store_failure(Operation::ReadEvents, message)
         })?;
         remaining
             .iter()
@@ -1257,11 +1263,8 @@ impl FileEventStore {
             fsync,
         ) {
             Ok(()) => Ok(()),
-            Err(WriteFailure::BeforeRename(source)) => {
-                return Err(FsEventStoreError::InitFailed {
-                    path: final_path,
-                    source,
-                });
+            Err(WriteFailure::BeforeRename { path, source }) => {
+                return Err(FsEventStoreError::InitFailed { path, source });
             }
             Err(WriteFailure::AfterRename(source)) => {
                 tracing::error!(%transaction_id, %source, "transaction visible but directory sync failed; check history before retrying");
@@ -1290,13 +1293,13 @@ impl FileEventStore {
                 .push(indexed.clone());
             new_entries.push(index.ingest_appended(indexed));
         }
-        if !index.ingestion_failed
+        if index.ingestion_error.is_none()
             && let Err(error) = index.log.persist(roots, &new_entries, fsync)
         {
             // A partial line may now be present. Do not append past it or
             // allow any projector to checkpoint a position we could lose.
-            index.ingestion_failed = true;
             tracing::error!(%transaction_id, %error, "transaction committed but ingestion log failed; repair storage and reopen before projecting");
+            index.ingestion_error = Some(Arc::new(error));
         }
         durability
     }

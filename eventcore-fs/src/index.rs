@@ -68,7 +68,8 @@ pub(crate) struct Index {
     /// append path can hand out the next position.
     pub(crate) log: IngestionLog,
     /// Never append past a possibly torn tail or serve unstable cursors.
-    pub(crate) ingestion_failed: bool,
+    /// Keep the original cause for every global reader until reopen.
+    pub(crate) ingestion_error: Option<Arc<FsEventStoreError>>,
     /// Transaction files rejected by the read-time fsck because their payload
     /// did not match the recorded content-hash anchor (ADR-0046). They are
     /// excluded from the linearized history and surfaced via `status()`.
@@ -282,7 +283,7 @@ fn build_index(
             streams,
             tips,
             log,
-            ingestion_failed: false,
+            ingestion_error: None,
             integrity_failures: Vec::new(),
         },
         new_entries,

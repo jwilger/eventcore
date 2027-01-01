@@ -118,6 +118,38 @@ fn first_write() -> StreamWrites {
         .expect("writes")
 }
 
+#[tokio::test]
+async fn a_poisoned_index_reports_read_stream_at_open_and_during_replay() {
+    let dir = TempDir::new().expect("root");
+    let store = FileEventStore::open(dir.path()).expect("open");
+    let _ = store.append_events(first_write()).await.expect("append");
+    let events = store
+        .read_stream::<TestEvent>(stream("account"))
+        .await
+        .expect("stream");
+
+    let index = Arc::clone(&store.shared.index);
+    assert!(
+        std::thread::spawn(move || {
+            let _writer = index.write().expect("index");
+            panic!("poison the index");
+        })
+        .join()
+        .is_err()
+    );
+
+    let Err(open) = store.read_stream::<TestEvent>(stream("account")).await else {
+        panic!("opened a poisoned index");
+    };
+    let replay = collect_events(events).await.expect_err("replay");
+    for error in [open, replay] {
+        assert!(matches!(error, EventStoreError::StoreFailure {
+            operation: Operation::ReadStream,
+            source: Some(cause),
+        } if cause.to_string().contains("index lock poisoned")));
+    }
+}
+
 #[test]
 fn cancelled_append_still_publishes_before_retry() {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -232,8 +264,9 @@ async fn failed_directory_flush_still_publishes_the_renamed_transaction() {
     assert!(matches!(
         store.append_events(first_write()).await,
         Err(EventStoreError::StoreFailure {
-            operation: Operation::AppendEvents
-        })
+            operation: Operation::AppendEvents,
+            source: Some(cause),
+        }) if cause.source().is_some_and(|error| error.is::<std::io::Error>())
     ));
     assert!(matches!(
         store.append_events(first_write()).await,
@@ -298,7 +331,7 @@ fn directory_sync_failure_is_reported_after_rename_only_under_full() {
     fs::write(&tmp, "another writer").expect("competing file");
     assert!(matches!(
         replace_file(&tmp, &target, &missing, b"lost", FsyncPolicy::None),
-        Err(WriteFailure::BeforeRename(_))
+        Err(WriteFailure::BeforeRename { path, .. }) if path == tmp
     ));
     assert_eq!(
         fs::read_to_string(tmp).expect("unmodified"),
@@ -759,12 +792,13 @@ async fn unbound_snapshots_are_ignored_and_do_not_block_replacement() {
         .expect("replace");
     append_one(&store, &account, 0, "new").await;
     // Then a nonexistent version cannot displace a usable snapshot
-    assert!(
-        store
-            .save_command_state_snapshot(id.clone(), snapshot(5))
-            .await
-            .is_err()
-    );
+    assert!(matches!(
+        store.save_command_state_snapshot(id.clone(), snapshot(5)).await,
+        Err(EventStoreError::StoreFailure {
+            operation: Operation::SaveCommandStateSnapshot,
+            source: Some(cause),
+        }) if cause.to_string().contains("stream head")
+    ));
     assert_eq!(
         store
             .load_command_state_snapshot(id)

@@ -120,9 +120,9 @@ fn error_response(error: &CommandError) -> Response {
         // Every attempt lost a race for the streams. Nothing was written and
         // the same request may succeed a moment later.
         CommandError::ConcurrencyError(_) => Response::new(503, "busy, try again"),
-        // The store reported a failure without saying why.
+        // Keep any underlying database error out of the response.
         CommandError::EventStoreError(EventStoreError::StoreFailure { .. }) => {
-            Response::new(503, "storage unavailable, try again")
+            Response::new(503, "storage unavailable")
         }
         // Anything else from the store, or a validation error, is a defect
         // in this service: an event that no longer deserializes, for example.
@@ -299,11 +299,8 @@ async fn a_store_failure_becomes_service_unavailable() {
     // When: a valid request arrives
     let response = lend_copy(&app, lend_request("7", "12", "req-1"), today()).await;
 
-    // Then: the handler reports the outage without leaking its detail
-    assert_eq!(
-        response,
-        Response::new(503, "storage unavailable, try again")
-    );
+    // Then: no private details or blanket instruction to retry
+    assert_eq!(response, Response::new(503, "storage unavailable"));
 }
 
 #[tokio::test]

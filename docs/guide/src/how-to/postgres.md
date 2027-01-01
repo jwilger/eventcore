@@ -349,10 +349,13 @@ your own.
 
 ## Failure modes
 
-`EventStoreError::StoreFailure` names the operation and drops the database
-error ([#95]). The store logs that error through `tracing` at error level
-as `[postgres.database_error]`, so look in your application's log first and
-the server's log second.
+When the store wraps a SQLx failure in `EventStoreError::StoreFailure`,
+it keeps the `sqlx::Error` as the source. To diagnose an insert failure,
+follow the [source chain](observability.md#diagnose-a-store-failure),
+downcast the cause with `downcast_ref::<sqlx::Error>()` and check
+`as_database_error()` for a SQLSTATE and constraint name. The store also
+logs the error through `tracing` at ERROR as `[postgres.database_error]`.
+Keep both diagnostics private.
 
 | What you see | Cause | What to do |
 | --- | --- | --- |
@@ -362,7 +365,7 @@ the server's log second.
 | `try_migrate` returns `MigrateError::VersionMissing` | `eventcore_schema_versions` lists a migration this build does not know, for example after a downgrade. | Check the target schema and use a compatible EventCore version. |
 | `try_migrate` returns `MigrateError::VersionMismatch` | A recorded checksum differs from the embedded migration. | Check the deployment and migration history against your backup. Do not overwrite a checksum to force the check to pass. |
 | A migration fails with "permission denied" | The role lacks schema or ledger access, or the schema needs changes. | Check `search_path` and the [startup grants](#give-the-application-a-restricted-role). Apply pending migrations as the owner. |
-| `CommandError::EventStoreError` wrapping `StoreFailure` | Any other database error: pool timeout, lost connection, missing table, insufficient privilege, disk full. | `execute` does not retry these. Read the logged error. |
+| `CommandError::EventStoreError` wrapping `StoreFailure` | Any other database error: pool timeout, lost connection, missing table, insufficient privilege, disk full. | `execute` does not retry these. Inspect the source or the logged error. |
 | The same on event insert, with "permission denied" (SQLSTATE `42501`) | A grant is missing or the version function still requires `UPDATE` because migration 9 has not run. | Verify migration 9, then check the [runtime grants](#give-the-application-a-restricted-role), including [delivery tables](postgres-transactional-projections.md#the-two-sides) if installed. Do not grant `UPDATE` on the event log. |
 | The same on every command, right after deployment | The migrations have not run. The log says `relation "eventcore_events" does not exist`. | Run `try_migrate`. |
 | `StoreFailure` on insert with SQLSTATE `23505` or `P0001` | A unique index or trigger rejected an event. Unlike 3.1.0, the store does not infer a conflict from the code alone. | Check the constraint or trigger in `[postgres.database_error]`. `execute` does not retry a `StoreFailure`. |
@@ -383,4 +386,3 @@ and metrics, as [Observe execution](observability.md) shows.
 [run-projection]: https://docs.rs/eventcore/latest/eventcore/fn.run_projection.html
 [#67]: https://github.com/jwilger/eventcore/issues/67
 [#85]: https://github.com/jwilger/eventcore/issues/85
-[#95]: https://github.com/jwilger/eventcore/issues/95

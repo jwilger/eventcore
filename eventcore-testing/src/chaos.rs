@@ -360,6 +360,7 @@ where
             if should_fail {
                 return Err(EventStoreError::StoreFailure {
                     operation: Operation::ReadStream,
+                    source: None,
                 });
             }
 
@@ -387,6 +388,7 @@ where
             if should_fail {
                 return Err(EventStoreError::StoreFailure {
                     operation: Operation::AppendEvents,
+                    source: None,
                 });
             }
 

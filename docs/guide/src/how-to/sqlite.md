@@ -170,6 +170,11 @@ connection, a known defect ([#121]).
 > would have been retried ([#88]). Projector leadership does not serialize
 > writes.
 
+For a database failure, follow the [source chain](observability.md#diagnose-a-store-failure)
+from `StoreFailure` to the `rusqlite::Error`. This can tell you, for example,
+that the database was busy. It does not turn the failure into a version
+conflict or change what `execute` retries.
+
 ## Projections and checkpoints
 
 [`run_projection`][run-projection] takes the store itself.
@@ -197,8 +202,9 @@ SQLite `GLOB`. For example, `copy-[!0]` includes `copy-1` but not `copy-0`.
 If importing a log, use lowercase, hyphenated UUIDs for `event_id`, just as
 EventCore does. SQLite compares IDs as text. Without hyphens, an ID can sort
 after its own checkpoint and be delivered repeatedly. The reader now rejects
-selected rows with noncanonical IDs as `StoreFailure` instead. Check the
-source of the import and rebuild from a corrected copy before resuming.
+selected rows with noncanonical IDs as `StoreFailure` with
+`Operation::ReadEvents` instead. Check the source of the import and rebuild
+from a corrected copy before resuming.
 
 Checkpoints are rows in `eventcore_subscription_versions`, in the same file
 as the events, so the same backup covers them. The crate also exports

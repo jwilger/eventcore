@@ -108,7 +108,7 @@ This variant wraps the backend-level error type,
 [`eventcore_types::EventStoreError`](https://docs.rs/eventcore-types/latest/eventcore_types/enum.EventStoreError.html).
 `execute` does not retry any of its causes. Through `execute` you can meet:
 
-- `StoreFailure { operation }`: the store could not complete a read, an
+- `StoreFailure { operation, .. }`: the store could not complete a read, an
   append, or a snapshot load or save. This is the only cause that may be
   transient.
 - `DeserializationFailed`: an event in a stream the command read could not be
@@ -125,26 +125,27 @@ The last three are defects in the application and need a code change.
 here: the executor turns version conflicts into retries and finally into
 `ConcurrencyError`.
 
-`StoreFailure` names the operation and drops the underlying error, a known
-defect ([#95]). A disk that is full, a refused connection and a permission
-error all arrive as the same value, so the caller cannot choose between
-retrying and giving up, and the error you log says only `append_events
-operation failed`. The PostgreSQL and SQLite backends log the database error
-through `tracing` at the point of failure, and the file store records the I/O
-error nowhere. Collect the backends' `tracing` output and correlate by time;
-[Observe execution](../how-to/observability.md) shows the setup.
+A full disk and a missing database grant can both display as `append_events
+operation failed`. To find out why, follow `std::error::Error::source` from
+`CommandError::EventStoreError` to the `EventStoreError`, then from
+`StoreFailure` to the backend error if there is one. The shipped backends
+preserve that cause for
+[private diagnostics](../how-to/observability.md#diagnose-a-store-failure).
+EventCore does not classify the failure as temporary or permanent, and
+`execute` does not retry it.
 
 One `StoreFailure` is a lost race in disguise. When two connections write to
 one SQLite file, the writer that loses SQLite's lock race gets `StoreFailure`
 where a version conflict would be accurate, so `execute` does not retry it, a
-known defect ([#88]). Write to a SQLite file through one store value, or retry
-`StoreFailure` on append in your own code if your commands are idempotent.
+known defect ([#88]). Write to a SQLite file through one store value. Retry
+only when the cause indicates a temporary problem, such as lock contention,
+and the command is safe to repeat. A missing table or grant needs repair.
 
 `EventStoreError` is not re-exported by the `eventcore` crate ([#64]). With
-`eventcore` alone you can match `CommandError::EventStoreError(_)` and print
-or log the value; to match on the inner variants, add `eventcore-types` as a
-dependency. Most applications do not need to, because the useful response to
-all of them is to log the error with its message and return a generic failure.
+`eventcore` alone you can match `CommandError::EventStoreError(_)` and
+inspect the source chain. To match on the
+[inner variants and operations](../reference/errors.md#eventstoreerror),
+add `eventcore-types` as a dependency. Return a generic failure to the user.
 
 A `StoreFailure` while committing events can leave the outcome unknown,
 because the store may have committed before the connection was lost. If you
@@ -210,4 +211,3 @@ error will stop at the same place.
 
 [#64]: https://github.com/jwilger/eventcore/issues/64
 [#88]: https://github.com/jwilger/eventcore/issues/88
-[#95]: https://github.com/jwilger/eventcore/issues/95

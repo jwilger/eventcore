@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use eventcore_types::{EventStoreError, Operation};
 use serde::{Deserialize, Serialize};
@@ -221,9 +221,8 @@ pub(crate) fn serialize_transaction(
 }
 
 fn serialize_line(line: &impl Serialize) -> Result<String, EventStoreError> {
-    serde_json::to_string(line).map_err(|_| EventStoreError::StoreFailure {
-        operation: Operation::AppendEvents,
-    })
+    serde_json::to_string(line)
+        .map_err(|error| EventStoreError::store_failure(Operation::AppendEvents, error))
 }
 
 /// A nested RawValue can contain literal line breaks. In valid JSON these
@@ -244,7 +243,10 @@ pub(crate) fn single_line_payload(
 /// subsequently fails. The live index must reflect that distinction.
 #[derive(Debug)]
 pub(crate) enum WriteFailure {
-    BeforeRename(std::io::Error),
+    BeforeRename {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     AfterRename(std::io::Error),
 }
 
@@ -256,15 +258,24 @@ pub(crate) fn replace_file(
     fsync: FsyncPolicy,
 ) -> Result<(), WriteFailure> {
     // Only remove temporary files created by this attempt.
-    let mut file = File::create_new(tmp).map_err(WriteFailure::BeforeRename)?;
+    let staging_error = |source| WriteFailure::BeforeRename {
+        path: tmp.to_owned(),
+        source,
+    };
+    let mut file = File::create_new(tmp).map_err(staging_error)?;
     let staged = file.write_all(body).and_then(|()| match fsync {
         FsyncPolicy::Full => file.sync_all(),
         FsyncPolicy::None => Ok(()),
     });
     drop(file);
-    if let Err(error) = staged.and_then(|()| fs::rename(tmp, final_path)) {
+    if let Err(error) = staged.map_err(staging_error).and_then(|()| {
+        fs::rename(tmp, final_path).map_err(|source| WriteFailure::BeforeRename {
+            path: final_path.to_owned(),
+            source,
+        })
+    }) {
         let _ = fs::remove_file(tmp);
-        return Err(WriteFailure::BeforeRename(error));
+        return Err(error);
     }
     if matches!(fsync, FsyncPolicy::Full) {
         sync_directory(directory).map_err(WriteFailure::AfterRename)?;

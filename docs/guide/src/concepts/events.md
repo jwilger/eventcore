@@ -143,8 +143,11 @@ directly, choose how you want that failure reported:
   decoded.
 - `read_event_results` returns one `EventRead<E>` per selected row, in order:
   either `Ok((event, position))` or `Err(EventDecodeError)` carrying the
-  position, stream ID, stored type name and decoder diagnostic. Failure to
-  read the page itself is still an outer error.
+  position, stream ID, stored type name and decoder diagnostic.
+
+For either method, a storage failure reading the page itself is an outer
+`EventStoreError::StoreFailure` with `Operation::ReadEvents`, not a decode
+error. `Operation::ReadStream` is for reads of one stream by `EventStore`.
 
 `run_projection` uses the second method so the projector can
 [stop or skip](projections.md#when-an-event-cannot-be-decoded) at that row.

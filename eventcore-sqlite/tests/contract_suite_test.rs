@@ -56,8 +56,9 @@ mod sqlite_contract_suite {
             assert!(matches!(
                 result,
                 Err(EventStoreError::StoreFailure {
-                    operation: Operation::ReadStream
-                })
+                    operation: Operation::ReadEvents,
+                    source: Some(ref cause),
+                }) if cause.to_string().contains("noncanonical event ID")
             ));
         }
     }

@@ -172,10 +172,8 @@ impl EventDecodeError {
             Ok(event) => Ok(Ok((event, position))),
             Err(error) => Ok(Err(Self {
                 position,
-                stream_id: crate::StreamId::try_new(stream_id).map_err(|_| {
-                    crate::EventStoreError::StoreFailure {
-                        operation: crate::Operation::ReadStream,
-                    }
+                stream_id: crate::StreamId::try_new(stream_id).map_err(|error| {
+                    crate::EventStoreError::store_failure(crate::Operation::ReadEvents, error)
                 })?,
                 event_type: event_type.to_owned(),
                 detail: error.to_string(),

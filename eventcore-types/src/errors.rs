@@ -120,14 +120,16 @@ pub enum CommandError {
     /// [`DeserializationFailed`](EventStoreError::DeserializationFailed),
     /// [`SerializationFailed`](EventStoreError::SerializationFailed) and
     /// [`UndeclaredStream`](EventStoreError::UndeclaredStream) are defects in
-    /// the application that recur until the code changes. Log the error and
-    /// report a generic failure to the user.
+    /// the application that recur until the code changes. Follow
+    /// [`std::error::Error::source`] to the store error and then its backend
+    /// cause, if present. Keep those diagnostics private and report a generic
+    /// failure to the user.
     ///
     /// A `StoreFailure` raised while the append was committing leaves the
     /// outcome unknown: the events may or may not have been stored, so
     /// executing the command again is safe only if the command is idempotent.
     #[error("event store error: {0}")]
-    EventStoreError(EventStoreError),
+    EventStoreError(#[source] EventStoreError),
 
     /// A command or a command-state snapshot was malformed.
     ///

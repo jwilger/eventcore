@@ -100,6 +100,11 @@ error, both in the message and in an ERROR log. Remove exact matches on the
 old fixed strings. Back off between automatic restarts and alert on repeated
 failures at the same position.
 
+For a failed poll, `read_events operation failed` identifies a global read,
+not a stream read or a checkpoint load. The runner formats the reader error
+as text. To [diagnose the cause](observability.md#diagnose-a-store-failure),
+check backend logs or inspect the source in a reader wrapper.
+
 Nothing in EventCore watches the task. If its `JoinHandle` is dropped and
 never awaited, a stopped projection looks like an idle one, and the service
 keeps answering from a read model that no longer changes. Await the handle,

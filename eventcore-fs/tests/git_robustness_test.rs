@@ -109,8 +109,9 @@ async fn assert_incomplete_history_is_read_only(
     assert!(matches!(
         store.append_events(writes).await,
         Err(EventStoreError::StoreFailure {
-            operation: Operation::AppendEvents
-        })
+            operation: Operation::AppendEvents,
+            source: Some(cause),
+        }) if cause.to_string().contains("incomplete history")
     ));
     assert!(
         matches!(store.reconcile::<Note, _>(|_| panic!("resolver ran on incomplete history")).await,

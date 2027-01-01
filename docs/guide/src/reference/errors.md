@@ -43,10 +43,11 @@ downcast to that type; do not match on the message text.
 
 ### `EventStoreError`
 
-[`EventStoreError`](https://docs.rs/eventcore-types/3.1.0/eventcore_types/enum.EventStoreError.html) is
-returned by `EventStore` methods. It is defined in `eventcore-types` and not
-re-exported by `eventcore` ([#64]). It reaches an application inside
-`CommandError::EventStoreError`.
+`EventStore` methods and the shipped `EventReader` implementations return
+`EventStoreError`. It is defined in `eventcore-types` and not re-exported by
+`eventcore` ([#64]). The retry column below describes `execute`, which
+wraps non-conflict store errors in `CommandError::EventStoreError`.
+`run_projection` has its own [poll retries](#projectionerror).
 
 | Variant | Occurs when | Retried | What to do |
 | --- | --- | --- | --- |
@@ -55,18 +56,40 @@ re-exported by `eventcore` ([#64]). It reaches an application inside
 | `UndeclaredStream { stream_id }` | A write batch holds an event for a stream that was not registered with an expected version. Through `execute`, `handle` emitted an event to a stream the command did not declare | No | Declare the stream with `#[stream]` or discover it through a `StreamResolver` |
 | `SerializationFailed { stream_id, detail }` | An event could not be serialized for storage | No | Fix the event type's `Serialize` implementation |
 | `DeserializationFailed { stream_id, detail }` | On all four stores, `read_stream` and `read_stream_after` yield this error when stored JSON cannot decode into the requested type, not merely because the writer's Rust type or stored event type name differs. `EventReader::read_events` also returns it for a selected event it cannot decode. `read_event_results` reports that row as an `EventDecodeError` instead | No | Make the event type match the stored data, as [Evolve event schemas](../how-to/schema-evolution.md) describes |
-| `StoreFailure { operation }` | The backend failed: a dropped connection, an I/O error, a failed transaction. The error carries the step and not the cause ([#95]). On PostgreSQL, an unexpected column type fails a global read. On SQLite, a selected event ID that is not a lowercase, hyphenated UUID fails the read. An SQLite append that loses a race between two connections also arrives here and is not retried ([#88]). The file store rejects appends on missing parents or rejected files before writing; inspect `status()`, restore the files and reopen. A failed directory flush can leave a visible transaction. An ingestion log failure stops global reads, not the committed append; fix storage and reopen. A file checkpoint with a changed or unverifiable history also fails the read; [rebuild the model and checkpoint](../how-to/file-store.md#recover-a-file-projection) | No | Look for the cause in the backend's log events. Retry at the application level if the operation is safe to repeat |
+| `StoreFailure { operation, source }` | The backend failed: a dropped connection, an I/O error, a failed transaction. On PostgreSQL, an unexpected column type fails a global read. On SQLite, a selected event ID that is not a lowercase, hyphenated UUID fails the read. An SQLite append that loses a race between two connections also arrives here and is not retried ([#88]). The file store rejects appends on missing parents or rejected files before writing; inspect `status()`, restore the files and reopen. A failed directory flush can leave a visible transaction. An ingestion log failure stops global reads, not the committed append; fix storage and reopen. A file checkpoint with a changed or unverifiable history also fails the read; [rebuild the model and checkpoint](../how-to/file-store.md#recover-a-file-projection) | No | Inspect the source and backend logs privately. Retry at the application level only if the operation is safe to repeat |
 
-[`Operation`](https://docs.rs/eventcore-types/3.1.0/eventcore_types/enum.Operation.html) names the step that
-failed in `StoreFailure`.
+`StoreFailure` holds `operation: Operation` and
+`source: Option<Box<dyn std::error::Error + Send + Sync>>`.
+`std::error::Error::source` on `CommandError::EventStoreError` returns the
+`EventStoreError`. On `StoreFailure` the next link is the underlying error,
+if available. Keep [these diagnostics](../how-to/observability.md#diagnose-a-store-failure)
+private. `Display` still reports only the step, for example `read_events
+operation failed`. Two `StoreFailure` values compare equal if their operations
+match, regardless of source.
 
-| `Operation` variant | Step |
-| --- | --- |
-| `ReadStream` | Reading a stream |
-| `AppendEvents` | Appending events |
-| `BeginTransaction` | Starting a store transaction |
-| `SetExpectedVersions` | Recording expected versions before the append |
-| `CommitTransaction` | Committing the append |
+| `Operation` variant | Display | Step |
+| --- | --- | --- |
+| `ReadStream` | `read_stream` | Reading one stream, including a suffix |
+| `ReadEvents` | `read_events` | Reading a global page with `read_events` or `read_event_results` |
+| `LoadCommandStateSnapshot` | `load_command_state_snapshot` | Loading a command-state snapshot |
+| `SaveCommandStateSnapshot` | `save_command_state_snapshot` | Saving a command-state snapshot, including its transaction |
+| `BeginTransaction` | `begin_transaction` | Starting an append transaction |
+| `SetExpectedVersions` | `set_expected_versions` | Recording expected versions before the append |
+| `AppendEvents` | `append_events` | Checking versions or writing events |
+| `CommitTransaction` | `commit_transaction` | Committing the append |
+
+**Upgrading from 3.1.0:** Both enums have breaking changes. Match
+[`EventStoreError`](https://docs.rs/eventcore-types/3.1.0/eventcore_types/enum.EventStoreError.html)
+with `StoreFailure { operation, .. }` if you only need the step. Construct
+failures with `EventStoreError::store_failure(operation, err)` or, for a
+synthetic failure, `EventStoreError::StoreFailure { operation, source: None }`.
+Add `ReadEvents`, `LoadCommandStateSnapshot` and `SaveCommandStateSnapshot`
+to exhaustive matches on
+[`Operation`](https://docs.rs/eventcore-types/3.1.0/eventcore_types/enum.Operation.html).
+Update alerts that counted global reads and snapshot loads as `read_stream`
+or snapshot saves as `append_events`. On SQLite, snapshot saves also used
+`begin_transaction` and `commit_transaction` for failures at those steps.
+Append operations are unchanged.
 
 ### `StreamDeclarationsError`
 
@@ -339,6 +362,5 @@ covered in
 [#85]: https://github.com/jwilger/eventcore/issues/85
 [#87]: https://github.com/jwilger/eventcore/issues/87
 [#88]: https://github.com/jwilger/eventcore/issues/88
-[#95]: https://github.com/jwilger/eventcore/issues/95
 [#100]: https://github.com/jwilger/eventcore/issues/100
 [#115]: https://github.com/jwilger/eventcore/issues/115

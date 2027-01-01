@@ -15,7 +15,7 @@ measure yourself. It assumes a service that executes commands
 EventCore emits through the [`tracing`](https://docs.rs/tracing) crate and
 installs no subscriber; without one, the output is discarded. A filter can
 target each crate by its module path: `eventcore`, `eventcore_postgres`,
-`eventcore_sqlite` or `eventcore_memory`.
+`eventcore_sqlite`, `eventcore_fs` or `eventcore_memory`.
 
 ### Commands
 
@@ -83,8 +83,11 @@ leadership acquisition, and snapshot loads and saves. Its two `EventReader`
 methods share the `sqlite.read_events` span. The two stores emit the events
 below, in which `<b>` is `postgres` or `sqlite`.
 At INFO a command that reads two streams produces four lines, so filter these
-targets to WARN in production. The file store emits nothing, and the
-in-memory store emits one ERROR, when a poisoned lock prevents releasing
+targets to WARN in production. The file store logs append I/O failures and
+[ingestion and checkpoint problems](file-store.md#recover-a-file-projection).
+It logs snapshot failures at ERROR with `operation` and `error`. A missing
+snapshot is a normal cache miss; a malformed or legacy one produces a warning.
+The in-memory store emits one ERROR, when a poisoned lock prevents releasing
 leadership.
 
 | Event | Level | Fields |
@@ -103,14 +106,32 @@ requesting its transaction-scoped advisory lock. The projection migrator logs
 `waiting for the EventCore projection migration lock` with `component` at the
 same point. Neither message implies contention or a stalled startup.
 
-Reads through `read_stream_after`, which snapshot-enabled commands use, log
-nothing. Do not count appends as events written: an empty append checks
-versions without recording an event.
+Reads through `read_stream_after`, which snapshot-enabled commands use,
+omit the INFO event for `read_stream`. Do not count appends as events
+written: an empty append checks versions without recording an event.
 
-`EventStoreError::StoreFailure { operation }` names the step that failed and
-drops the cause ([#95](https://github.com/jwilger/eventcore/issues/95)). For
-a failed read or append, the backend's ERROR event is the only place the
-database error appears, so do not filter these targets out entirely.
+## Diagnose a store failure
+
+Match `EventStoreError::StoreFailure { operation, .. }` and use the
+[operation's display name](../reference/errors.md#eventstoreerror) as a
+metric label. For example, `read_stream` identifies a single-stream read,
+`read_events` a global projection read. Count `load_command_state_snapshot`
+and `save_command_state_snapshot` separately from reads and appends.
+
+If `err` is a `CommandError::EventStoreError`, bring `std::error::Error`
+into scope. `err.source()` gives you the store error;
+`err.source().and_then(|store| store.source())` gives you the cause, if
+present. For example, if PostgreSQL denies permission to insert an event,
+you can inspect the `sqlx::Error` even without a tracing subscriber. The
+store error's `Display` says only `append_events operation failed`.
+Keep source chains and `Debug` output in restricted diagnostics:
+they can contain database details, paths or application data. Do not send
+them to clients or use them as metric labels.
+
+For a direct `EventReader` call, inspect the returned store error's source.
+`run_projection` instead formats the page error for its poll warning and
+`ProjectionError::Failed` message. Keep the backend's error logs or capture
+the source in a reader wrapper if you need the cause there.
 
 ## Count retries with a metrics hook
 

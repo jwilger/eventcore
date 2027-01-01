@@ -539,7 +539,7 @@ pub trait EventStore: Sync {
     /// read. The executor then fails the command; it does not fall back to
     /// folding the streams from the first event
     /// ([#71](https://github.com/jwilger/eventcore/issues/71)). The shipped backends report
-    /// [`Operation::ReadStream`] here.
+    /// [`Operation::LoadCommandStateSnapshot`] here.
     fn load_command_state_snapshot(
         &self,
         _snapshot_id: CommandStateSnapshotId,
@@ -565,9 +565,7 @@ pub trait EventStore: Sync {
     ///
     /// Returns [`EventStoreError::StoreFailure`] when the snapshot cannot be
     /// written, which fails the command that triggered the save. The shipped
-    /// backends report [`Operation::AppendEvents`],
-    /// [`Operation::BeginTransaction`] or [`Operation::CommitTransaction`]
-    /// here.
+    /// backends report [`Operation::SaveCommandStateSnapshot`] here.
     fn save_command_state_snapshot(
         &self,
         _snapshot_id: CommandStateSnapshotId,
@@ -820,20 +818,21 @@ impl StreamVersion {
 /// The step of a store operation that failed, carried by
 /// [`EventStoreError::StoreFailure`].
 ///
-/// The value says where an infrastructure failure happened and nothing about
-/// why ([#95](https://github.com/jwilger/eventcore/issues/95)). It displays as
-/// the snake-case name of the step, such as `append_events`.
+/// Displays as the snake-case name of the step, such as `append_events`.
+/// Inspect [`std::error::Error::source`] on the failure for the cause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
-    /// Reading events. The shipped backends also report this for
-    /// [`EventReader::read_events`](crate::EventReader::read_events) and for
-    /// loading a command-state snapshot.
+    /// Reading a single stream, including a read after a version.
     ReadStream,
-    /// Checking versions or writing events during an append. The shipped
-    /// backends also report this for saving a command-state snapshot.
+    /// Reading a global event page for a projection.
+    ReadEvents,
+    /// Loading a command-state snapshot.
+    LoadCommandStateSnapshot,
+    /// Saving a command-state snapshot, including its transaction.
+    SaveCommandStateSnapshot,
+    /// Checking versions or writing events during an append.
     AppendEvents,
-    /// Opening the transaction for an append or a snapshot save. Nothing was
-    /// written.
+    /// Opening the transaction for an append. Nothing was written.
     BeginTransaction,
     /// Passing the expected versions to the database before the insert.
     /// Only the PostgreSQL backend has this step. Nothing was written.
@@ -846,6 +845,9 @@ impl std::fmt::Display for Operation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Operation::ReadStream => write!(f, "read_stream"),
+            Operation::ReadEvents => write!(f, "read_events"),
+            Operation::LoadCommandStateSnapshot => write!(f, "load_command_state_snapshot"),
+            Operation::SaveCommandStateSnapshot => write!(f, "save_command_state_snapshot"),
             Operation::AppendEvents => write!(f, "append_events"),
             Operation::BeginTransaction => write!(f, "begin_transaction"),
             Operation::SetExpectedVersions => write!(f, "set_expected_versions"),
@@ -866,7 +868,10 @@ impl std::fmt::Display for Operation {
 /// The `eventcore` facade does not re-export this type
 /// ([#64](https://github.com/jwilger/eventcore/issues/64)), so matching on
 /// its variants requires a direct dependency on `eventcore-types`.
-#[derive(thiserror::Error, Debug, PartialEq)]
+///
+/// Equality compares the variant and its structured fields, ignoring the
+/// backend-specific source of a `StoreFailure`.
+#[derive(thiserror::Error, Debug)]
 pub enum EventStoreError {
     /// One [`StreamWrites`] was given two different expected versions for the
     /// same stream.
@@ -935,17 +940,17 @@ pub enum EventStoreError {
     /// lock.
     ///
     /// The failure may be temporary, such as a dropped connection, or
-    /// permanent, such as a missing table, and the error does not say which.
-    /// It names the step and drops the cause
-    /// ([#95](https://github.com/jwilger/eventcore/issues/95)). The SQLite
-    /// and PostgreSQL backends log the cause through `tracing` where the
-    /// failure happens. A failure at
-    /// [`Operation::CommitTransaction`] leaves it unknown whether the write
-    /// took effect.
+    /// permanent, such as a missing table. The display text names only the
+    /// step. Use [`std::error::Error::source`] for diagnostics; the source
+    /// and debug output may include private information. A failure at
+    /// [`Operation::CommitTransaction`] leaves the outcome unknown.
     #[error("{operation} operation failed")]
     StoreFailure {
         /// The step that failed.
         operation: Operation,
+        /// The backend's cause, or `None` for a failure without a cause
+        /// (for example, a fault injected by a test).
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
 
     /// A stream was not at the version the write expected.
@@ -963,6 +968,73 @@ pub enum EventStoreError {
         /// The version the store found.
         actual: StreamVersion,
     },
+}
+
+impl EventStoreError {
+    /// Reports a failed operation without erasing the cause's concrete type.
+    pub fn store_failure(
+        operation: Operation,
+        source: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+    ) -> Self {
+        Self::StoreFailure {
+            operation,
+            source: Some(source.into()),
+        }
+    }
+}
+
+impl PartialEq for EventStoreError {
+    fn eq(&self, other: &Self) -> bool {
+        use EventStoreError::*;
+        match (self, other) {
+            (
+                ConflictingExpectedVersions {
+                    stream_id,
+                    first_version,
+                    second_version,
+                },
+                ConflictingExpectedVersions {
+                    stream_id: id,
+                    first_version: first,
+                    second_version: second,
+                },
+            ) => (stream_id, first_version, second_version) == (id, first, second),
+            (UndeclaredStream { stream_id }, UndeclaredStream { stream_id: id }) => stream_id == id,
+            (
+                SerializationFailed { stream_id, detail },
+                SerializationFailed {
+                    stream_id: id,
+                    detail: message,
+                },
+            )
+            | (
+                DeserializationFailed { stream_id, detail },
+                DeserializationFailed {
+                    stream_id: id,
+                    detail: message,
+                },
+            ) => (stream_id, detail) == (id, message),
+            (
+                StoreFailure { operation, .. },
+                StoreFailure {
+                    operation: step, ..
+                },
+            ) => operation == step,
+            (
+                VersionConflict {
+                    stream_id,
+                    expected,
+                    actual,
+                },
+                VersionConflict {
+                    stream_id: id,
+                    expected: wanted,
+                    actual: found,
+                },
+            ) => (stream_id, expected, actual) == (id, wanted, found),
+            _ => false,
+        }
+    }
 }
 
 /// The events of one stream, delivered oldest first as an asynchronous

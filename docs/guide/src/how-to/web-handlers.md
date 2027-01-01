@@ -115,14 +115,18 @@ refusal, which tells the client a rule prevented the loan.
 
 `EventStoreError` (imported from `eventcore-types`, which `eventcore` does
 not re-export; [#64](https://github.com/jwilger/eventcore/issues/64)) needs
-one distinction. `StoreFailure` is a 503: the store could not be reached or
-failed mid-operation, or, on SQLite, an append lost a race with another
-connection ([#88](https://github.com/jwilger/eventcore/issues/88)). The
-variant names the step and not the cause
-([#95](https://github.com/jwilger/eventcore/issues/95)), which is in the
-backend's log output if anywhere. Every other variant that can reach a
-handler is a defect in the service: `DeserializationFailed` is a stored event
-that no longer fits its Rust type (see
+one distinction. The example maps `StoreFailure { .. }` to 503: the store
+could not be reached or failed mid-operation, or, on SQLite, an append lost
+a race with another connection ([#88](https://github.com/jwilger/eventcore/issues/88)).
+Record the operation and any
+[source error](observability.md#diagnose-a-store-failure) privately,
+before turning the error into a response. Never put database
+messages or the error's `Debug` output in the response. A 503 does not mean
+the command is safe to repeat.
+
+Every other store variant that can reach a handler is a defect in the
+service: `DeserializationFailed` is a stored event that no longer fits its
+Rust type (see
 [Evolve event schemas](schema-evolution.md)), and `UndeclaredStream` is a
 command that emitted an event for a stream it did not declare. Answer 500 and
 raise an alert. `VersionConflict` does not appear here, because `execute`

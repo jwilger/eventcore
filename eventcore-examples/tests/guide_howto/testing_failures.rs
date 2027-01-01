@@ -127,8 +127,8 @@ impl<S: EventStore> EventStore for RacingStore<'_, S> {
         let rival = self
             .rival
             .lock()
-            .map_err(|_| EventStoreError::StoreFailure {
-                operation: Operation::AppendEvents,
+            .map_err(|_| {
+                EventStoreError::store_failure(Operation::AppendEvents, "rival mutex poisoned")
             })?
             .take();
         if let Some(rival) = rival {
@@ -209,7 +209,8 @@ async fn a_store_failure_is_returned_without_a_retry() {
         result,
         Err(CommandError::EventStoreError(
             EventStoreError::StoreFailure {
-                operation: Operation::ReadStream
+                operation: Operation::ReadStream,
+                ..
             }
         ))
     ));

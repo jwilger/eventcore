@@ -76,6 +76,14 @@ its position, and its version is its rank among the events of its stream.
 {{#include ../../../../eventcore-examples/tests/guide_backends/custom_backend.rs:event_store}}
 ```
 
+Preserve backend errors with `EventStoreError::store_failure(operation, err)`.
+The constructor takes an `Operation` and a source that implements
+`Into<Box<dyn std::error::Error + Send + Sync>>`. Pass the error itself,
+not its display string, so the caller can inspect its type through
+`Error::source`. If there is no underlying error, construct
+`EventStoreError::StoreFailure { operation, source: None }`. See the
+[operation table and migration notes](../reference/errors.md#eventstoreerror).
+
 ### `read_stream`
 
 Return the events of one stream, oldest first, as an
@@ -91,8 +99,9 @@ Later appends must not extend an open read.
 
 A stream that does not exist is an empty stream: return `Ok` with no items.
 If the stream cannot be opened at all, return
-`Err(EventStoreError::StoreFailure { operation: Operation::ReadStream })`. If
-a stored event does not deserialize into `E`, yield
+`Err(EventStoreError::store_failure(Operation::ReadStream, err))`. Use the
+same operation for `read_stream_after`. If a stored event does not
+deserialize into `E`, yield
 `Err(EventStoreError::DeserializationFailed { .. })` as an item. Do not skip
 the event: a command that rebuilt its state from a history with a hole in it
 would decide on false premises.
@@ -141,8 +150,9 @@ An implementation must do all of the following.
    A unique constraint on `(stream_id, version)` alone cannot protect a
    stream that receives no insert.
 4. **Assign versions without gaps**, and positions in commit order.
-5. **Report other failures as `StoreFailure`**, with the `Operation` that
-   failed. The error carries no cause ([#95]), so log the cause yourself.
+5. **Report other failures as `StoreFailure`**, with the cause and the step
+   that failed: `BeginTransaction`, `SetExpectedVersions`, `AppendEvents`
+   or `CommitTransaction`.
    `execute` retries only `VersionConflict`, so a lost race reported as
    `StoreFailure` reaches the caller as an error where a retry would have
    succeeded, and an unrelated error reported as `VersionConflict` is
@@ -179,6 +189,8 @@ high. That keeps a command that lost a retry race from overwriting a newer
 snapshot with an older one. If merging or switching histories can change
 which events a version covers, verify the ordered prefixes on load. Treat a
 mismatch as no snapshot, including when comparing versions before a save.
+Report storage failures as `StoreFailure` with `Operation::LoadCommandStateSnapshot`
+or `Operation::SaveCommandStateSnapshot`, not as stream reads or appends.
 
 ## Implement `EventReader`
 
@@ -216,7 +228,9 @@ Implement `read_event_results` first, as `LedgerStore` does. Return one
 `Err(EventDecodeError)` with the position, stream ID, stored type name and
 decoder detail. `EventDecodeError::at_position` attaches that metadata to a
 JSON decode result. If you cannot read the page or identify a row's
-position, return an outer error instead. The runner retries a failed poll;
+position, return an outer error instead. If your reader uses `EventStoreError`,
+report storage failures in either method with `Operation::ReadEvents`, even
+when the filter selects only one stream. The runner retries a failed poll;
 it offers individual decode errors to `Projector::on_decode_error` in order.
 
 For `read_events`, collect those results into a single `Result`. One
@@ -392,5 +406,4 @@ Last, run your application's commands and a projection on the store through
 [#67]: https://github.com/jwilger/eventcore/issues/67
 [#77]: https://github.com/jwilger/eventcore/issues/77
 [#88]: https://github.com/jwilger/eventcore/issues/88
-[#95]: https://github.com/jwilger/eventcore/issues/95
 [#108]: https://github.com/jwilger/eventcore/issues/108

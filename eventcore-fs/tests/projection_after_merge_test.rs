@@ -103,8 +103,9 @@ async fn assert_rebuild_required(store: &FileEventStore, position: StreamPositio
         matches!(
             store.read_events::<Note>(filter, page).await,
             Err(EventStoreError::StoreFailure {
-                operation: Operation::ReadStream
-            })
+                operation: Operation::ReadEvents,
+                source: Some(cause),
+            }) if cause.to_string().contains("checkpoint")
         ),
         "validate before filtering"
     );
@@ -114,8 +115,9 @@ async fn assert_rebuild_required(store: &FileEventStore, position: StreamPositio
                 .read_event_results::<Note>(EventFilter::all(), page)
                 .await,
             Err(EventStoreError::StoreFailure {
-                operation: Operation::ReadStream
-            })
+                operation: Operation::ReadEvents,
+                source: Some(cause),
+            }) if cause.to_string().contains("checkpoint")
         ),
         "the runner must also stop"
     );

@@ -165,8 +165,9 @@
 //!   a missing table and a missing privilege, becomes
 //!   [`EventStoreError::StoreFailure`] with the operation that failed. The
 //!   database's own error is logged at error level as
-//!   `[postgres.database_error]` and is not carried in the returned value
-//!   ([#95](https://github.com/jwilger/eventcore/issues/95)).
+//!   `[postgres.database_error]`. The original [`sqlx::Error`] is also the
+//!   store failure's [`source`](std::error::Error::source). Treat its details
+//!   as private diagnostics.
 //!
 //! Constructors, checkpoints and leadership have error types of their own that
 //! keep the `sqlx::Error` as their source: [`PostgresEventStoreError`],
@@ -792,18 +793,18 @@ impl EventStore for PostgresEventStore {
         .bind(snapshot_id.as_ref())
         .fetch_optional(&self.pool)
         .await
-        .map_err(|error| map_sqlx_error(error, Operation::ReadStream))?;
+        .map_err(|error| map_sqlx_error(error, Operation::LoadCommandStateSnapshot))?;
 
         row.map(|row| {
             let state: Json<Value> = row
                 .try_get("state")
-                .map_err(|error| map_sqlx_error(error, Operation::ReadStream))?;
+                .map_err(|error| map_sqlx_error(error, Operation::LoadCommandStateSnapshot))?;
             let stream_versions: Json<HashMap<StreamId, StreamVersion>> = row
                 .try_get("stream_versions")
-                .map_err(|error| map_sqlx_error(error, Operation::ReadStream))?;
+                .map_err(|error| map_sqlx_error(error, Operation::LoadCommandStateSnapshot))?;
             let replay_checkpoints: Json<Vec<CommandStateReplayCheckpoint>> = row
                 .try_get("replay_checkpoints")
-                .map_err(|error| map_sqlx_error(error, Operation::ReadStream))?;
+                .map_err(|error| map_sqlx_error(error, Operation::LoadCommandStateSnapshot))?;
 
             Ok(CommandStateSnapshot::new(state.0, stream_versions.0)
                 .with_replay_checkpoints(replay_checkpoints.0))
@@ -856,7 +857,7 @@ impl EventStore for PostgresEventStore {
         .bind(Json(snapshot.replay_checkpoints))
         .execute(&self.pool)
         .await
-        .map_err(|error| map_sqlx_error(error, Operation::AppendEvents))?;
+        .map_err(|error| map_sqlx_error(error, Operation::SaveCommandStateSnapshot))?;
 
         Ok(())
     }
@@ -957,10 +958,8 @@ async fn validate_expected_versions(
         .fetch_one(&mut **tx)
         .await
         .map_err(|error| map_sqlx_error(error, Operation::AppendEvents))?;
-        let current_version =
-            usize::try_from(current_version).map_err(|_| EventStoreError::StoreFailure {
-                operation: Operation::AppendEvents,
-            })?;
+        let current_version = usize::try_from(current_version)
+            .map_err(|error| EventStoreError::store_failure(Operation::AppendEvents, error))?;
         let actual = StreamVersion::new(current_version);
 
         if actual != *expected_version {
@@ -1076,11 +1075,11 @@ impl EventReader for PostgresEventStore {
             .build()
             .fetch_all(&self.pool)
             .await
-            .map_err(|error| map_sqlx_error(error, Operation::ReadStream))?;
+            .map_err(|error| map_sqlx_error(error, Operation::ReadEvents))?;
 
         rows.into_iter()
             .map(|row| {
-                let read_error = |error| map_sqlx_error(error, Operation::ReadStream);
+                let read_error = |error| map_sqlx_error(error, Operation::ReadEvents);
                 // Keep JSON decoding inside the positioned result. Even valid
                 // JSONB can exceed serde_json's nesting or numeric limits.
                 let event_data: Json<&RawValue> = row.try_get("event_data").map_err(read_error)?;
@@ -1213,7 +1212,7 @@ fn map_sqlx_error(error: sqlx::Error, operation: Operation) -> EventStoreError {
         operation = %operation,
         "[postgres.database_error] database operation failed"
     );
-    EventStoreError::StoreFailure { operation }
+    EventStoreError::store_failure(operation, error)
 }
 
 /// Error returned by the PostgreSQL [`CheckpointStore`] implementations and by

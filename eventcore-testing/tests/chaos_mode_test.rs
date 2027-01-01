@@ -35,12 +35,13 @@ async fn chaos_mode_can_force_read_failure() {
     };
 
     // Then: the failure reason surfaces as a generic store failure
-    assert_eq!(
+    assert!(matches!(
         error,
         EventStoreError::StoreFailure {
             operation: Operation::ReadStream,
+            source: None,
         }
-    );
+    ));
 }
 
 #[tokio::test]

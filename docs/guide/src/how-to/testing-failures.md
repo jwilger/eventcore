@@ -122,9 +122,14 @@ A probability of 1.0 gives a store that always fails:
 {{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:store_failure}}
 ```
 
+The first stream read fails before the real store runs, so the injected
+failure has `source: None`. Match `StoreFailure { operation: Operation::ReadStream, .. }`
+to check the step. To test that a backend preserved a cause, inspect
+`Error::source` separately: equality ignores the source.
+
 `execute` retries version conflicts and nothing else. A store failure ends
-the command whatever the retry policy says; a loop that retries across an
-outage is yours to write around `execute`.
+the command whatever the retry policy says. Only retry a command yourself
+when it is [safe to repeat](../concepts/concurrency.md#idempotency).
 
 Between zero and one, the wrapper supports a soak test: run many commands and
 assert a property that must hold whatever faults occurred. Here, a command

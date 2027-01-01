@@ -46,12 +46,13 @@ async fn store_failure_read_operation_uses_read_stream_variant() {
     };
 
     // Then: The operation is the strongly-typed ReadStream variant
-    assert_eq!(
+    assert!(matches!(
         error,
         EventStoreError::StoreFailure {
             operation: Operation::ReadStream,
+            source: None,
         }
-    );
+    ));
 }
 
 #[tokio::test]
@@ -80,10 +81,11 @@ async fn store_failure_append_operation_uses_append_events_variant() {
     };
 
     // Then: The operation is the strongly-typed AppendEvents variant
-    assert_eq!(
+    assert!(matches!(
         error,
         EventStoreError::StoreFailure {
             operation: Operation::AppendEvents,
+            source: None,
         }
-    );
+    ));
 }

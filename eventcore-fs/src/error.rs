@@ -15,9 +15,9 @@ pub enum FsEventStoreError {
     ///
     /// `source` is the operating system's error. Check the path and its
     /// permissions, and free disk space if a write failed.
-    #[error("failed to initialize file event store at {path}: {source}")]
+    #[error("file event store I/O failed at {path}: {source}")]
     InitFailed {
-        /// The path that could not be created or read.
+        /// The affected path, including the staging file for a failed write.
         path: PathBuf,
         /// The underlying filesystem error.
         #[source]
