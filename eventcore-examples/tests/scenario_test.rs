@@ -135,6 +135,39 @@ impl CommandLogic for Withdraw {
 // Scenario Tests
 // =============================================================================
 
+#[tokio::test]
+#[should_panic(expected = "TestScenario could not collect events after command execution")]
+async fn collection_failure_cannot_pass_as_an_empty_history() {
+    // Given a different account with incompatible data under the same routing key
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct OldDeposit(StreamId);
+
+    impl Event for OldDeposit {
+        fn stream_id(&self) -> &StreamId {
+            &self.0
+        }
+        fn event_type_name() -> &'static str {
+            BankAccountEvent::event_type_name()
+        }
+    }
+
+    let other = StreamId::try_new("old-account").unwrap();
+    let scenario = TestScenario::new()
+        .given_events(other.clone(), vec![OldDeposit(other)])
+        .await;
+
+    // When a valid command writes a new event on an independent stream
+    let result = scenario
+        .when(Deposit {
+            account_id: StreamId::try_new("new-account").unwrap(),
+            amount: test_amount(100),
+        })
+        .await;
+
+    // Then collection must fail before a misleading assertion can pass
+    let _ = result.succeeded().then_event_count(0);
+}
+
 /// Given: An empty account
 /// When: A deposit is made
 /// Then: A MoneyDeposited event is emitted

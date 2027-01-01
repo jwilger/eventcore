@@ -86,13 +86,15 @@ and `stream_bases`. From the `parent_transaction_ids` pointers the engine builds
 a **directed acyclic graph of transactions**. It then:
 
 1. **Topologically sorts the DAG**, honoring every parent → child edge so that a
-   transaction never appears before any of its ancestors. Causal order is always
-   respected.
+   transaction never appears before any of its ancestors. Process one layer of
+   Kahn's algorithm at a time: roots have depth zero and every other transaction
+   follows its deepest known parent by one layer. This preserves the canonical
+   order without recursion (#139). Missing parents are reported separately
+   (ADR-0046). If any transactions remain after the last layer, the graph has a
+   cycle and opening fails rather than returning a partial history.
 
-2. **Breaks ties between concurrent transactions deterministically.** Two
-   transactions are _concurrent_ when neither is an ancestor of the other in the
-   DAG. Where the topological sort leaves such transactions unordered relative to
-   each other, the tiebreak is the lexicographic tuple
+2. **Breaks ties within each depth deterministically.** Within a layer the
+   tiebreak is the lexicographic tuple
    **`(created_at, replica_id, transaction_id)`**. Every component of this tuple
    is an immutable value recorded in the transaction header at write time. Because
    the inputs are fixed and the comparison is total, **every replica holding the
@@ -171,15 +173,16 @@ the optimistic-concurrency contract while also tolerating merge divergence.
 
 The linearization result lives in an in-memory index behind `Arc<RwLock<…>>` —
 the DAG of transactions, per-stream event lists, and the global linear order with
-each event's computed `(StreamPosition, StreamVersion)`. In Layer 1 this index is
-**rebuilt from scratch on every `open()`** (simple and always correct). It is a
-read model in the CQRS sense and shares no code with the write path.
+each event's computed `(StreamPosition, StreamVersion)`. The store rebuilds it
+from scratch on **open or explicit refresh**, not on every read or append.
+Local writes extend the active index. A refresh replaces the index shared by all
+handles; streams already being read retain their original index and end offset.
+This avoids mixing two canonical orders in one read. An unsuccessful scan
+disables the stale index until a successful rescan (ADR-0040).
 
-Crucially, the index is **fully reconstructable from `events/` alone** — this is
-the load-bearing invariant for git interoperability. The `index/` directory is
-reserved (and gitignored) for a future validated on-disk cache, but is not relied
-upon for correctness today; if it is missing, stale, or corrupt, the store simply
-rebuilds from `events/`. Only `events/` is committed to git; the linearization,
+The canonical index is **fully reconstructable from `events/` alone**. The
+separate local ingestion order in `index/` is not. Rebuilding it can invalidate
+projection checkpoints (ADR-0055). Only `events/` is committed to git; the linearization,
 the cache, and all identity/lock/checkpoint state are gitignored, so a fresh clone
 recomputes identical canonical state from the committed events alone.
 
@@ -214,7 +217,8 @@ recomputes identical canonical state from the committed events alone.
   authoritative. This must be clearly documented; the field exists for
   forward-compatibility and writer-side bookkeeping, not as a source of truth.
 - **Read-time computation cost.** Building the DAG and topologically sorting it on
-  `open()` is O(transactions); for very large histories this is more expensive
+  `open()` takes O(V + E) traversal work and O(V log V) worst-case sorting
+  for V transactions and E parent links; for very large histories this is more expensive
   than reading a precomputed sequence number from a SQL column. The reserved
   `index/` cache is the planned mitigation, but Layer 1 pays the full rebuild cost
   on every open.

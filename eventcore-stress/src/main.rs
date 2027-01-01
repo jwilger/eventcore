@@ -13,44 +13,31 @@
 //! From the repository root:
 //!
 //! ```sh
-//! cargo run --release -p eventcore-stress -- contention --concurrency 50 --duration 30s
+//! cargo run --release -p eventcore-stress -- contention --concurrency 50 --duration 2m30s
 //! cargo run --release -p eventcore-stress -- transfers --backend sqlite --iterations 10000
-//! cargo run --release -p eventcore-stress -- run-all --backend postgres --duration 10s
+//! cargo run --release -p eventcore-stress -- projection --concurrency 20 --iterations 150
+//! # Use a test database where the login can create schemas.
+//! POSTGRES_DB=stress cargo run --release -p eventcore-stress -- run-all --backend postgres --duration 10s
 //! cargo run -p eventcore-stress -- --help
 //! ```
 //!
 //! | Scenario | What the tasks do | Invariant checked |
 //! | --- | --- | --- |
 //! | `contention` | All deposit to one shared stream, with up to 20 retries each | The stream holds exactly one event per successful command |
-//! | `transfers` | Each moves one cent between two accounts picked at random from a pool, writing to both streams, with up to 20 retries | Credits and debits across all accounts sum to zero |
+//! | `transfers` | Each moves one cent between two distinct accounts picked from a pool of at least two, with up to 20 retries | One credit and debit per success, and their sum is zero |
 //! | `throughput` | Each deposits to a stream of its own | At least one command succeeded |
-//! | `projection` | Each writes to a stream of its own, and then one batch-mode projection reads everything | The read model has a non-zero balance for every stream |
-//! | `pool-saturation` | 100 tasks deposit through a PostgreSQL pool of 5 connections with a 5 second acquire timeout | None: errors are expected and counted, and the report always shows `Correctness: PASS` |
+//! | `projection` | Each writes to its own stream, then one batch projection reads all pages | Every deposit succeeded, and both the applied count and each stream's balance match the writes |
+//! | `pool-saturation` | Deposit through a PostgreSQL pool of 5 connections with a 5 second acquire timeout | Some command succeeded; timeouts are counted as errors |
 //! | `run-all` | `contention`, `throughput`, `transfers` with 10 accounts and `projection` in turn, and `pool-saturation` on PostgreSQL | As above |
 //!
-//! A scenario runs for `--duration` (default 10 seconds, written as `30s`,
-//! `2m` or a bare number of seconds) or, if `--iterations` is given, until
-//! that many operations in total have been made across all tasks.
-//!
-//! The `projection` scenario differs. It accepts `--duration` and ignores
-//! it, and its `--iterations` counts events per task, not in total. That
-//! count is capped at 900 divided by the number of tasks and then raised to
-//! at least 5, without a message when the value given is changed
-//! ([#131](https://github.com/jwilger/eventcore/issues/131)). The cap is meant to
-//! keep the total below the 1,000 events one batch-mode projection run
-//! delivers ([#56](https://github.com/jwilger/eventcore/issues/56)), and up
-//! to 180 tasks it does. The floor of 5 overrides it beyond that: above 200
-//! tasks the scenario writes more than 1,000 events, and it then either
-//! reports `PASS` for a projection that read only part of them or reports
-//! `FAIL` ([#133](https://github.com/jwilger/eventcore/issues/133)).
-//!
-//! `pool-saturation` always runs 100 tasks, whatever `--concurrency` says
-//! ([#131](https://github.com/jwilger/eventcore/issues/131)). The other
-//! scenarios do not validate their numbers: `--concurrency 0` makes the task
-//! runner panic, `transfers --accounts 1` never finishes, and
-//! `transfers --accounts 0` panics in every task and then reports
-//! `Correctness: PASS` over zero operations
-//! ([#126](https://github.com/jwilger/eventcore/issues/126)).
+//! Timed scenarios run for `--duration` (default 10 seconds, written as `30s`,
+//! `2m`, `2m30s` or a bare number of seconds). `--iterations` overrides this
+//! with a total number of operations across the tasks. For `projection` only,
+//! `--iterations` counts deposits **per task** (default 100), without a cap
+//! or floor. Projection does not accept `--duration`. `run-all` uses its
+//! duration for each timed scenario and 100 deposits per task for projection.
+//! Durations and counts must be positive. `--concurrency` defaults to 20
+//! except for standalone `pool-saturation`, where it defaults to 100.
 //!
 //! # Backends
 //!
@@ -60,35 +47,32 @@
 //! other backend. `--backend postgres` connects to the server named
 //! by `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`
 //! and `POSTGRES_DB`, which default to the server that `docker-compose up -d`
-//! starts on `localhost:5433`. The program prints the connection string it
-//! builds, password included
-//! ([#130](https://github.com/jwilger/eventcore/issues/130)).
+//! starts on `localhost:5433`. The connection message shows only the host,
+//! port and database. Supply the password as-is, not URL-encoded.
 //!
-//! With the PostgreSQL backend the program first truncates
-//! `eventcore_events` and `eventcore_subscription_versions`, deleting every
-//! event and checkpoint in that database. Point it only at a database whose
-//! contents you can lose. The truncation runs before the scenario applies
-//! EventCore's migrations, so on a database that has never been migrated the
-//! program stops with a "relation does not exist" error
-//! ([#128](https://github.com/jwilger/eventcore/issues/128)); migrate the database
-//! once beforehand.
+//! Each PostgreSQL scenario, including each step of `run-all`, creates a new
+//! `eventcore_stress_<uuid>` schema. The login needs `CREATE` on the database.
+//! Every connection uses only that schema in its search path. Projector names
+//! are unique per run because advisory locks span schemas. The tool applies
+//! migrations there and drops only that schema afterwards, even if migration
+//! fails. If the process dies or cleanup fails, a schema can remain. Verify
+//! that it belongs to a stopped run before removing it manually. Later runs
+//! never reuse or remove leftover schemas.
 //!
 //! # Reading the report
 //!
-//! Latencies are per command, in microseconds, measured around `execute` and
-//! so including retries and their backoff. `Errors` counts commands that
-//! failed, which under contention means their retries ran out. `Retries` in
-//! `contention` and `transfers` adds up, for every command, the retries that
-//! any task made while that command was running, so with more than one task
-//! it overstates the true number several times over
-//! ([#127](https://github.com/jwilger/eventcore/issues/127)). The other scenarios
-//! always report zero retries.
+//! Latencies are per command, in microseconds, including retries and backoff.
+//! `Errors` counts failed commands. `Retries` in `contention` and `transfers`
+//! counts each retry hook once, including retries of failed commands. It can
+//! exceed the operation count. Other scenarios do not measure retries.
+//! Projection measures only catch-up. Its operation count and throughput use
+//! applied events only. Failed writes, lost writers and projection failure
+//! count separately as errors. Projection takes no latency samples.
 //!
-//! `Correctness` is the scenario's invariant. When it does not hold, the
-//! report on standard output shows `FAIL` and the reason goes to standard
-//! error. The program still exits with status 0
-//! ([#129](https://github.com/jwilger/eventcore/issues/129)), so a script has to
-//! read the report to detect a failure.
+//! A failed invariant, a missing worker or zero successful operations prints
+//! `Correctness:  FAIL` and makes the program exit with status 1. `run-all`
+//! still prints the remaining reports after a check fails. Setup or cleanup
+//! errors stop the run immediately. Invalid arguments exit with status 2.
 //!
 //! [Concurrency and retries](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/concurrency.md)
 //! explains the version conflicts and retries these scenarios provoke.
@@ -100,293 +84,217 @@ mod metrics;
 mod runner;
 mod scenarios;
 
-use clap::{Parser, Subcommand};
+#[cfg(test)]
+#[path = "main.test.rs"]
+mod tests;
+
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::{Args, CommandFactory, Parser, Subcommand};
 
 use crate::config::{BackendChoice, StressConfig, parse_duration};
+use crate::metrics::MetricsReport;
 
 #[derive(Parser)]
 #[command(
     name = "eventcore-stress",
-    about = "Stress testing tool for EventCore backends"
+    about = "Stress testing tool for EventCore backends. Failed checks exit nonzero.",
+    after_help = POSTGRES_HELP
 )]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
 }
 
+const POSTGRES_HELP: &str = "PostgreSQL: each scenario creates, migrates and drops its own eventcore_stress_<uuid> schema. The login needs CREATE on POSTGRES_DB. If the process dies, verify ownership before removing a leftover schema manually. Supply POSTGRES_PASSWORD without URL encoding.";
+
+#[derive(Args)]
+struct Workers {
+    /// Backend to test against
+    #[arg(long, default_value = "memory", value_enum)]
+    backend: BackendChoice,
+
+    /// Number of concurrent tasks
+    #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..))]
+    concurrency: u32,
+}
+
+#[derive(Args, Default)]
+struct Limits {
+    /// Positive test duration, e.g. 10s, 1m or 2m30s (default 10s)
+    #[arg(long, value_parser = parse_duration)]
+    duration: Option<Duration>,
+
+    /// Total operations across all tasks (overrides duration)
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    iterations: Option<u64>,
+}
+
+#[derive(Args)]
+struct Timed {
+    #[command(flatten)]
+    workers: Workers,
+    #[command(flatten)]
+    limits: Limits,
+}
+
+impl Timed {
+    fn config(self) -> StressConfig {
+        StressConfig {
+            backend: self.workers.backend,
+            concurrency: self.workers.concurrency,
+            duration: self.limits.duration,
+            iterations: self.limits.iterations,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Concurrent single-stream contention test
-    Contention {
-        /// Backend to test against
-        #[arg(long, default_value = "memory", value_enum)]
-        backend: BackendChoice,
-
-        /// Number of concurrent tasks
-        #[arg(long, default_value_t = 20)]
-        concurrency: u32,
-
-        /// Test duration, e.g. "10s" or "1m" (default 10s)
-        #[arg(long, value_parser = parse_duration)]
-        duration: Option<std::time::Duration>,
-
-        /// Total operations across all tasks (overrides duration)
-        #[arg(long)]
-        iterations: Option<u64>,
-    },
+    #[command(after_help = POSTGRES_HELP)]
+    Contention(Timed),
 
     /// Concurrent multi-stream transfer test
+    #[command(after_help = POSTGRES_HELP)]
     Transfers {
-        /// Backend to test against
-        #[arg(long, default_value = "memory", value_enum)]
-        backend: BackendChoice,
-
-        /// Number of concurrent tasks
-        #[arg(long, default_value_t = 20)]
-        concurrency: u32,
-
-        /// Test duration, e.g. "10s" or "1m" (default 10s)
-        #[arg(long, value_parser = parse_duration)]
-        duration: Option<std::time::Duration>,
-
-        /// Total operations across all tasks (overrides duration)
-        #[arg(long)]
-        iterations: Option<u64>,
-
-        /// Number of accounts in the transfer pool
-        #[arg(long, default_value_t = 10)]
+        #[command(flatten)]
+        timed: Timed,
+        /// Number of accounts in the transfer pool (at least two)
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(2..))]
         accounts: u32,
     },
 
     /// Uncontended append test (one stream per task)
-    Throughput {
-        /// Backend to test against
-        #[arg(long, default_value = "memory", value_enum)]
-        backend: BackendChoice,
-
-        /// Number of concurrent tasks
-        #[arg(long, default_value_t = 20)]
-        concurrency: u32,
-
-        /// Test duration, e.g. "10s" or "1m" (default 10s)
-        #[arg(long, value_parser = parse_duration)]
-        duration: Option<std::time::Duration>,
-
-        /// Total operations across all tasks (overrides duration)
-        #[arg(long)]
-        iterations: Option<u64>,
-    },
+    #[command(after_help = POSTGRES_HELP)]
+    Throughput(Timed),
 
     /// Projection catch-up after concurrent writes
+    #[command(after_help = POSTGRES_HELP)]
     Projection {
-        /// Backend to test against
-        #[arg(long, default_value = "memory", value_enum)]
-        backend: BackendChoice,
-
-        /// Number of concurrent writer tasks
-        #[arg(long, default_value_t = 20)]
-        concurrency: u32,
-
-        /// Events to write per task (at most 900 / concurrency, at least 5)
-        #[arg(long)]
-        iterations: Option<u64>,
-
-        /// Ignored by this scenario
-        #[arg(long, value_parser = parse_duration)]
-        duration: Option<std::time::Duration>,
+        #[command(flatten)]
+        workers: Workers,
+        /// Events to write per task
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u64).range(1..))]
+        iterations: u64,
     },
 
     /// Postgres-only pool saturation test
+    #[command(after_help = POSTGRES_HELP)]
     PoolSaturation {
         /// Backend to test against (anything but postgres skips the scenario)
         #[arg(long, default_value = "postgres", value_enum)]
         backend: BackendChoice,
-
-        /// Ignored: this scenario always runs 100 tasks
-        #[arg(long, default_value_t = 100)]
+        /// Number of concurrent tasks sharing five connections
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..))]
         concurrency: u32,
-
-        /// Test duration, e.g. "10s" or "1m" (default 10s)
-        #[arg(long, value_parser = parse_duration)]
-        duration: Option<std::time::Duration>,
-
-        /// Total operations across all tasks (overrides duration)
-        #[arg(long)]
-        iterations: Option<u64>,
+        #[command(flatten)]
+        limits: Limits,
     },
 
-    /// Run all applicable scenarios
+    /// Run all applicable scenarios, failing if any check fails
+    #[command(after_help = POSTGRES_HELP)]
     RunAll {
-        /// Backend to test against
-        #[arg(long, default_value = "memory", value_enum)]
-        backend: BackendChoice,
-
-        /// Number of concurrent tasks
-        #[arg(long, default_value_t = 20)]
-        concurrency: u32,
-
-        /// Test duration per scenario, e.g. "10s" or "1m" (default 10s)
+        #[command(flatten)]
+        workers: Workers,
+        /// Duration per timed scenario (default 10s, e.g. 2m30s); projection writes 100 events per task
         #[arg(long, value_parser = parse_duration)]
-        duration: Option<std::time::Duration>,
+        duration: Option<Duration>,
     },
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    let mut status = ExitCode::SUCCESS;
+    let mut record = |report: MetricsReport| {
+        print!("{report}");
+        if report.correctness_passed == Some(false) {
+            status = ExitCode::FAILURE;
+        }
+    };
 
     match cli.command {
-        Commands::Contention {
-            backend,
-            concurrency,
-            duration,
-            iterations,
-        } => {
-            let config = StressConfig {
-                backend: backend.clone(),
-                concurrency,
-                duration,
-                iterations,
-            };
-            backends::print_backend_info(&backend);
-            if matches!(backend, BackendChoice::Postgres) {
-                backends::clean_postgres_database().await?;
-            }
-            let report = scenarios::contention::run(&config).await;
-            print!("{report}");
+        Commands::Contention(timed) => {
+            let config = timed.config();
+            backends::announce_backend(&config.backend)?;
+            record(scenarios::contention::run(&config).await?);
         }
-
-        Commands::Transfers {
-            backend,
-            concurrency,
-            duration,
-            iterations,
-            accounts,
-        } => {
-            let config = StressConfig {
-                backend: backend.clone(),
-                concurrency,
-                duration,
-                iterations,
-            };
-            backends::print_backend_info(&backend);
-            if matches!(backend, BackendChoice::Postgres) {
-                backends::clean_postgres_database().await?;
-            }
-            let report = scenarios::transfers::run(&config, accounts).await;
-            print!("{report}");
+        Commands::Transfers { timed, accounts } => {
+            let config = timed.config();
+            backends::announce_backend(&config.backend)?;
+            record(scenarios::transfers::run(&config, accounts).await?);
         }
-
-        Commands::Throughput {
-            backend,
-            concurrency,
-            duration,
-            iterations,
-        } => {
-            let config = StressConfig {
-                backend: backend.clone(),
-                concurrency,
-                duration,
-                iterations,
-            };
-            backends::print_backend_info(&backend);
-            if matches!(backend, BackendChoice::Postgres) {
-                backends::clean_postgres_database().await?;
-            }
-            let report = scenarios::throughput::run(&config).await;
-            print!("{report}");
+        Commands::Throughput(timed) => {
+            let config = timed.config();
+            backends::announce_backend(&config.backend)?;
+            record(scenarios::throughput::run(&config).await?);
         }
-
         Commands::Projection {
-            backend,
-            concurrency,
+            workers,
             iterations,
-            duration,
         } => {
-            let config = StressConfig {
-                backend: backend.clone(),
-                concurrency,
-                duration,
-                iterations,
-            };
-            backends::print_backend_info(&backend);
-            if matches!(backend, BackendChoice::Postgres) {
-                backends::clean_postgres_database().await?;
+            if iterations
+                .checked_mul(u64::from(workers.concurrency))
+                .is_none()
+            {
+                Cli::command()
+                    .error(
+                        clap::error::ErrorKind::ValueValidation,
+                        "--iterations times --concurrency exceeds the maximum event count",
+                    )
+                    .exit();
             }
-            let report = scenarios::projection::run(&config).await;
-            print!("{report}");
+            let config = StressConfig {
+                backend: workers.backend,
+                concurrency: workers.concurrency,
+                duration: None,
+                iterations: Some(iterations),
+            };
+            backends::announce_backend(&config.backend)?;
+            record(scenarios::projection::run(&config).await?);
         }
-
         Commands::PoolSaturation {
             backend,
             concurrency,
-            duration,
-            iterations,
+            limits,
         } => {
             let config = StressConfig {
-                backend: backend.clone(),
+                backend,
                 concurrency,
-                duration,
-                iterations,
+                duration: limits.duration,
+                iterations: limits.iterations,
             };
-            backends::print_backend_info(&backend);
-            if matches!(backend, BackendChoice::Postgres) {
-                backends::clean_postgres_database().await?;
-            }
-            if let Some(report) = scenarios::pool_saturation::run(&config).await {
-                print!("{report}");
+            backends::announce_backend(&config.backend)?;
+            if let Some(report) = scenarios::pool_saturation::run(&config).await? {
+                record(report);
             }
         }
-
-        Commands::RunAll {
-            backend,
-            concurrency,
-            duration,
-        } => {
+        Commands::RunAll { workers, duration } => {
             let config = StressConfig {
-                backend: backend.clone(),
-                concurrency,
+                backend: workers.backend,
+                concurrency: workers.concurrency,
                 duration,
                 iterations: None,
             };
-            backends::print_backend_info(&backend);
-
-            if matches!(backend, BackendChoice::Postgres) {
-                backends::clean_postgres_database().await?;
-            }
-
+            backends::announce_backend(&config.backend)?;
             println!("\n--- Running all scenarios ---\n");
-
-            let report = scenarios::contention::run(&config).await;
-            print!("{report}");
-
-            let report = scenarios::throughput::run(&config).await;
-            print!("{report}");
-
-            let report = scenarios::transfers::run(&config, 10).await;
-            print!("{report}");
-
-            // Projection needs a clean store to validate correctness
-            // (previous scenarios pollute the database with unrelated events)
-            if matches!(backend, BackendChoice::Postgres) {
-                backends::clean_postgres_database().await?;
-            }
-            let proj_config = StressConfig {
-                iterations: Some(100),
-                ..config.clone()
-            };
-            let report = scenarios::projection::run(&proj_config).await;
-            print!("{report}");
-
-            if matches!(backend, BackendChoice::Postgres)
-                && let Some(report) = scenarios::pool_saturation::run(&config).await
+            record(scenarios::contention::run(&config).await?);
+            record(scenarios::throughput::run(&config).await?);
+            record(scenarios::transfers::run(&config, 10).await?);
+            record(scenarios::projection::run(&config).await?);
+            if matches!(config.backend, BackendChoice::Postgres)
+                && let Some(report) = scenarios::pool_saturation::run(&config).await?
             {
-                print!("{report}");
+                record(report);
             }
-
-            println!("\n--- All scenarios complete ---");
+            if status == ExitCode::SUCCESS {
+                println!("\n--- All scenarios complete ---");
+            } else {
+                eprintln!("One or more scenarios failed their correctness checks.");
+            }
         }
     }
-
-    Ok(())
+    Ok(status)
 }

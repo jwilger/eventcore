@@ -171,7 +171,7 @@ fn compute_lock_key(subscription_name: &str) -> i64 {
     const FNV_PRIME: u64 = 0x00000100000001B3;
 
     let mut hash = FNV_OFFSET_BASIS;
-    for byte in subscription_name.as_bytes() {
+    for byte in format!("eventcore:transactional-projection:{subscription_name}").as_bytes() {
         hash ^= *byte as u64;
         hash = hash.wrapping_mul(FNV_PRIME);
     }
@@ -182,15 +182,241 @@ fn compute_lock_key(subscription_name: &str) -> i64 {
 async fn is_advisory_lock_held(pool: &sqlx::Pool<sqlx::Postgres>, lock_key: i64) -> bool {
     let result = sqlx::query(
         "SELECT COUNT(*) as count FROM pg_locks
-         WHERE locktype = 'advisory' AND objid = $1 AND granted = true",
+         WHERE locktype = 'advisory' AND objsubid = 1 AND granted
+           AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+           AND classid::bigint = $1 AND objid::bigint = $2",
     )
-    .bind(lock_key as i32) // objid is int4
+    .bind((lock_key >> 32) & 0xffff_ffff)
+    .bind(lock_key & 0xffff_ffff)
     .fetch_one(pool)
     .await
     .expect("should query pg_locks");
 
     let count: i64 = result.get("count");
     count > 0
+}
+
+#[test]
+fn leadership_drop_outside_tokio_discards_the_session() {
+    // Given a checked-out guard from a runtime that is no longer being driven,
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let name = format!("outside-{}", Uuid::now_v7());
+    let (pool, guard) = runtime.block_on(async {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .min_connections(1)
+            .connect(&common::connection_string())
+            .await
+            .unwrap();
+        let coordinator = PostgresProjectorCoordinator::from_pool(pool.clone());
+        let guard = coordinator.try_acquire(&name).await.unwrap();
+        (pool, guard)
+    });
+
+    // When dropped on a plain thread, not even pool maintenance can rely on Tokio.
+    drop(guard);
+
+    // Then no session is recycled or left waiting for a spawned task to run.
+    assert_eq!(pool.size(), 0);
+    drop(runtime);
+}
+
+#[test]
+fn leadership_release_can_be_cancelled_outside_tokio() {
+    // Given a current-thread reactor and a pool that schedules maintenance,
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (pool, release) = runtime.block_on(async {
+        // A fast server may reply during a single poll. Relay all traffic on
+        // this same thread: the relay cannot forward the unlock until we yield.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let target = common::connection_string()
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .unwrap();
+        let options = target.clone().host("127.0.0.1").port(address.port());
+        let _relay = tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut server = tokio::net::TcpStream::connect((target.get_host(), target.get_port()))
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut server)
+                .await
+                .unwrap();
+        });
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .min_connections(1)
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        let coordinator = PostgresProjectorCoordinator::from_pool(pool.clone());
+        let guard = coordinator
+            .try_acquire(&format!("cancel-{}", Uuid::now_v7()))
+            .await
+            .unwrap();
+        // Do not yield to the relay between starting release and returning.
+        let mut release = Box::pin(guard.release());
+        assert!(futures::poll!(&mut release).is_pending());
+        (pool, release)
+    });
+    // When the release is abandoned on a plain thread after shutdown,
+    drop(runtime);
+    drop(release);
+    // Then the checked-out session is discarded without scheduling an unlock.
+    assert_eq!(pool.size(), 0);
+}
+
+#[tokio::test]
+async fn leadership_release_reports_a_lost_session_through_both_coordinators() {
+    // Given each public coordinator pinned to a single known session,
+    let observer = sqlx::PgPool::connect(&common::connection_string())
+        .await
+        .unwrap();
+    for standalone in [true, false] {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&common::connection_string())
+            .await
+            .unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let coordinator = PostgresProjectorCoordinator::from_pool(pool.clone());
+        let store = eventcore_postgres::PostgresEventStore::from_pool(pool.clone());
+        let name = format!("lost-session-{}", Uuid::now_v7());
+        let mut guard = if standalone {
+            coordinator.try_acquire(&name).await
+        } else {
+            store.try_acquire(&name).await
+        }
+        .unwrap();
+
+        coordinator.check_leadership(&mut guard).await.unwrap();
+        store.check_leadership(&mut guard).await.unwrap();
+        // When the server closes this session before the explicit handoff,
+        let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1, 2000)")
+            .bind(pid)
+            .fetch_one(&observer)
+            .await
+            .unwrap();
+        assert!(terminated);
+        let failure = if standalone {
+            coordinator.check_leadership(&mut guard).await.unwrap_err()
+        } else {
+            store.check_leadership(&mut guard).await.unwrap_err()
+        };
+        // Then neither coordinator mistakes a broken session for contention.
+        assert!(!PostgresProjectorCoordinator::is_contention(&failure));
+        assert!(!eventcore_postgres::PostgresEventStore::is_contention(
+            &failure
+        ));
+        let result = if standalone {
+            coordinator.release(guard).await
+        } else {
+            store.release(guard).await
+        };
+
+        // Then release cannot be confirmed, and the session cannot be recycled.
+        assert!(matches!(
+            result,
+            Err(eventcore_postgres::CoordinationError::DatabaseError(_))
+        ));
+        assert_eq!(pool.size(), 0);
+    }
+}
+
+#[tokio::test]
+async fn standalone_leadership_never_authorizes_a_pooled_checkpoint_write() {
+    // Given a standalone lock with no associated checkpoint store,
+    let coordinator = PostgresProjectorCoordinator::new(common::connection_string())
+        .await
+        .unwrap();
+    let name = format!("standalone-{}", Uuid::now_v7());
+    let mut guard = coordinator.try_acquire(&name).await.unwrap();
+    // When an adapter delegates the session checkpoint hook to it,
+    let result = coordinator
+        .save_checkpoint_on_session(&mut guard, &name, StreamPosition::new(Uuid::now_v7()))
+        .await;
+    coordinator.release(guard).await.unwrap();
+    // Then the runner gets a failure rather than permission to use an unrelated session.
+    assert!(matches!(
+        result,
+        Some(Err(eventcore_postgres::CoordinationError::DatabaseError(_)))
+    ));
+}
+
+#[tokio::test]
+async fn leadership_only_authorizes_its_own_checkpoint() {
+    use eventcore_types::CheckpointStore;
+    // Given one projector's live guard,
+    let store = common::create_test_store().await;
+    let name = format!("own-{}", Uuid::now_v7());
+    let other = format!("other-{}", Uuid::now_v7());
+    let position = StreamPosition::new(Uuid::now_v7());
+    let mut guard = store.try_acquire(&name).await.unwrap();
+    // When another store attempts to route a write through that guard,
+    let other_store = common::create_test_store().await;
+    let wrapped = std::sync::Arc::new(eventcore_testing::DeterministicConflictStore::new(
+        eventcore_testing::ChaosEventStore::new(&store, eventcore_testing::ChaosConfig::default()),
+        0,
+    ));
+    assert!(
+        other_store
+            .save_checkpoint_on_session(&mut guard, &name, position)
+            .await
+            .is_some_and(|result| result.is_err())
+    );
+    assert_eq!(store.load(&name).await.unwrap(), None);
+    // And nested adapters preserve session-bound writes for both names,
+    wrapped
+        .save_checkpoint_on_session(&mut guard, &name, position)
+        .await
+        .expect("must not fall back to a pooled connection")
+        .unwrap();
+    let rejected = wrapped
+        .save_checkpoint_on_session(&mut guard, &other, position)
+        .await
+        .expect("must not fall back to a pooled connection");
+    wrapped.release(guard).await.unwrap();
+    // Then progress is recorded only for the guarded name.
+    assert!(rejected.is_err());
+    assert_eq!(store.load(&name).await.unwrap(), Some(position));
+    assert_eq!(store.load(&other).await.unwrap(), None);
+
+    // An explicit, unguarded save is still available outside the runner.
+    store.save(&other, position).await.unwrap();
+    assert_eq!(store.load(&other).await.unwrap(), Some(position));
+}
+
+#[tokio::test]
+async fn current_thread_coordination_contracts() {
+    // Given the standalone coordinator without a background worker thread,
+    use eventcore_testing::contract::*;
+    let coordinator = PostgresProjectorCoordinator::new(common::connection_string())
+        .await
+        .unwrap();
+    let make = move || coordinator.clone();
+    // When the same four contracts are exercised, leadership still excludes
+    // competitors and is released even without a multi-thread runtime.
+    test_coordination_acquire_leadership(make.clone())
+        .await
+        .unwrap();
+    test_coordination_second_instance_blocked(make.clone())
+        .await
+        .unwrap();
+    test_coordination_independent_subscriptions(make.clone())
+        .await
+        .unwrap();
+    test_coordination_leadership_released_on_guard_drop(make)
+        .await
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -228,11 +454,14 @@ async fn advisory_lock_released_on_guard_drop_verifies_pg_locks() {
     // When: We drop the guard (releasing leadership)
     drop(guard);
 
-    // Then: The advisory lock should no longer be visible in pg_locks
-    assert!(
-        !is_advisory_lock_held(&pool, lock_key).await,
-        "advisory lock should be released after dropping guard"
-    );
+    // Then: PostgreSQL releases it as soon as it sees the socket close.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while is_advisory_lock_held(&pool, lock_key).await {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("guard drop left the lock held");
 }
 
 #[tokio::test]
@@ -290,17 +519,17 @@ async fn advisory_lock_held_blocks_second_acquisition_verified_via_pg_locks() {
         "second acquisition should fail while lock is held"
     );
 
-    drop(guard);
+    coordinator.release(guard).await.expect("confirmed release");
 
     assert!(
         !is_advisory_lock_held(&pool, lock_key).await,
-        "advisory lock should be released after guard drop"
+        "advisory lock should be gone immediately after release"
     );
 
     let third_guard = coordinator
         .try_acquire(&subscription_name)
         .await
-        .expect("should acquire leadership after previous guard dropped");
+        .expect("should acquire leadership after explicit release");
 
     drop(third_guard);
 }

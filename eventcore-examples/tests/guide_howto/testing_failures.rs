@@ -9,16 +9,13 @@ use std::time::Duration;
 
 use chrono::NaiveDate;
 use eventcore::{
-    BackoffStrategy, CommandError, DelayMilliseconds, Event, EventStream, FailureContext,
-    FailureStrategy, ProjectionConfig, ProjectionError, Projector, RetryPolicy, StreamId,
-    StreamPosition, execute, run_projection,
+    BackoffStrategy, CommandError, CommandStateSnapshot, CommandStateSnapshotId, DelayMilliseconds,
+    Event, EventStore, EventStoreError, EventStream, EventStreamSlice, FailureContext,
+    FailureStrategy, MaxRetryAttempts, Operation, ProjectionConfig, ProjectionError, Projector,
+    RetryPolicy, StreamId, StreamPosition, StreamVersion, StreamWrites, execute, run_projection,
 };
 use eventcore_memory::InMemoryEventStore;
 use eventcore_testing::{ChaosConfig, ChaosEventStore, DeterministicConflictStore};
-use eventcore_types::{
-    CommandStateSnapshot, CommandStateSnapshotId, EventStore, EventStoreError, EventStreamSlice,
-    MaxRetryAttempts, Operation, StreamVersion, StreamWrites,
-};
 use tokio::sync::Barrier;
 
 use crate::library::{AcquireCopy, LibraryError, LibraryEvent};
@@ -47,8 +44,7 @@ fn fast_retries(max_retries: u32) -> RetryPolicy {
 #[tokio::test]
 async fn a_command_that_conflicts_twice_commits_on_the_third_attempt() {
     // Given: a store whose next two appends report a version conflict
-    let inner = InMemoryEventStore::new();
-    let store = DeterministicConflictStore::new(&inner, 2);
+    let store = DeterministicConflictStore::new(InMemoryEventStore::new(), 2);
 
     // When: a command runs with room for four retries
     let response = execute(&store, acquire_copy("7"), fast_retries(4))
@@ -57,7 +53,7 @@ async fn a_command_that_conflicts_twice_commits_on_the_third_attempt() {
 
     // Then: it took three attempts and the event was written once
     assert_eq!(response.attempts(), 3);
-    let events: Vec<LibraryEvent> = recorded(&inner, "audit").await.expect("projection");
+    let events: Vec<LibraryEvent> = recorded(&store, "audit").await.expect("projection");
     assert_eq!(events.len(), 1);
 }
 // ANCHOR_END: forced_conflicts
@@ -66,15 +62,14 @@ async fn a_command_that_conflicts_twice_commits_on_the_third_attempt() {
 #[tokio::test]
 async fn a_command_that_keeps_conflicting_fails_after_its_last_retry() {
     // Given: a store whose next three appends conflict
-    let inner = InMemoryEventStore::new();
-    let store = DeterministicConflictStore::new(&inner, 3);
+    let store = DeterministicConflictStore::new(InMemoryEventStore::new(), 3);
 
     // When: the policy allows two retries, which is three attempts
     let result = execute(&store, acquire_copy("7"), fast_retries(2)).await;
 
     // Then: the error names the retry limit and nothing was written
     assert!(matches!(result, Err(CommandError::ConcurrencyError(2))));
-    let events: Vec<LibraryEvent> = recorded(&inner, "audit").await.expect("projection");
+    let events: Vec<LibraryEvent> = recorded(store.inner(), "audit").await.expect("projection");
     assert!(events.is_empty());
 }
 // ANCHOR_END: exhaustion
@@ -127,8 +122,8 @@ impl<S: EventStore> EventStore for RacingStore<'_, S> {
         let rival = self
             .rival
             .lock()
-            .map_err(|_| EventStoreError::StoreFailure {
-                operation: Operation::AppendEvents,
+            .map_err(|_| {
+                EventStoreError::store_failure(Operation::AppendEvents, "rival mutex poisoned")
             })?
             .take();
         if let Some(rival) = rival {
@@ -194,7 +189,7 @@ async fn a_loan_that_loses_a_race_for_the_third_slot_is_refused() {
 // ANCHOR: store_failure
 #[tokio::test]
 async fn a_store_failure_is_returned_without_a_retry() {
-    // Given: a store whose every read and append fails
+    // Given: a store that fails every command-side operation
     let inner = InMemoryEventStore::new();
     let store = ChaosEventStore::new(
         &inner,
@@ -209,7 +204,8 @@ async fn a_store_failure_is_returned_without_a_retry() {
         result,
         Err(CommandError::EventStoreError(
             EventStoreError::StoreFailure {
-                operation: Operation::ReadStream
+                operation: Operation::ReadStream,
+                ..
             }
         ))
     ));
@@ -219,8 +215,8 @@ async fn a_store_failure_is_returned_without_a_retry() {
 // ANCHOR: chaos_soak
 #[tokio::test]
 async fn under_injected_faults_every_command_commits_once_or_not_at_all() {
-    // Given: a store that fails one operation in ten and conflicts on one
-    // append in five, from a fixed seed
+    // Given: a fixed seed, a 10% failure probability per command-side call
+    // and a 20% conflict probability per append with registered streams
     let inner = InMemoryEventStore::new();
     let store = ChaosEventStore::new(
         &inner,
@@ -279,7 +275,7 @@ async fn concurrent_loans_cannot_take_a_member_past_the_limit() {
         let command = lend_copy(&copy, &ada);
         tasks.push(tokio::spawn(async move {
             let _ = start.wait().await;
-            execute(store.as_ref(), command, RetryPolicy::new()).await
+            execute(store, command, RetryPolicy::new()).await
         }));
     }
     let mut results = Vec::new();
@@ -301,7 +297,7 @@ async fn concurrent_loans_cannot_take_a_member_past_the_limit() {
     assert_eq!(refusals, vec![LibraryError::LoanLimitReached; 2]);
 
     // And: the member's stream holds three loans, never four
-    let events: Vec<LibraryEvent> = recorded(store.as_ref(), "audit").await.expect("projection");
+    let events: Vec<LibraryEvent> = recorded(&store, "audit").await.expect("projection");
     let loans = events
         .iter()
         .filter(|event| matches!(event, LibraryEvent::LoanOpened { .. }))
@@ -490,7 +486,8 @@ async fn fatal_stops_at_a_poison_event_on_every_run() {
     for result in [first, second] {
         assert!(matches!(
             result,
-            Err(ProjectionError::Failed(message)) if message == "projector apply failed"
+            Err(ProjectionError::Failed(message)) if message.contains("projector apply failed")
+                && message.contains("due-list") && message.contains("UnknownCopy") && message.contains("404")
         ));
     }
     assert!(table.rows.lock().expect("rows lock").is_empty());
@@ -537,7 +534,8 @@ async fn retry_gives_up_after_the_configured_number_of_retries() {
     assert!(matches!(
         result,
         Err(ProjectionError::Failed(message))
-            if message == "projector apply failed after max retries"
+            if message.contains("projector apply failed after max retries")
+                && message.contains("due-list") && message.contains("TableUnavailable")
     ));
     assert_eq!(table.writes_attempted.load(Ordering::SeqCst), 3);
 }

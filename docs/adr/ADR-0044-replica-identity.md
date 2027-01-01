@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted. [ADR-0053](ADR-0053-explicit-file-store-decisions.md) supersedes the blocking collision policy below: concurrent writes on separate branches can share an identity legitimately. It also narrows writer attribution to ordinary appends. New resolutions use a synthetic identity so matching decisions converge. The implementation initializes local identity at open, not lazily as originally proposed.
 
 ## Date
 
@@ -78,18 +78,17 @@ different across working copies.
 ## Decision
 
 EventCore's file store assigns each **writing working copy** a `replica_id` and
-records it in every transaction header. The identity is **machine-local,
-gitignored, and never committed.** It is generated lazily on the first write
-that needs it and bound to a working-copy fingerprint so that copying a working
-tree does not duplicate a live identity.
+records it on ordinary appends. Its local file is **machine-local,
+gitignored, and never committed.** By default the store initializes it at
+open and binds it to a working-copy fingerprint.
 
 ### Two records, deliberately separate
 
 The design keeps the two notions of "replica identity" physically and
 semantically apart:
 
-- **In the transaction header (committed, immutable):** every transaction's
-  header carries the `replica_id` of the working copy that wrote it (ADR-0038's
+- **In the transaction header (committed, immutable):** each ordinary append
+  carries the `replica_id` of the working copy that wrote it (ADR-0038's
   reserved header field). This is the historical attribution the linearizer and
   fork detector consume. It is part of `events/`, committed to git, and never
   edited.
@@ -100,18 +99,15 @@ semantically apart:
   only future writes; it has no authority over the immutable attribution already
   recorded in past transactions.
 
-These are two different things. The header answers "who wrote this transaction?"
-(a permanent fact). The `.eventcore/replica_id` file answers "who am I when I
-write next?" (a local, current property of this working copy).
+An ordinary append records the replica ID used at write time; the local file
+sets the default for future appends. A deterministic decision header instead
+records a synthetic ID derived from history and output, not a writer ID.
 
-### Lazy, on-write generation
+### Initialization on open
 
-`replica_id` is **not** generated when a store is opened or when it is read.
-It is generated only on the first `append_events` that needs to stamp a header,
-and only if `.eventcore/replica_id` is absent or no longer valid for this
-environment (see fingerprinting). When generated, it is a fresh `Uuid` written
-to `.eventcore/replica_id`. A read-only consumer of a fresh clone never creates
-one; a clone that only reads history never acquires an identity at all.
+Unless explicitly configured, the store loads a valid local identity or
+writes a fresh UUID to `.eventcore/replica_id` at open, even if the caller
+only intends to read history.
 
 ### The copy trap and its mitigations
 
@@ -122,7 +118,7 @@ the worst failure class. Three layered mitigations prevent this:
 
 1. **Never commit it.** `.eventcore/replica_id` is in the gitignore set
    (ADR-0046). A `git clone` produces a working copy with no identity file; it
-   generates its own on first write. This is the primary defense.
+   generates its own on first open by default. This is the primary defense.
 
 2. **Bind it to a working-copy fingerprint.** The identity file records, alongside
    the id, a fingerprint of _this_ working copy: an OS-level machine identifier,
@@ -156,9 +152,8 @@ check still applies as a backstop.
 
 ### Inert in single-writer mode
 
-None of the above — fingerprint binding, regeneration, collision detection — is
-required or exercised in single-writer mode. A single writer generates one
-`replica_id` on its first write, every transaction it writes forms a linear
+A single writer normally generates one `replica_id` on its first open.
+Each ordinary append extends a linear
 chain under that id, the linearizer's tiebreak never has to break a tie between
 concurrent transactions, and no collision can arise because there is only one
 writer. The contract suite (ADR-0040) passes unchanged: `replica_id` is present
@@ -182,9 +177,8 @@ transaction_id)` a stable, recorded input, so every clone with the same file
   header attribution and the gitignored current-identity file cannot be confused
   or accidentally cross-wired, which is precisely the confusion that would
   otherwise create the copy trap.
-- **Zero cost in single-writer mode.** Lazy on-write generation means a
-  read-only or never-merged store pays nothing; the contract suite is unaffected;
-  the on-disk format never changes (the field was reserved in ADR-0038).
+- **Single-writer mode uses the same format.** The field was reserved in
+  ADR-0038. Local initialization still incurs work at open.
 - **Operator escape hatch.** Explicit override supports container/CI/provisioned
   topologies without weakening the default safe behavior.
 
@@ -245,12 +239,12 @@ Path is a useful _fingerprint component_ for detecting a `cp -r`, but as the sol
 identity it both collides across machines and churns within one. A fresh random
 `Uuid`, bound to but not derived from the fingerprint, avoids both problems.
 
-### Alternative 4: Generate identity eagerly at `open()`
+### Alternative 4: Generate identity eagerly at `open()` (as implemented)
 
 Create `.eventcore/replica_id` whenever a store is opened, regardless of whether
 it will ever write.
 
-**Rejected because** it allocates identity for read-only consumers that will
+**Originally rejected because** it allocates identity for read-only consumers that will
 never write a transaction (a projection runner reading a fresh clone, a tool
 inspecting history), it touches the filesystem on every open, and it provides no
 benefit over lazy generation — the id is only ever stamped at write time.

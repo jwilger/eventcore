@@ -5,7 +5,7 @@
 //! against the same events, or when your read models already live in
 //! PostgreSQL. Commands on different streams commit concurrently (until the
 //! [transactional projection source](projections::PostgresProjectionSource::migrate)
-//! is installed, after which every append queues briefly on one row), commands
+//! is installed, after which event inserts queue briefly on one row), commands
 //! on the same stream queue inside the server, and one projector leader is
 //! enforced across every process connected to the database. It is also the only
 //! backend with [transactional projections](projections), which commit a
@@ -26,10 +26,12 @@
 //!   a real session: a pooler in transaction mode, such as PgBouncer with
 //!   `pool_mode = transaction`, breaks it.
 //! - **Checkpoints and command-state snapshots** are rows in the same database
-//!   as the events and last as long as it does.
-//! - **Stored events are protected from `UPDATE` and `DELETE`** by triggers
-//!   that raise SQLSTATE `P0002`. `TRUNCATE` is not refused
-//!   ([#79](https://github.com/jwilger/eventcore/issues/79)), so withhold that privilege from the application's role.
+//!   as the events and last as long as it does. If a command-state snapshot's
+//!   JSON cannot be decoded, the store warns with its ID and treats it as absent.
+//!   The next save can replace it. Database errors still fail the operation.
+//! - **Triggers reject `UPDATE`, `DELETE` and `TRUNCATE`** on stored events
+//!   with SQLSTATE `P0002`. They protect against mistakes, not the table owner,
+//!   who can disable them. Withhold all three privileges from application roles.
 //!
 //! You pay with a server to operate, a connection pool to size and migrations
 //! to run. The crate is tested against PostgreSQL 17.
@@ -38,8 +40,8 @@
 //!
 //! The example connects, applies the schema, appends one event and reads the
 //! stream back. It compiles as a doctest but is not run, because it needs a
-//! server. Most code passes the store to `eventcore::execute` and
-//! `eventcore::run_projection` and never calls the storage traits itself.
+//! server. Most code passes the store to `eventcore::execute` and uses
+//! [`projections`] to build read models.
 //!
 //! ```no_run
 //! use eventcore_postgres::PostgresEventStore;
@@ -102,17 +104,17 @@
 //! [`PostgresProjectionStore`] also have `with_config(url, config)`.
 //! [`PostgresProjectionSource`] takes its
 //! [`DeliverySourceId`](projections::DeliverySourceId) as a further argument to
-//! all three. `sqlx`
-//! types appear in these signatures and are not re-exported
-//! ([#85](https://github.com/jwilger/eventcore/issues/85)), so add `sqlx` 0.8 to your own dependencies to build a
-//! pool.
+//! all three. This API exposes SQLx 0.8 types. Import [`Pool`], [`PgPool`],
+//! [`Postgres`], [`Transaction`], [`Error`](enum@Error) and [`MigrateError`]
+//! from this crate or `eventcore::postgres`. Add `sqlx` 0.8 directly for
+//! query functions or advanced pool options.
 //!
 //! # Schema and migrations
 //!
-//! No constructor of [`PostgresEventStore`] touches the schema. Call
-//! [`PostgresEventStore::try_migrate`] at startup, or from a deploy step; it
-//! applies seven embedded migrations through SQLx's migrator and skips those
-//! already applied. They create, in the first schema on the connection's
+//! Constructors never touch the schema. Call [`PostgresEventStore::try_migrate`]
+//! or [`PostgresCheckpointStore::try_migrate`] from a deploy step. Both apply
+//! the same nine embedded migrations and skip those already applied. They
+//! create, in the first schema on the connection's
 //! `search_path`:
 //!
 //! | Object | Purpose |
@@ -120,52 +122,54 @@
 //! | `eventcore_events` | One row per event: `event_id` (a UUIDv7, the primary key), `stream_id`, `stream_version`, `event_type`, `event_data` and `metadata` as `JSONB`, `created_at`. A unique index covers `(stream_id, stream_version)`. |
 //! | `eventcore_version_trigger` | Before each insert, assigns the next gap-free version in the stream. |
 //! | `eventcore_prevent_update_trigger`, `eventcore_prevent_delete_trigger` | Refuse `UPDATE` and `DELETE` of an event row with SQLSTATE `P0002`. |
+//! | `eventcore_prevent_truncate_trigger` | Refuses a whole-table `TRUNCATE` statement with SQLSTATE `P0002`. |
 //! | `eventcore_subscription_versions` | One checkpoint row per projector name. |
 //! | `eventcore_command_state_snapshots` | Command-state snapshots. |
-//! | `_sqlx_migrations` | SQLx's ledger of applied migrations. |
+//! | `eventcore_schema_versions` | EventCore migration versions, descriptions, checksums and application times. |
 //!
-//! The ledger cannot be shared with another SQLx migrator: a row written by
-//! your application's own `sqlx::migrate!` makes `try_migrate` fail, and the
-//! reverse ([#86](https://github.com/jwilger/eventcore/issues/86)). Give EventCore a database or schema of its own.
+//! Application SQLx migrations can use the same schema. On upgrade from 3.1.0,
+//! stop older migrators, back up the database and run `try_migrate` as the owner.
+//! With the event table present, the first migration adopts legacy versions 1–7
+//! from `_sqlx_migrations`, checking success and checksums. It leaves that table
+//! intact. Before reusing it for application migrations, archive and remove only
+//! verified EventCore rows (see [upgrade instructions](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres.md)).
 //! The transactional projection runner adds tables through
 //! [migrations of its own](projections#setup).
 //!
 //! # Required privileges
 //!
-//! Migrations need a role that may create tables. The application can then
-//! connect as a role that holds only:
+//! Install or upgrade as the schema owner. To call `try_migrate` on a current
+//! schema, grant `SELECT` on `eventcore_schema_versions` as well as schema
+//! `USAGE`. Otherwise the application needs only schema usage and these grants:
 //!
 //! ```sql
-//! GRANT SELECT, INSERT, UPDATE ON eventcore_events TO library_app;
+//! GRANT SELECT, INSERT ON eventcore_events TO library_app;
 //! GRANT SELECT, INSERT, UPDATE ON eventcore_subscription_versions TO library_app;
 //! GRANT SELECT, INSERT, UPDATE ON eventcore_command_state_snapshots TO library_app;
 //! ```
 //!
-//! `UPDATE` on `eventcore_events` is required although appends update nothing:
-//! the version trigger locks the newest row of the stream with `SELECT ... FOR
-//! UPDATE`, which PostgreSQL allows only to a role that may update the table
-//! ([#106](https://github.com/jwilger/eventcore/issues/106)). Without it every append fails with
-//! [`EventStoreError::StoreFailure`]. The update trigger still refuses every
-//! actual `UPDATE`.
+//! After migrating from 3.1.0, revoke `UPDATE` on `eventcore_events`. The
+//! version trigger now reads without a row lock; EventCore serializes appends
+//! with transaction-scoped advisory locks and the unique stream/version index
+//! rejects duplicate versions.
 //!
 //! # How database errors map
 //!
 //! The [`EventStore`] and [`EventReader`] methods report
 //! [`EventStoreError`]:
 //!
-//! - SQLSTATE `P0001` and `23505` (unique violation) become
+//! - Only a verified stream version mismatch becomes
 //!   [`EventStoreError::VersionConflict`], which `eventcore::execute` retries.
-//!   The mapping looks only at the code, so a trigger or unique index of your
-//!   own on `eventcore_events` that raises either code is reported as a
-//!   version conflict too, on the stream `unknown-conflict-stream` with both
-//!   versions 0, and `execute` retries it until its policy is exhausted
-//!   ([#105](https://github.com/jwilger/eventcore/issues/105)).
+//!   An insert rejected by the version trigger or stream-version index is
+//!   checked again after rollback. An application trigger or unique index
+//!   does not cause a retry just because it raises `P0001` or `23505`.
 //! - Every other database error, including a pool timeout, a lost connection,
 //!   a missing table and a missing privilege, becomes
 //!   [`EventStoreError::StoreFailure`] with the operation that failed. The
 //!   database's own error is logged at error level as
-//!   `[postgres.database_error]` and is not carried in the returned value
-//!   ([#95](https://github.com/jwilger/eventcore/issues/95)).
+//!   `[postgres.database_error]`. The original [`sqlx::Error`] is also the
+//!   store failure's [`source`](std::error::Error::source). Treat its details
+//!   as private diagnostics.
 //!
 //! Constructors, checkpoints and leadership have error types of their own that
 //! keep the `sqlx::Error` as their source: [`PostgresEventStoreError`],
@@ -173,20 +177,23 @@
 //!
 //! # Projections
 //!
-//! There are two ways to project from this store.
+//! **`eventcore::run_projection` is deprecated on PostgreSQL.** Use
+//! [`run_transactional_projection`].
+//! The legacy runner warns at startup but retains UUID checkpoints for
+//! compatibility. Stop it and replay into an empty model when migrating;
+//! converting a UUID checkpoint would preserve any earlier omissions.
 //!
-//! `eventcore::run_projection` takes a [`PostgresEventStore`] and works as on
-//! every backend, through this crate's [`EventReader`], [`CheckpointStore`] and
-//! [`ProjectorCoordinator`] implementations. On PostgreSQL that reader orders
+//! The legacy [`EventReader`] orders
 //! events by `event_id`, a UUIDv7 generated before the append's transaction
 //! commits. With concurrent writers, a transaction that generates its
 //! identifiers early and commits late can land behind a checkpoint that has
-//! already moved past it, and the projector never sees its events
-//! ([#67](https://github.com/jwilger/eventcore/issues/67)). The reader also drops an event whose payload does not
-//! deserialize ([#66](https://github.com/jwilger/eventcore/issues/66)).
+//! already moved past it, and the projector never sees its events. A writer
+//! with a slower clock can cause the same loss even with sequential appends
+//! to a single stream ([#67](https://github.com/jwilger/eventcore/issues/67)). A selected row
+//! that cannot be decoded stops the run unless the projector opts to skip it.
 //!
-//! The [`projections`] module has a second runner that does not share those
-//! weaknesses. It reads from a delivery sequence assigned in commit order,
+//! The [`projections`] module provides the runner that avoids the ordering
+//! gap. It reads from a delivery sequence assigned in commit order,
 //! applies each event and stores the projector's progress in one read-model
 //! transaction, and treats an undecodable payload as an error. Use it for a
 //! read model in PostgreSQL that must not miss or repeat an event.
@@ -195,7 +202,7 @@
 //!
 //! | Item | Purpose |
 //! | --- | --- |
-//! | [`PostgresEventStore`] | Events, checkpoints, snapshots and leadership over one pool. The type to pass to `execute` and `run_projection`. |
+//! | [`PostgresEventStore`] | Events, checkpoints, snapshots and leadership over one pool. Pass it to `execute`. |
 //! | [`PostgresConfig`], [`MaxConnections`] | Pool settings. |
 //! | [`PostgresCheckpointStore`] | Checkpoints alone. |
 //! | [`PostgresProjectorCoordinator`], [`CoordinationGuard`] | Leadership alone, and the guard that holds it. |
@@ -217,28 +224,33 @@
 extern crate sqlx as sqlx_facade;
 extern crate sqlx_core as sqlx;
 
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use eventcore_types::{
-    CheckpointStore, CommandStateReplayCheckpoint, CommandStateSnapshot, CommandStateSnapshotId,
-    Event, EventFilter, EventPage, EventReader, EventStore, EventStoreError, EventStream,
-    EventStreamSlice, Operation, ProjectorCoordinator, StreamId, StreamPosition, StreamVersion,
-    StreamWrites,
+    CheckpointStore, CommandStateSnapshot, CommandStateSnapshotId, Event, EventDecodeError,
+    EventFilter, EventPage, EventRead, EventReader, EventStore, EventStoreError, EventStream,
+    EventStreamSlice, Operation, ProjectorCoordinator, StreamId, StreamPattern, StreamPosition,
+    StreamVersion, StreamWrites,
 };
 use futures::StreamExt;
 use nutype::nutype;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sqlx::types::Json;
+pub use sqlx_core::migrate::MigrateError;
 use sqlx_facade::{
-    Pool, Postgres, QueryBuilder, Row, Transaction, postgres::PgPoolOptions, query, query_scalar,
+    Connection, Executor, PgConnection, QueryBuilder, Row,
+    postgres::{PgPoolOptions, PgRow},
+    query, query_scalar,
 };
+pub use sqlx_facade::{Error, PgPool, Pool, Postgres, Transaction};
 use thiserror::Error;
 use tracing::{error, info, instrument, warn};
 use uuid::Uuid;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx_macros::migrate!("./migrations");
 
+mod migration;
 pub mod projections;
 pub use projections::{
     AfterCommit, BoxedProjectionError, NoopAfterCommit, PostgresProjectionConfig,
@@ -261,7 +273,7 @@ pub enum PostgresEventStoreError {
     /// failed; the source error carries SQLx's detail. Fail startup or try
     /// again after a delay.
     #[error("failed to create postgres connection pool")]
-    ConnectionFailed(#[source] sqlx::Error),
+    ConnectionFailed(#[source] Error),
 }
 
 /// Upper limit on the connections a pool opens, at least 1.
@@ -355,6 +367,8 @@ impl Default for PostgresConfig {
 #[derive(Debug, Clone)]
 pub struct PostgresEventStore {
     pool: Pool<Postgres>,
+    // Only this store and its clones may write through a guard it issued.
+    checkpoint_owner: Arc<()>,
 }
 
 impl PostgresEventStore {
@@ -416,15 +430,15 @@ impl PostgresEventStore {
             .connect(&connection_string)
             .await
             .map_err(PostgresEventStoreError::ConnectionFailed)?;
-        Ok(Self { pool })
+        Ok(Self::from_pool(pool))
     }
 
     /// Wraps an `sqlx` pool that you built.
     ///
     /// Use this for pool options [`PostgresConfig`] does not cover, or to share
     /// one pool between EventCore and your own queries. The pool is used as it
-    /// is and no connection is made here. `sqlx` is not re-exported
-    /// ([#85](https://github.com/jwilger/eventcore/issues/85)); depend on the same 0.8 line yourself.
+    /// is and no connection is made here. Use [`PgPool`] for default settings
+    /// or add SQLx 0.8 for `PgPoolOptions`.
     ///
     /// # Examples
     ///
@@ -442,7 +456,10 @@ impl PostgresEventStore {
     /// # }
     /// ```
     pub fn from_pool(pool: Pool<Postgres>) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            checkpoint_owner: Arc::new(()),
+        }
     }
 
     /// Runs `SELECT 1` through the pool to check that the server answers.
@@ -454,7 +471,7 @@ impl PostgresEventStore {
     ///
     /// Returns the `sqlx::Error` if no connection can be acquired or the query
     /// fails.
-    pub async fn try_ping(&self) -> Result<(), sqlx::Error> {
+    pub async fn try_ping(&self) -> Result<(), Error> {
         let _ = query("SELECT 1").execute(&self.pool).await?;
         Ok(())
     }
@@ -472,28 +489,22 @@ impl PostgresEventStore {
 
     /// Applies the embedded schema migrations that have not been applied yet.
     ///
-    /// SQLx takes an advisory lock, compares its `_sqlx_migrations` ledger with
-    /// the seven migrations embedded in this crate, and applies the missing
-    /// ones. Calling it from every instance at startup is therefore safe when
-    /// the application connects as a role that may create tables. A new
-    /// EventCore release may add migrations, so run it after every upgrade
-    /// before the new code serves traffic. The
-    /// [crate documentation](crate#schema-and-migrations) lists what is
-    /// created.
+    /// A transaction-scoped advisory lock serializes callers. The transaction
+    /// validates `eventcore_schema_versions` and applies missing scripts. The
+    /// lock is released on commit or rollback, not when the pool closes.
+    /// Run as the owner before serving traffic after an upgrade. With a current
+    /// ledger, schema usage and `SELECT` on the ledger suffice; no DDL runs.
+    /// See [schema and migrations](crate#schema-and-migrations) for legacy adoption.
     ///
     /// # Errors
     ///
     /// Returns SQLx's `MigrateError` if a connection cannot be acquired, a
-    /// migration fails, or the ledger does not match. The ledger mismatch
-    /// occurs when `_sqlx_migrations` holds a version this crate does not
-    /// know, which happens when it is shared with your application's own SQLx
-    /// migrator ([#86](https://github.com/jwilger/eventcore/issues/86)) or the database was migrated by a newer
-    /// EventCore. A role that may not create tables fails here even when
-    /// nothing is left to apply ([#143](https://github.com/jwilger/eventcore/issues/143)), and after such a failure the pool
-    /// keeps the advisory lock, so every other migration of that database
-    /// waits until the failing pool is closed ([#142](https://github.com/jwilger/eventcore/issues/142)).
-    pub async fn try_migrate(&self) -> Result<(), sqlx::migrate::MigrateError> {
-        MIGRATOR.run(&self.pool).await
+    /// migration fails, or the ledger contains an unknown version, a changed
+    /// checksum, or an unsuccessful legacy migration. If other event-store
+    /// tables survive without `eventcore_events`, restore the complete store
+    /// instead of initializing an empty log alongside old checkpoints.
+    pub async fn try_migrate(&self) -> Result<(), MigrateError> {
+        migration::migrate(&self.pool).await
     }
 
     /// Applies the embedded schema migrations and panics if that fails.
@@ -526,7 +537,8 @@ impl EventStore for PostgresEventStore {
     /// [`EventStoreError::StoreFailure`], and a payload that does not
     /// deserialize as `E` as [`EventStoreError::DeserializationFailed`]. An
     /// event stored as a different type is returned as `E` whenever its JSON
-    /// happens to fit ([#62](https://github.com/jwilger/eventcore/issues/62)).
+    /// fits, regardless of routing name. JSONB is decoded directly into `E`,
+    /// without rounding large integers through a floating-point value.
     #[instrument(name = "postgres.read_stream", skip(self))]
     async fn read_stream<E: Event>(
         &self,
@@ -560,7 +572,8 @@ impl EventStore for PostgresEventStore {
                     }
                 };
 
-                let payload: Value = match row.try_get("event_data") {
+                // Decode JSONB directly: Value can round a valid u128 to f64.
+                let payload: Json<&RawValue> = match row.try_get("event_data") {
                     Ok(payload) => payload,
                     Err(error) => {
                         yield Err(map_sqlx_error(error, Operation::ReadStream));
@@ -568,10 +581,7 @@ impl EventStore for PostgresEventStore {
                     }
                 };
 
-                // A per-row decode failure surfaces as an `Err` item, matching
-                // the previous behavior where a type mismatch failed the read
-                // (see the read_stream_errors_on_type_mismatch contract test).
-                match serde_json::from_value::<E>(payload) {
+                match serde_json::from_str::<E>(payload.0.get()) {
                     Ok(event) => yield Ok(event),
                     Err(error) => {
                         yield Err(EventStoreError::DeserializationFailed {
@@ -620,7 +630,7 @@ impl EventStore for PostgresEventStore {
                     }
                 };
 
-                let payload: Value = match row.try_get("event_data") {
+                let payload: Json<&RawValue> = match row.try_get("event_data") {
                     Ok(payload) => payload,
                     Err(error) => {
                         yield Err(map_sqlx_error(error, Operation::ReadStream));
@@ -628,7 +638,7 @@ impl EventStore for PostgresEventStore {
                     }
                 };
 
-                match serde_json::from_value::<E>(payload) {
+                match serde_json::from_str::<E>(payload.0.get()) {
                     Ok(event) => yield Ok(event),
                     Err(error) => {
                         yield Err(EventStoreError::DeserializationFailed {
@@ -654,24 +664,23 @@ impl EventStore for PostgresEventStore {
     /// gets a UUIDv7 as its identifier. Appends that share no stream do not
     /// wait for each other, unless
     /// [`PostgresProjectionSource::migrate`](crate::projections::PostgresProjectionSource::migrate)
-    /// has been applied: from then on every append also locks one shared row
+    /// has been applied: from then on each event insert locks one shared row
     /// from its insert until its commit.
     ///
-    /// When `writes` contains no events the method returns `Ok` at once without
-    /// opening a transaction, so the expected versions are not checked
-    /// ([#58](https://github.com/jwilger/eventcore/issues/58)).
+    /// With no events, the transaction still locks and checks every
+    /// registered stream. There is no insert or delivery position.
     ///
     /// # Errors
     ///
     /// [`EventStoreError::VersionConflict`] names the first stream, in stream
     /// ID order, whose version differs from the expected one; nothing has been
-    /// written, and `eventcore::execute` retries the command. A database error
-    /// with SQLSTATE `P0001` or `23505` from any other cause is reported the
-    /// same way ([#105](https://github.com/jwilger/eventcore/issues/105)).
+    /// written, and `eventcore::execute` retries the command. If an insert
+    /// races a direct SQL writer, the store checks for a version mismatch
+    /// after rolling back the rejected insert.
     ///
     /// [`EventStoreError::StoreFailure`] reports every other database error.
-    /// A role without `UPDATE` on `eventcore_events` fails here on every append
-    /// ([#106](https://github.com/jwilger/eventcore/issues/106)).
+    /// This includes missing grants on the events table or, if enabled, the
+    /// [projection delivery tables](projections#setup).
     #[instrument(name = "postgres.append_events", skip(self, writes))]
     async fn append_events(
         &self,
@@ -679,10 +688,6 @@ impl EventStore for PostgresEventStore {
     ) -> Result<EventStreamSlice, EventStoreError> {
         let expected_versions = writes.expected_versions().clone();
         let entries = writes.into_entries();
-
-        if entries.is_empty() {
-            return Ok(EventStreamSlice);
-        }
 
         info!(
             stream_count = expected_versions.len(),
@@ -719,9 +724,8 @@ impl EventStore for PostgresEventStore {
         // exactly as it did for the previous per-event loop — replacing N
         // round-trips with one statement. Chunking keeps the bound-parameter
         // count well under Postgres' 65535-parameter limit (5 binds/event).
-        // Drop the type-erased event payload (only the in-memory store needs
-        // it) and keep just the Send + Sync fields used for SQL binding, so the
-        // borrows held by the insert loop stay Send across the awaits.
+        // Drop the type-erased event value and keep just the Send + Sync
+        // fields used for SQL binding, so the insert loop stays Send.
         let rows: Vec<(StreamId, &'static str, Box<RawValue>)> = entries
             .into_iter()
             .map(|entry| (entry.stream_id, entry.event_type, entry.event_data))
@@ -740,11 +744,31 @@ impl EventStore for PostgresEventStore {
                     .push_bind(Json(event_data))
                     .push_bind(Json(json!({})));
             });
-            let _ = builder
-                .build()
-                .execute(&mut *tx)
-                .await
-                .map_err(|error| map_sqlx_error(error, Operation::AppendEvents))?;
+            if let Err(error) = builder.build().execute(&mut *tx).await {
+                if let Some(db) = error.as_database_error()
+                    && is_version_rejection(
+                        db.code().as_deref(),
+                        db.table(),
+                        db.constraint(),
+                        db.message(),
+                    )
+                {
+                    // A direct SQL writer may bypass the advisory locks. The
+                    // failed transaction cannot read, and an index violation
+                    // has no portable stream/version fields. Recheck the
+                    // original expectations after discarding the whole batch.
+                    tx.rollback()
+                        .await
+                        .map_err(|rollback| map_sqlx_error(rollback, Operation::AppendEvents))?;
+                    let mut check = self
+                        .pool
+                        .begin()
+                        .await
+                        .map_err(|error| map_sqlx_error(error, Operation::BeginTransaction))?;
+                    validate_expected_versions(&mut check, &expected_versions).await?;
+                }
+                return Err(map_sqlx_error(error, Operation::AppendEvents));
+            }
         }
 
         tx.commit()
@@ -754,14 +778,14 @@ impl EventStore for PostgresEventStore {
         Ok(EventStreamSlice)
     }
 
-    /// Returns the snapshot stored under `snapshot_id`, or `None` if there is
-    /// none.
+    /// Returns the snapshot stored under `snapshot_id`, or `None` if missing or
+    /// its JSON cannot be decoded as a [`CommandStateSnapshot`]. In the latter
+    /// case the store warns with the ID so `execute` can replay from events.
     ///
     /// # Errors
     ///
-    /// Returns [`EventStoreError::StoreFailure`] if the query fails or a stored
-    /// column cannot be decoded as a snapshot. `execute` does not fall back to
-    /// a full replay in that case ([#71](https://github.com/jwilger/eventcore/issues/71)).
+    /// Returns [`EventStoreError::StoreFailure`] if the query fails or the
+    /// database columns have incompatible types.
     async fn load_command_state_snapshot(
         &self,
         snapshot_id: CommandStateSnapshotId,
@@ -774,74 +798,131 @@ impl EventStore for PostgresEventStore {
         .bind(snapshot_id.as_ref())
         .fetch_optional(&self.pool)
         .await
-        .map_err(|error| map_sqlx_error(error, Operation::ReadStream))?;
+        .map_err(|error| map_sqlx_error(error, Operation::LoadCommandStateSnapshot))?;
 
-        row.map(|row| {
-            let state: Json<Value> = row
-                .try_get("state")
-                .map_err(|error| map_sqlx_error(error, Operation::ReadStream))?;
-            let stream_versions: Json<HashMap<StreamId, StreamVersion>> = row
-                .try_get("stream_versions")
-                .map_err(|error| map_sqlx_error(error, Operation::ReadStream))?;
-            let replay_checkpoints: Json<Vec<CommandStateReplayCheckpoint>> = row
-                .try_get("replay_checkpoints")
-                .map_err(|error| map_sqlx_error(error, Operation::ReadStream))?;
-
-            Ok(CommandStateSnapshot::new(state.0, stream_versions.0)
-                .with_replay_checkpoints(replay_checkpoints.0))
-        })
-        .transpose()
+        match row {
+            Some(row) => decode_snapshot(&row, &snapshot_id)
+                .map_err(|error| map_sqlx_error(error, Operation::LoadCommandStateSnapshot)),
+            None => Ok(None),
+        }
     }
 
     /// Stores a snapshot under `snapshot_id` unless a newer one is already
     /// there.
     ///
-    /// A single upsert replaces the existing row only when the new snapshot
-    /// records every stream of the old one at the same or a later version, the
-    /// rule of [`CommandStateSnapshot::covers`]. The condition is evaluated
-    /// under the row's lock, so of two concurrent saves the staler one can
-    /// never win. When the condition fails the call returns `Ok` and leaves the
-    /// row alone.
+    /// The store locks the existing row until commit. It warns and replaces
+    /// undecodable snapshot JSON. A readable snapshot is replaced only if the
+    /// new snapshot [covers](CommandStateSnapshot::covers) it. Otherwise the
+    /// call returns `Ok` and leaves the row alone.
     ///
     /// # Errors
     ///
-    /// Returns [`EventStoreError::StoreFailure`] if the statement fails.
+    /// Returns [`EventStoreError::StoreFailure`] if the transaction fails.
     async fn save_command_state_snapshot(
         &self,
         snapshot_id: CommandStateSnapshotId,
         snapshot: CommandStateSnapshot,
     ) -> Result<(), EventStoreError> {
-        // The conflict predicate is evaluated while PostgreSQL holds the
-        // conflicting row lock. This means concurrent refreshes can never let
-        // a stale vector replace one that includes more events.
-        let _ = query(
-            "INSERT INTO eventcore_command_state_snapshots \
-                 (snapshot_id, state, stream_versions, replay_checkpoints, updated_at) \
-             VALUES ($1, $2, $3, $4, NOW()) \
-             ON CONFLICT (snapshot_id) DO UPDATE \
-             SET state = EXCLUDED.state, \
-                 stream_versions = EXCLUDED.stream_versions, \
-                 replay_checkpoints = EXCLUDED.replay_checkpoints, \
-                 updated_at = NOW() \
-             WHERE NOT EXISTS ( \
-                 SELECT 1 \
-                 FROM jsonb_each_text(eventcore_command_state_snapshots.stream_versions) \
-                     AS current(stream_id, stream_version) \
-                 WHERE NOT (EXCLUDED.stream_versions ? current.stream_id) \
-                    OR (EXCLUDED.stream_versions ->> current.stream_id)::BIGINT \
-                       < current.stream_version::BIGINT \
-             )",
+        let save_error = |error| map_sqlx_error(error, Operation::SaveCommandStateSnapshot);
+        let mut tx = self.pool.begin().await.map_err(save_error)?;
+        // FOR UPDATE cannot lock a missing row. Let the unique key decide
+        // concurrent first inserts, then lock the winner before comparing.
+        let inserted = query(
+            "INSERT INTO eventcore_command_state_snapshots
+                 (snapshot_id, state, stream_versions, replay_checkpoints, updated_at)
+             VALUES ($1, $2, $3, $4, NOW())
+             ON CONFLICT (snapshot_id) DO NOTHING",
         )
         .bind(snapshot_id.as_ref())
-        .bind(Json(snapshot.state))
-        .bind(Json(snapshot.stream_versions))
-        .bind(Json(snapshot.replay_checkpoints))
-        .execute(&self.pool)
+        .bind(Json(&snapshot.state))
+        .bind(Json(&snapshot.stream_versions))
+        .bind(Json(&snapshot.replay_checkpoints))
+        .execute(&mut *tx)
         .await
-        .map_err(|error| map_sqlx_error(error, Operation::AppendEvents))?;
+        .map_err(save_error)?;
 
-        Ok(())
+        if inserted.rows_affected() == 0 {
+            let row = query(
+                "SELECT state, stream_versions, replay_checkpoints
+                 FROM eventcore_command_state_snapshots
+                 WHERE snapshot_id = $1 FOR UPDATE",
+            )
+            .bind(snapshot_id.as_ref())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(save_error)?;
+            let current = decode_snapshot(&row, &snapshot_id).map_err(save_error)?;
+            if current.is_none_or(|current| snapshot.covers(&current)) {
+                let _ = query(
+                    "UPDATE eventcore_command_state_snapshots
+                     SET state = $2, stream_versions = $3, replay_checkpoints = $4, updated_at = NOW()
+                     WHERE snapshot_id = $1",
+                )
+                .bind(snapshot_id.as_ref())
+                .bind(Json(snapshot.state))
+                .bind(Json(snapshot.stream_versions))
+                .bind(Json(snapshot.replay_checkpoints))
+                .execute(&mut *tx)
+                .await
+                .map_err(save_error)?;
+            }
+        }
+        tx.commit().await.map_err(save_error)
     }
+}
+
+fn decode_snapshot(
+    row: &PgRow,
+    snapshot_id: &CommandStateSnapshotId,
+) -> Result<Option<CommandStateSnapshot>, Error> {
+    // Check every SQL column before interpreting the JSON. A schema or driver
+    // error must not turn into permission to overwrite a valid snapshot.
+    let Json(state): Json<&RawValue> = row.try_get("state")?;
+    let Json(versions): Json<&RawValue> = row.try_get("stream_versions")?;
+    let Json(checkpoints): Json<&RawValue> = row.try_get("replay_checkpoints")?;
+    let decode = || -> serde_json::Result<_> {
+        Ok(CommandStateSnapshot::new(
+            serde_json::from_str(state.get())?,
+            serde_json::from_str(versions.get())?,
+        )
+        .with_replay_checkpoints(serde_json::from_str(checkpoints.get())?))
+    };
+    Ok(decode()
+        .inspect_err(|_| {
+            warn!(%snapshot_id, "Ignoring unreadable command-state snapshot");
+        })
+        .ok())
+}
+
+async fn save_checkpoint<'c>(
+    executor: impl Executor<'c, Database = Postgres>,
+    name: &str,
+    position: StreamPosition,
+) -> Result<(), Error> {
+    let _ = query(
+        "INSERT INTO eventcore_subscription_versions (subscription_name, last_position, updated_at)
+         VALUES ($1, $2, NOW())
+         ON CONFLICT (subscription_name) DO UPDATE SET last_position = $2, updated_at = NOW()",
+    )
+    .bind(name)
+    .bind(position.into_inner())
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+async fn load_checkpoint(
+    pool: &Pool<Postgres>,
+    name: &str,
+) -> Result<Option<StreamPosition>, PostgresCheckpointError> {
+    query_scalar::<_, Uuid>(
+        "SELECT last_position FROM eventcore_subscription_versions WHERE subscription_name = $1",
+    )
+    .bind(name)
+    .fetch_optional(pool)
+    .await
+    .map(|position| position.map(StreamPosition::new))
+    .map_err(PostgresCheckpointError::DatabaseError)
 }
 
 /// Keeps one checkpoint per projector name in the
@@ -854,27 +935,10 @@ impl CheckpointStore for PostgresEventStore {
     ///
     /// # Errors
     ///
-    /// Returns [`PostgresCheckpointError::DatabaseError`] if the query fails,
-    /// which includes a database that was not migrated.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the stored position does not decode as a UUID
-    /// ([#124](https://github.com/jwilger/eventcore/issues/124)).
+    /// Returns [`PostgresCheckpointError::DatabaseError`] if the query fails
+    /// or the stored position does not decode as a UUID.
     async fn load(&self, name: &str) -> Result<Option<StreamPosition>, Self::Error> {
-        let row = query("SELECT last_position FROM eventcore_subscription_versions WHERE subscription_name = $1")
-            .bind(name)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(PostgresCheckpointError::DatabaseError)?;
-
-        match row {
-            Some(row) => {
-                let position: Uuid = row.get("last_position");
-                Ok(Some(StreamPosition::new(position)))
-            }
-            None => Ok(None),
-        }
+        load_checkpoint(&self.pool, name).await
     }
 
     /// Stores `position` as the checkpoint for `name`, replacing any earlier
@@ -888,19 +952,9 @@ impl CheckpointStore for PostgresEventStore {
     /// Returns [`PostgresCheckpointError::DatabaseError`] if the statement
     /// fails.
     async fn save(&self, name: &str, position: StreamPosition) -> Result<(), Self::Error> {
-        let position_uuid: Uuid = position.into_inner();
-        let _ = query(
-            "INSERT INTO eventcore_subscription_versions (subscription_name, last_position, updated_at)
-             VALUES ($1, $2, NOW())
-             ON CONFLICT (subscription_name) DO UPDATE SET last_position = $2, updated_at = NOW()",
-        )
-        .bind(name)
-        .bind(position_uuid)
-        .execute(&self.pool)
-        .await
-        .map_err(PostgresCheckpointError::DatabaseError)?;
-
-        Ok(())
+        save_checkpoint(&self.pool, name, position)
+            .await
+            .map_err(PostgresCheckpointError::DatabaseError)
     }
 }
 
@@ -936,10 +990,8 @@ async fn validate_expected_versions(
         .fetch_one(&mut **tx)
         .await
         .map_err(|error| map_sqlx_error(error, Operation::AppendEvents))?;
-        let current_version =
-            usize::try_from(current_version).map_err(|_| EventStoreError::StoreFailure {
-                operation: Operation::AppendEvents,
-            })?;
+        let current_version = usize::try_from(current_version)
+            .map_err(|error| EventStoreError::store_failure(Operation::AppendEvents, error))?;
         let actual = StreamVersion::new(current_version);
 
         if actual != *expected_version {
@@ -962,16 +1014,21 @@ async fn validate_expected_versions(
 
 /// Reads events across all streams in the order of their event identifiers.
 ///
-/// This is the reader `eventcore::run_projection` uses. Each event's
+/// Use with `eventcore::run_projection` is deprecated. Each event's
 /// identifier is a UUIDv7 generated by the appending process before its
 /// transaction commits, and the same value is its [`StreamPosition`]. That
-/// order is close to commit order and not equal to it: with concurrent
+/// order can differ from stream order when writers' clocks disagree, even
+/// for sequential writes. Stream reads by version are unaffected. With concurrent
 /// writers, an append that generated its identifiers early and commits late
 /// becomes visible behind positions a reader has already passed, and a
 /// projector whose checkpoint has moved on never receives those events
 /// ([#67](https://github.com/jwilger/eventcore/issues/67)). The [transactional runner](projections) reads a sequence
 /// assigned in commit order and does not have this gap.
 impl EventReader for PostgresEventStore {
+    const PROJECTION_DEPRECATION: Option<&'static str> = Some(
+        "run_projection on PostgreSQL is deprecated: UUID checkpoints can permanently miss events after overlapping writes or clock skew; use run_transactional_projection and replay into an empty read model",
+    );
+
     type Error = EventStoreError;
 
     /// Returns up to one page of events matching `filter`, in position order,
@@ -979,57 +1036,55 @@ impl EventReader for PostgresEventStore {
     ///
     /// The page starts after [`EventPage::after_position`], or at the first
     /// event when that is `None`. Events are selected in SQL by event type
-    /// name (the one set on the filter, or `E::event_type_name()` when the
-    /// filter sets none) and by stream, and the page limit counts selected
-    /// rows.
+    /// name (an explicit filter or the current and previous names of `E`)
+    /// and by stream, and the page limit counts selected rows.
     ///
-    /// A stream prefix is matched with SQL `LIKE`, so `_` and `%` in the prefix
-    /// are wildcards ([#104](https://github.com/jwilger/eventcore/issues/104)). A stream pattern is translated to an
-    /// anchored regular expression, in which `*` also matches `/`.
-    ///
-    /// A selected row whose payload does not deserialize as `E` is dropped
-    /// without an error ([#66](https://github.com/jwilger/eventcore/issues/66)), so a page can hold fewer events than
-    /// the limit while more remain, and an empty page does not prove that the
-    /// end was reached.
+    /// A stream prefix is literal and case-sensitive, including `_` and `%`.
+    /// Both this reader and the transactional source translate a pattern
+    /// to an anchored regex with C collation for [`StreamPattern::matches`]
+    /// semantics, including `[!...]` negation and recursive `**` components.
     ///
     /// # Errors
     ///
-    /// Returns [`EventStoreError::StoreFailure`] if the query fails.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the `event_id` or `event_data` column of a returned row does
-    /// not decode as a UUID or as JSON ([#124](https://github.com/jwilger/eventcore/issues/124)).
+    /// Returns [`EventStoreError::StoreFailure`] if the query or row extraction
+    /// fails and [`EventStoreError::DeserializationFailed`] if a selected
+    /// payload does not decode as `E`.
     async fn read_events<E: Event>(
         &self,
         filter: EventFilter,
         page: EventPage,
     ) -> Result<Vec<(E, StreamPosition)>, Self::Error> {
-        // Query events ordered by event_id (UUID7, monotonically increasing).
-        // Use event_id directly as the global position - no need for ROW_NUMBER.
+        self.read_event_results(filter, page)
+            .await?
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .map_err(Into::into)
+    }
+
+    async fn read_event_results<E: Event>(
+        &self,
+        filter: EventFilter,
+        page: EventPage,
+    ) -> Result<Vec<EventRead<E>>, Self::Error> {
+        // The legacy UUID cursor orders identifiers, not transaction commits.
         let after_event_id: Option<Uuid> = page.after_position().map(|p| p.into_inner());
         let limit: i64 = page.limit().into_inner() as i64;
 
-        // Filter by event_type in SQL so non-matching types don't consume
-        // batch slots (fixes issue #372). Use explicit filter if set,
-        // otherwise derive from E::event_type_name().
-        let type_filter = filter.event_type().unwrap_or_else(|| E::event_type_name());
+        let names = filter.event_type_names::<E>();
 
         // Glob pattern pushdown translates the pattern to an anchored POSIX
         // regex matched with the `~` operator (ADR-0047). The translation
         // escapes all regex metacharacters in literal segments so user input
         // cannot inject regex syntax.
-        let pattern_regex = filter
-            .stream_pattern()
-            .map(|p| glob_to_anchored_regex(p.as_ref()));
+        let pattern_regex = filter.stream_pattern().map(glob_to_anchored_regex);
 
         // Build the query dynamically so prefix XOR pattern, the optional
         // cursor, and the event_type predicate compose without a combinatorial
         // explosion of hand-written query strings.
         let mut builder = QueryBuilder::<Postgres>::new(
-            "SELECT event_id, event_data, stream_id FROM eventcore_events WHERE event_type = ",
+            "SELECT event_id, event_data, stream_id, event_type FROM eventcore_events WHERE event_type = ANY(",
         );
-        let _ = builder.push_bind(type_filter);
+        let _ = builder.push_bind(names).push(")");
 
         if let Some(after_id) = after_event_id {
             let _ = builder.push(" AND event_id > ").push_bind(after_id);
@@ -1037,11 +1092,13 @@ impl EventReader for PostgresEventStore {
 
         if let Some(prefix) = filter.stream_prefix() {
             let _ = builder
-                .push(" AND stream_id LIKE ")
-                .push_bind(prefix.as_ref().to_string())
-                .push(" || '%'");
+                .push(" AND starts_with(stream_id, ")
+                .push_bind(prefix.as_ref())
+                .push(")");
         } else if let Some(regex) = pattern_regex {
-            let _ = builder.push(" AND stream_id ~ ").push_bind(regex);
+            let _ = builder
+                .push(" AND stream_id COLLATE \"C\" ~ ")
+                .push_bind(regex);
         }
 
         let _ = builder.push(" ORDER BY event_id LIMIT ").push_bind(limit);
@@ -1050,79 +1107,91 @@ impl EventReader for PostgresEventStore {
             .build()
             .fetch_all(&self.pool)
             .await
-            .map_err(|error| map_sqlx_error(error, Operation::ReadStream))?;
+            .map_err(|error| map_sqlx_error(error, Operation::ReadEvents))?;
 
-        let events: Vec<(E, StreamPosition)> = rows
-            .into_iter()
-            .filter_map(|row| {
-                let event_data: Json<Value> = row.get("event_data");
-                let event_id: Uuid = row.get("event_id");
-                serde_json::from_value::<E>(event_data.0)
-                    .ok()
-                    .map(|e| (e, StreamPosition::new(event_id)))
+        rows.into_iter()
+            .map(|row| {
+                let read_error = |error| map_sqlx_error(error, Operation::ReadEvents);
+                // Keep JSON decoding inside the positioned result. Even valid
+                // JSONB can exceed serde_json's nesting or numeric limits.
+                let event_data: Json<&RawValue> = row.try_get("event_data").map_err(read_error)?;
+                let event_id: Uuid = row.try_get("event_id").map_err(read_error)?;
+                let stream_id: &str = row.try_get("stream_id").map_err(read_error)?;
+                EventDecodeError::at_position(
+                    StreamPosition::new(event_id),
+                    stream_id,
+                    row.try_get("event_type").map_err(read_error)?,
+                    serde_json::from_str(event_data.0.get()),
+                )
             })
-            .collect();
-
-        Ok(events)
+            .collect()
     }
 }
 
-/// Translate a POSIX glob pattern into an anchored POSIX regular expression
-/// suitable for PostgreSQL's `~` operator (ADR-0047).
-///
-/// Mapping:
-/// - `*` → `.*` (matches any sequence, including the `/` separator)
-/// - `?` → `.` (matches exactly one character)
-/// - `[...]` / `[!...]` → a regex character class (`[!` is normalized to the
-///   regex negation `[^`); the class contents are copied verbatim so ranges
-///   like `[0-9]` and `[a-z]` work, while a closing `]` ends the class
-/// - every other character is a literal and is regex-escaped
-///
-/// The result is anchored with `^...$` so the whole stream ID must match,
-/// mirroring `glob::Pattern::matches`. Because the pattern has already been
-/// validated as a compilable `glob::Pattern`, brackets are balanced; a stray
-/// `[` (impossible for a valid pattern) is treated as a literal.
-fn glob_to_anchored_regex(glob: &str) -> String {
-    let mut regex = String::with_capacity(glob.len() + 2);
-    regex.push('^');
-
+/// Both readers bind this expression with C collation so ranges use code
+/// point order, independent of the database's default locale (ADR-0047).
+fn glob_to_anchored_regex(glob: &StreamPattern) -> String {
+    let mut regex = String::from("^");
     let mut chars = glob.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
+            '*' if chars.next_if_eq(&'*').is_some() => {
+                // Validation admits ** only as a whole component. Its separator
+                // belongs to the wildcard: **/x also selects x at the root.
+                let _ = chars.next_if(|c| std::path::is_separator(*c));
+                if chars.peek().is_none() {
+                    regex.push_str(".*");
+                } else if cfg!(windows) {
+                    regex.push_str(r"(?:.*[/\\])?");
+                } else {
+                    regex.push_str("(?:.*/)?");
+                }
+            }
             '*' => regex.push_str(".*"),
             '?' => regex.push('.'),
             '[' => {
-                // Collect the bracket expression up to the closing ']'.
-                let mut class = String::new();
-                let mut closed = false;
-                if matches!(chars.peek(), Some('!')) {
-                    let _ = chars.next();
-                    class.push('^');
-                }
-                for inner in chars.by_ref() {
-                    if inner == ']' {
-                        closed = true;
-                        break;
-                    }
-                    class.push(inner);
-                }
-                if closed {
-                    regex.push('[');
-                    regex.push_str(&class);
-                    regex.push(']');
-                } else {
-                    // Not a real class (a validated glob never reaches here);
-                    // treat the '[' and collected chars as literals.
-                    regex.push_str(&regex_escape("["));
-                    regex.push_str(&regex_escape(&class));
-                }
+                let negated = chars.next_if_eq(&'!').is_some();
+                // The first member, even ']', is never the closing bracket.
+                let mut members: Vec<_> = chars.next().into_iter().collect();
+                members.extend(chars.by_ref().take_while(|&c| c != ']'));
+                regex.push_str(&glob_class(&members, negated, cfg!(windows)));
             }
+            // PostgreSQL text cannot carry a literal NUL, even in a pattern.
+            '\0' => regex.push_str(r"\U00000000"),
+            #[cfg(windows)]
+            '/' | '\\' => regex.push_str(r"[/\\]"),
             other => regex.push_str(&regex_escape(&other.to_string())),
         }
     }
-
     regex.push('$');
     regex
+}
+
+/// Parse ranges just as `glob` does. Encode members as PostgreSQL character
+/// escapes so punctuation cannot become regex syntax (even inside a class).
+fn glob_class(mut members: &[char], negated: bool, windows: bool) -> String {
+    let mut body = String::new();
+    while let [first, rest @ ..] = members {
+        if let ['-', last, tail @ ..] = rest {
+            if first <= last {
+                body.push_str(&format!(r"\U{:08x}-\U{:08x}", *first as u32, *last as u32));
+            }
+            members = tail;
+        } else {
+            match first {
+                '/' | '\\' if windows => body.push_str(r"/\\"),
+                _ => body.push_str(&format!(r"\U{:08x}", *first as u32)),
+            }
+            members = rest;
+        }
+    }
+    match (body.is_empty(), negated) {
+        // Descending ranges are empty in glob, but invalid in PostgreSQL.
+        (true, false) => "(?!)".into(),
+        (true, true) => ".".into(),
+        (false, false) => format!("[{body}]"),
+        (false, true) => format!("[^{body}]"),
+    }
 }
 
 /// Escape every POSIX-regex metacharacter in a literal segment so it matches
@@ -1141,74 +1210,41 @@ fn regex_escape(literal: &str) -> String {
     escaped
 }
 
-fn map_sqlx_error(error: sqlx::Error, operation: Operation) -> EventStoreError {
-    if let sqlx::Error::Database(db_error) = &error {
-        let code = db_error.code();
-        let code_str = code.as_deref();
-        // P0001: Custom error from trigger (version_conflict)
-        // 23505: Unique constraint violation (fallback for version conflict)
-        if code_str == Some("P0001") || code_str == Some("23505") {
-            warn!(
-                error = %db_error,
-                "[postgres.version_conflict] optimistic concurrency check failed"
-            );
-            return parse_version_conflict_from_db_error(db_error.message());
-        }
+// SQLSTATE alone is ambiguous: applications can install their own unique
+// indexes and RAISE EXCEPTION defaults to P0001. These are candidates only;
+// the subsequent read, not the database message, supplies the conflict.
+fn is_version_rejection(
+    code: Option<&str>,
+    table: Option<&str>,
+    constraint: Option<&str>,
+    message: &str,
+) -> bool {
+    match code {
+        Some("23505") => matches!(
+            (table, constraint),
+            (
+                Some("eventcore_events"),
+                Some("eventcore_events_stream_version_idx")
+            )
+        ),
+        Some("P0001") => message
+            .strip_prefix("version_conflict: stream \"")
+            .and_then(|rest| rest.rsplit_once("\" expected version "))
+            .and_then(|(_, versions)| versions.split_once(", actual "))
+            .is_some_and(|(expected, actual)| {
+                expected.parse::<u64>().is_ok() && actual.parse::<u64>().is_ok()
+            }),
+        _ => false,
     }
+}
 
+fn map_sqlx_error(error: Error, operation: Operation) -> EventStoreError {
     error!(
         error = %error,
         operation = %operation,
         "[postgres.database_error] database operation failed"
     );
-    EventStoreError::StoreFailure { operation }
-}
-
-/// Parse version conflict details from the PostgreSQL trigger error message.
-///
-/// The trigger produces messages like:
-///   `version_conflict: stream "my-stream" expected version 0, actual 1`
-///
-/// If parsing fails, falls back to a VersionConflict with a sentinel stream_id
-/// indicating the details could not be extracted.
-fn parse_version_conflict_from_db_error(message: &str) -> EventStoreError {
-    // Pattern: version_conflict: stream "STREAM_ID" expected version EXPECTED, actual ACTUAL
-    if let Some(parsed) = try_parse_conflict_message(message) {
-        return parsed;
-    }
-
-    // Fallback: unique constraint violation (23505) or unparseable trigger message.
-    // Use a sentinel stream_id since we don't have the details.
-    let fallback_stream_id =
-        StreamId::try_new("unknown-conflict-stream").expect("static stream id is valid");
-    EventStoreError::VersionConflict {
-        stream_id: fallback_stream_id,
-        expected: StreamVersion::new(0),
-        actual: StreamVersion::new(0),
-    }
-}
-
-fn try_parse_conflict_message(message: &str) -> Option<EventStoreError> {
-    let rest = message.strip_prefix("version_conflict: stream \"")?;
-    let stream_end = rest.find('"')?;
-    let stream_id_str = &rest[..stream_end];
-    let after_stream = &rest[stream_end..];
-
-    let expected_str = after_stream
-        .strip_prefix("\" expected version ")?
-        .split(',')
-        .next()?;
-    let actual_str = after_stream.rsplit("actual ").next()?;
-
-    let expected = expected_str.trim().parse::<usize>().ok()?;
-    let actual = actual_str.trim().parse::<usize>().ok()?;
-    let stream_id = StreamId::try_new(stream_id_str).ok()?;
-
-    Some(EventStoreError::VersionConflict {
-        stream_id,
-        expected: StreamVersion::new(expected),
-        actual: StreamVersion::new(actual),
-    })
+    EventStoreError::store_failure(operation, error)
 }
 
 /// Error returned by the PostgreSQL [`CheckpointStore`] implementations and by
@@ -1221,16 +1257,13 @@ pub enum PostgresCheckpointError {
     ///
     /// Check the connection string and that the server is reachable.
     #[error("failed to create postgres connection pool")]
-    ConnectionFailed(#[source] sqlx::Error),
+    ConnectionFailed(#[source] Error),
 
-    /// A checkpoint query failed, or a constructor of
-    /// [`PostgresCheckpointStore`] failed to apply the migrations.
-    ///
-    /// The source error says which. A missing
+    /// A checkpoint query failed. A missing
     /// `eventcore_subscription_versions` table means the migrations have not
     /// run.
     #[error("database operation failed: {0}")]
-    DatabaseError(#[source] sqlx::Error),
+    DatabaseError(#[source] Error),
 }
 
 /// Checkpoint storage in PostgreSQL, separate from the event store.
@@ -1243,45 +1276,30 @@ pub enum PostgresCheckpointError {
 /// [`PostgresEventStore`'s `EventReader` implementation](PostgresEventStore#impl-EventReader-for-PostgresEventStore),
 /// not a commit order. A clone shares the pool.
 ///
-/// Prefer [`from_pool`](Self::from_pool): `new` and `with_config` apply every
-/// event-store migration as a side effect ([#90](https://github.com/jwilger/eventcore/issues/90)).
+/// Unlike 3.1.0, no constructor runs migrations. Call [`try_migrate`](Self::try_migrate)
+/// explicitly unless a deploy step has already prepared the event store.
 #[derive(Debug, Clone)]
 pub struct PostgresCheckpointStore {
     pool: Pool<Postgres>,
 }
 
 impl PostgresCheckpointStore {
-    /// Connects with the default [`PostgresConfig`] and applies the event
-    /// store's migrations.
-    ///
-    /// See [`with_config`](Self::with_config) for what the migration step
-    /// implies.
+    /// Connects with the default [`PostgresConfig`] without migrating.
     ///
     /// # Errors
     ///
-    /// Returns [`PostgresCheckpointError::ConnectionFailed`] if the pool cannot
-    /// connect and [`PostgresCheckpointError::DatabaseError`] if the migrations
-    /// fail.
+    /// Returns [`PostgresCheckpointError::ConnectionFailed`] if the pool cannot connect.
     pub async fn new<S: Into<String>>(
         connection_string: S,
     ) -> Result<Self, PostgresCheckpointError> {
         Self::with_config(connection_string, PostgresConfig::default()).await
     }
 
-    /// Connects with the given pool settings and applies the event store's
-    /// migrations.
-    ///
-    /// The migrations are all seven of [`PostgresEventStore::try_migrate`], not
-    /// only the checkpoint table ([#90](https://github.com/jwilger/eventcore/issues/90)). The role must therefore be
-    /// allowed to create tables, and the database's `_sqlx_migrations` ledger
-    /// must belong to EventCore alone. Use [`from_pool`](Self::from_pool) to
-    /// skip this step.
+    /// Connects with the given pool settings without migrating.
     ///
     /// # Errors
     ///
-    /// Returns [`PostgresCheckpointError::ConnectionFailed`] if the pool cannot
-    /// connect and [`PostgresCheckpointError::DatabaseError`], wrapping
-    /// `sqlx::Error::Migrate`, if the migrations fail.
+    /// Returns [`PostgresCheckpointError::ConnectionFailed`] if the pool cannot connect.
     pub async fn with_config<S: Into<String>>(
         connection_string: S,
         config: PostgresConfig,
@@ -1296,18 +1314,31 @@ impl PostgresCheckpointStore {
             .await
             .map_err(PostgresCheckpointError::ConnectionFailed)?;
 
-        // Run migrations to ensure table exists
-        MIGRATOR.run(&pool).await.map_err(|e| {
-            PostgresCheckpointError::DatabaseError(sqlx::Error::Migrate(Box::new(e)))
-        })?;
-
         Ok(Self { pool })
+    }
+
+    /// Applies the full event-store schema, including the checkpoint table.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same migration errors as [`PostgresEventStore::try_migrate`].
+    pub async fn try_migrate(&self) -> Result<(), MigrateError> {
+        migration::migrate(&self.pool).await
+    }
+
+    /// Applies the full event-store schema, including the checkpoint table.
+    ///
+    /// # Panics
+    ///
+    /// Panics on any error [`try_migrate`](Self::try_migrate) would return.
+    pub async fn migrate(&self) {
+        self.try_migrate().await.expect("postgres migration failed");
     }
 
     /// Wraps an `sqlx` pool that you built, without connecting or migrating.
     ///
-    /// The `eventcore_subscription_versions` table must already exist; it is
-    /// created by [`PostgresEventStore::try_migrate`].
+    /// Before loading or saving checkpoints, create `eventcore_subscription_versions`
+    /// with [`try_migrate`](Self::try_migrate) or [`PostgresEventStore::try_migrate`].
     pub fn from_pool(pool: Pool<Postgres>) -> Self {
         Self { pool }
     }
@@ -1323,26 +1354,10 @@ impl CheckpointStore for PostgresCheckpointStore {
     ///
     /// # Errors
     ///
-    /// Returns [`PostgresCheckpointError::DatabaseError`] if the query fails.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the stored position does not decode as a UUID
-    /// ([#124](https://github.com/jwilger/eventcore/issues/124)).
+    /// Returns [`PostgresCheckpointError::DatabaseError`] if the query fails
+    /// or the stored position does not decode as a UUID.
     async fn load(&self, name: &str) -> Result<Option<StreamPosition>, Self::Error> {
-        let row = query("SELECT last_position FROM eventcore_subscription_versions WHERE subscription_name = $1")
-            .bind(name)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(PostgresCheckpointError::DatabaseError)?;
-
-        match row {
-            Some(row) => {
-                let position: Uuid = row.get("last_position");
-                Ok(Some(StreamPosition::new(position)))
-            }
-            None => Ok(None),
-        }
+        load_checkpoint(&self.pool, name).await
     }
 
     /// Stores `position` as the checkpoint for `name`, replacing any earlier
@@ -1353,19 +1368,9 @@ impl CheckpointStore for PostgresCheckpointStore {
     /// Returns [`PostgresCheckpointError::DatabaseError`] if the statement
     /// fails.
     async fn save(&self, name: &str, position: StreamPosition) -> Result<(), Self::Error> {
-        let position_uuid: Uuid = position.into_inner();
-        let _ = query(
-            "INSERT INTO eventcore_subscription_versions (subscription_name, last_position, updated_at)
-             VALUES ($1, $2, NOW())
-             ON CONFLICT (subscription_name) DO UPDATE SET last_position = $2, updated_at = NOW()",
-        )
-        .bind(name)
-        .bind(position_uuid)
-        .execute(&self.pool)
-        .await
-        .map_err(PostgresCheckpointError::DatabaseError)?;
-
-        Ok(())
+        save_checkpoint(&self.pool, name, position)
+            .await
+            .map_err(PostgresCheckpointError::DatabaseError)
     }
 }
 
@@ -1376,16 +1381,17 @@ impl CheckpointStore for PostgresCheckpointStore {
 /// Error returned by the PostgreSQL [`ProjectorCoordinator`] implementations
 /// and by the constructors of [`PostgresProjectorCoordinator`].
 ///
-/// `eventcore::run_projection` reports both variants as
-/// `ProjectionError::LeadershipError`, so through it a busy lock and a failed
-/// lock request cannot be told apart ([#94](https://github.com/jwilger/eventcore/issues/94)).
+/// On acquisition `eventcore::run_projection` reports a busy lock as
+/// `ProjectionError::LeadershipBusy` and other failures as `CoordinationFailed`.
+/// A failed session check ends the run with `LeadershipLost`.
+/// On release the runner logs a warning and preserves the run result.
 #[derive(Debug, Error)]
 pub enum CoordinationError {
     /// Another database session holds the advisory lock for
     /// `subscription_name`, so that projector is already running somewhere.
     ///
     /// This is the normal result on a standby instance. Try again later; the
-    /// lock frees when the leader's guard is dropped or its session ends.
+    /// lock frees when PostgreSQL unlocks it or ends the owning session.
     #[error(
         "leadership not acquired for subscription '{subscription_name}': another instance holds the lock"
     )]
@@ -1394,14 +1400,14 @@ pub enum CoordinationError {
         subscription_name: String,
     },
 
-    /// The lock could not be requested.
+    /// A database operation failed during setup, acquisition, a check or release.
     ///
     /// [`PostgresProjectorCoordinator::new`] or `with_config` could not open
     /// its pool, no connection became free within the pool's acquire timeout,
-    /// or the lock query failed. Read the source error; an exhausted pool
+    /// or locking, unlocking or closing the session failed. Read the source error; an exhausted pool
     /// means it is too small for the projectors the process runs.
     #[error("database operation failed: {0}")]
-    DatabaseError(#[source] sqlx::Error),
+    DatabaseError(#[source] Error),
 }
 
 /// Proof of leadership for one projector name, returned by the PostgreSQL
@@ -1412,23 +1418,17 @@ pub enum CoordinationError {
 /// that took it or when that session ends. The connection stays out of the
 /// pool for as long as the guard lives.
 ///
-/// Dropping the guard unlocks on that connection and returns it to the pool.
-/// How promptly depends on the Tokio runtime:
-///
-/// - On a multi-threaded runtime the unlock completes before `drop` returns.
-/// - On a current-thread runtime the unlock is only spawned as a task, so an
-///   immediate `try_acquire` for the same name can still find the lock held,
-///   and a task that never runs leaves it held until the connection closes.
-/// - Outside any Tokio runtime, `drop` panics.
-///
-/// The last two are tracked as [#91](https://github.com/jwilger/eventcore/issues/91). If the process dies, PostgreSQL
-/// releases the lock when it ends the dead session, which after a network
-/// partition depends on the server's TCP keepalive settings.
+/// Await [`release`](Self::release) for a confirmed handoff. `run_projection`
+/// does so before returning. Dropping the guard instead discards its session,
+/// even outside Tokio. PostgreSQL then releases the lock when it detects the
+/// disconnect, which can take time after a network partition. Returning a
+/// locked session to the pool would **not** release its lock.
 pub struct CoordinationGuard {
     lock_key: i64,
-    /// The actual connection that holds the advisory lock.
-    /// Must be Option so we can take ownership in Drop.
+    checkpoint_owner: Option<Arc<()>>,
+    subscription_name: String,
     connection: Option<sqlx::pool::PoolConnection<Postgres>>,
+    runtime: tokio::runtime::Handle,
 }
 
 impl std::fmt::Debug for CoordinationGuard {
@@ -1439,57 +1439,58 @@ impl std::fmt::Debug for CoordinationGuard {
     }
 }
 
+impl CoordinationGuard {
+    fn session(&mut self) -> &mut PgConnection {
+        // Only consuming release and Drop can take the connection.
+        self.connection
+            .as_deref_mut()
+            .expect("live guard owns its session")
+    }
+
+    /// Unlocks on the owning session, then closes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoordinationError::DatabaseError`] if PostgreSQL cannot
+    /// confirm the unlock or the connection fails to close.
+    pub async fn release(mut self) -> Result<(), CoordinationError> {
+        let Some(connection) = self.connection.as_mut() else {
+            return Ok(());
+        };
+        let unlocked: bool = query_scalar("SELECT pg_advisory_unlock($1)")
+            .bind(self.lock_key)
+            .fetch_one(&mut **connection)
+            .await
+            .map_err(CoordinationError::DatabaseError)?;
+        if !unlocked {
+            return Err(CoordinationError::DatabaseError(Error::Protocol(
+                "session no longer held the projector lock".into(),
+            )));
+        }
+        if let Some(connection) = self.detach() {
+            connection
+                .close()
+                .await
+                .map_err(CoordinationError::DatabaseError)?;
+        }
+        Ok(())
+    }
+
+    // SQLx can spawn pool maintenance when even an emptied PoolConnection
+    // drops (min_connections > 0). Dispose of the wrapper under its runtime
+    // before awaiting close: cancellation may drop that future anywhere.
+    fn detach(&mut self) -> Option<PgConnection> {
+        let _context = self.runtime.enter();
+        self.connection
+            .take()
+            .map(sqlx::pool::PoolConnection::detach)
+    }
+}
+
 impl Drop for CoordinationGuard {
     fn drop(&mut self) {
-        // Take ownership of the connection - we need the same connection that acquired the lock
-        if let Some(mut connection) = self.connection.take() {
-            let lock_key = self.lock_key;
-
-            // Check runtime flavor to determine the appropriate unlock strategy.
-            // block_in_place panics on single-threaded runtimes, so we must check first.
-            let handle = tokio::runtime::Handle::current();
-            let is_multi_thread =
-                handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread;
-
-            if is_multi_thread {
-                // Multi-threaded runtime: use block_in_place for synchronous unlock
-                tokio::task::block_in_place(|| {
-                    handle.block_on(async {
-                        // Unlock on the SAME connection that acquired the lock
-                        if let Err(e) = query("SELECT pg_advisory_unlock($1)")
-                            .bind(lock_key)
-                            .execute(&mut *connection)
-                            .await
-                        {
-                            warn!(
-                                lock_key = lock_key,
-                                error = %e,
-                                "failed to release advisory lock on drop"
-                            );
-                        }
-                        // Connection is returned to pool when dropped here
-                    });
-                });
-            } else {
-                // Single-threaded runtime: spawn a task for async unlock.
-                // Note: This task may not execute before process shutdown. In that case,
-                // the advisory lock is released when the PostgreSQL session ends (the
-                // connection closes). See struct-level documentation for details.
-                drop(tokio::spawn(async move {
-                    if let Err(e) = query("SELECT pg_advisory_unlock($1)")
-                        .bind(lock_key)
-                        .execute(&mut *connection)
-                        .await
-                    {
-                        warn!(
-                            lock_key = lock_key,
-                            error = %e,
-                            "failed to release advisory lock on drop (async)"
-                        );
-                    }
-                }));
-            }
-        }
+        // An interrupted lock query must never recycle a possibly locked session.
+        drop(self.detach());
     }
 }
 
@@ -1502,9 +1503,16 @@ impl Drop for CoordinationGuard {
 /// clone shares the pool.
 ///
 /// Leadership is exclusive across every process connected to the same database.
-/// The lock key is a 64-bit FNV-1a hash of the projector name, in the
-/// single-`bigint` advisory lock key space; an application that takes advisory
-/// locks of its own in the same database should use the two-integer form, which
+/// The lock key is the transactional runner's 64-bit FNV-1a hash of
+/// `eventcore:transactional-projection:` followed by the projector name.
+/// Stop 3.1.0 legacy runners before upgrading: they omit this prefix. Locks
+/// are shared with transactional runs and resets on the same destination
+/// database, not their progress. The legacy runner with [`PostgresEventStore`]
+/// checks the owning session after each read, checkpoint operation or sleep,
+/// and writes checkpoints on that session. A disconnect stops the run when
+/// detected but cannot undo or prevent a concurrent application effect.
+/// Keys use the single-`bigint` advisory lock
+/// space; an application taking its own locks should use the two-integer form, which
 /// cannot collide with it.
 #[derive(Debug, Clone)]
 pub struct PostgresProjectorCoordinator {
@@ -1559,7 +1567,7 @@ impl PostgresProjectorCoordinator {
     }
 }
 
-/// Compute a stable FNV-1a hash of the subscription name to derive an advisory lock key.
+/// Preserve the original transactional runner's namespace and key on upgrade.
 ///
 /// This uses the FNV-1a algorithm (64-bit) which produces deterministic output
 /// across Rust versions, unlike `DefaultHasher` which is explicitly not stable.
@@ -1568,8 +1576,11 @@ fn advisory_lock_key(subscription_name: &str) -> i64 {
     const FNV_PRIME: u64 = 0x00000100000001B3;
 
     let mut hash = FNV_OFFSET_BASIS;
-    for byte in subscription_name.as_bytes() {
-        hash ^= *byte as u64;
+    for byte in b"eventcore:transactional-projection:"
+        .iter()
+        .chain(subscription_name.as_bytes())
+    {
+        hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(FNV_PRIME);
     }
     hash as i64
@@ -1580,33 +1591,35 @@ fn advisory_lock_key(subscription_name: &str) -> i64 {
 async fn try_acquire_advisory_lock(
     pool: &Pool<Postgres>,
     subscription_name: &str,
+    checkpoint_owner: Option<Arc<()>>,
 ) -> Result<CoordinationGuard, CoordinationError> {
     let lock_key = advisory_lock_key(subscription_name);
 
     // Acquire a dedicated connection from the pool.
     // This connection MUST be kept for the lifetime of the guard because
     // PostgreSQL advisory locks are session-scoped.
-    let mut connection = pool
+    let connection = pool
         .acquire()
         .await
         .map_err(CoordinationError::DatabaseError)?;
-
-    // Attempt to acquire advisory lock (non-blocking) on this specific connection
-    let row = query("SELECT pg_try_advisory_lock($1)")
+    // Protect the session before submitting the query: cancellation can
+    // happen after PostgreSQL grants the lock but before we see its answer.
+    let mut guard = CoordinationGuard {
+        lock_key,
+        subscription_name: subscription_name.to_owned(),
+        checkpoint_owner,
+        connection: Some(connection),
+        runtime: tokio::runtime::Handle::current(),
+    };
+    let acquired: bool = query_scalar("SELECT pg_try_advisory_lock($1)")
         .bind(lock_key)
-        .fetch_one(&mut *connection)
+        .fetch_one(guard.session())
         .await
         .map_err(CoordinationError::DatabaseError)?;
 
-    let acquired: bool = row.get(0);
-
     if acquired {
-        Ok(CoordinationGuard {
-            lock_key,
-            connection: Some(connection),
-        })
+        Ok(guard)
     } else {
-        // Lock not acquired - connection will be returned to pool here
         Err(CoordinationError::LeadershipNotAcquired {
             subscription_name: subscription_name.to_string(),
         })
@@ -1617,6 +1630,33 @@ async fn try_acquire_advisory_lock(
 impl ProjectorCoordinator for PostgresProjectorCoordinator {
     type Error = CoordinationError;
     type Guard = CoordinationGuard;
+
+    fn is_contention(error: &Self::Error) -> bool {
+        matches!(error, CoordinationError::LeadershipNotAcquired { .. })
+    }
+
+    async fn check_leadership(&self, guard: &mut Self::Guard) -> Result<(), Self::Error> {
+        guard
+            .session()
+            .ping()
+            .await
+            .map_err(CoordinationError::DatabaseError)
+    }
+
+    /// A standalone lock has no associated checkpoint store. Refuse the write
+    /// rather than authorize a fallback to a different, unfenced connection.
+    /// Use [`PostgresEventStore`] for the combined projection backend.
+    async fn save_checkpoint_on_session(
+        &self,
+        _guard: &mut Self::Guard,
+        _name: &str,
+        _position: StreamPosition,
+    ) -> Option<Result<(), Self::Error>> {
+        Some(Err(CoordinationError::DatabaseError(Error::Protocol(
+            "standalone projector lock cannot authorize checkpoint writes; use PostgresEventStore"
+                .into(),
+        ))))
+    }
 
     /// Takes leadership for `subscription_name` if no session holds it.
     ///
@@ -1632,7 +1672,11 @@ impl ProjectorCoordinator for PostgresProjectorCoordinator {
     /// [`CoordinationError::DatabaseError`] if no connection could be acquired
     /// or the query failed.
     async fn try_acquire(&self, subscription_name: &str) -> Result<Self::Guard, Self::Error> {
-        try_acquire_advisory_lock(&self.pool, subscription_name).await
+        try_acquire_advisory_lock(&self.pool, subscription_name, None).await
+    }
+
+    async fn release(&self, guard: Self::Guard) -> Result<(), Self::Error> {
+        guard.release().await
     }
 }
 
@@ -1646,6 +1690,45 @@ impl ProjectorCoordinator for PostgresEventStore {
     type Error = CoordinationError;
     type Guard = CoordinationGuard;
 
+    fn is_contention(error: &Self::Error) -> bool {
+        PostgresProjectorCoordinator::is_contention(error)
+    }
+
+    async fn check_leadership(&self, guard: &mut Self::Guard) -> Result<(), Self::Error> {
+        guard
+            .session()
+            .ping()
+            .await
+            .map_err(CoordinationError::DatabaseError)
+    }
+
+    /// Writes on the lock-owning session, never a replacement connection:
+    /// a successor may already own the lock. Rejects guards acquired for
+    /// another name, from a standalone coordinator or from a different store.
+    /// Clones of this store share the same identity.
+    async fn save_checkpoint_on_session(
+        &self,
+        guard: &mut Self::Guard,
+        name: &str,
+        position: StreamPosition,
+    ) -> Option<Result<(), Self::Error>> {
+        if guard.subscription_name != name
+            || guard
+                .checkpoint_owner
+                .as_ref()
+                .is_none_or(|owner| !Arc::ptr_eq(owner, &self.checkpoint_owner))
+        {
+            return Some(Err(CoordinationError::DatabaseError(Error::Protocol(
+                "checkpoint store or name does not match projector lock".into(),
+            ))));
+        }
+        Some(
+            save_checkpoint(guard.session(), name, position)
+                .await
+                .map_err(CoordinationError::DatabaseError),
+        )
+    }
+
     /// Takes leadership for `subscription_name` if no session holds it.
     ///
     /// Behaves as
@@ -1658,7 +1741,16 @@ impl ProjectorCoordinator for PostgresEventStore {
     /// the lock, and [`CoordinationError::DatabaseError`] if no connection
     /// could be acquired or the query failed.
     async fn try_acquire(&self, subscription_name: &str) -> Result<Self::Guard, Self::Error> {
-        try_acquire_advisory_lock(&self.pool, subscription_name).await
+        try_acquire_advisory_lock(
+            &self.pool,
+            subscription_name,
+            Some(self.checkpoint_owner.clone()),
+        )
+        .await
+    }
+
+    async fn release(&self, guard: Self::Guard) -> Result<(), Self::Error> {
+        guard.release().await
     }
 }
 

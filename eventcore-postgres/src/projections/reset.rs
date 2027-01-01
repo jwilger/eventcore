@@ -24,6 +24,9 @@ use super::{
 /// the new ones. Between the two calls nothing holds leadership, so make sure
 /// no instance with the old configuration can start in that gap.
 ///
+/// A rejected reset waits for lock release after a confirmed rollback. If
+/// cleanup fails, it logs a warning and returns the original reset error.
+///
 /// To reset and replay under one leadership grant, use
 /// [`reset_and_replay_transactional_projection`].
 ///
@@ -31,10 +34,10 @@ use super::{
 ///
 /// Returns a [`ProjectionResetError`]: `Busy` while another runner or reset
 /// holds the name, a mismatch variant when an identifier differs from the
-/// stored one, `Callback` when `reset` fails, and `LeadershipLost`, `Progress`
-/// or `CommitIndeterminate` for database failures. Only the last and a
-/// `LeadershipLost` raised while releasing the lock can leave the reset
-/// committed.
+/// stored one, `Callback` when `reset` fails, and `LeadershipLost`, `Progress`,
+/// `CommitRejected` or `CommitIndeterminate` for database failures. Inspect
+/// durable state after `CommitIndeterminate` or a `LeadershipLost` during
+/// final release: the reset may already have committed.
 ///
 /// # Examples
 ///
@@ -95,7 +98,7 @@ where
         if let Err(error) =
             reset_with_leader(reset, projector_name, source_id, selection_id, &mut leader).await
         {
-            drop(leader);
+            release_after_reset_error(leader, projector_name, &error).await;
             return Err(error);
         }
         leader.release().await.map_err(map_leadership_error)
@@ -112,7 +115,10 @@ where
 /// reuses the same leadership lock, so no other runner can project into the
 /// half-empty tables. `config` decides how the replay ends: in batch mode the
 /// call returns when it has caught up, and in continuous mode it keeps running
-/// as the live projector until cancelled.
+/// as the live projector until cancelled. Cancellation observed before starting
+/// the reset leaves the model untouched. Once started, the reset can commit
+/// even if shutdown arrives, leaving the model empty or partly rebuilt. Resume
+/// with `run_transactional_projection` rather than resetting again.
 ///
 /// Stop the live projector first; while it holds the name the call fails with
 /// `Reset(Busy)`. Readers see the read model fill up during the replay, and
@@ -184,6 +190,13 @@ where
             .await
             .map_err(map_leadership_error)
             .map_err(ProjectionResetAndReplayError::Reset)?;
+        if config.is_cancelled() {
+            leader.release_best_effort(&projector_name).await;
+            return Ok(ProjectionRunOutcome::Cancelled {
+                processed: 0,
+                skipped: 0,
+            });
+        }
         if let Err(error) = reset_with_leader(
             reset,
             &projector_name,
@@ -193,13 +206,29 @@ where
         )
         .await
         {
-            drop(leader);
+            release_after_reset_error(leader, &projector_name, &error).await;
             return Err(ProjectionResetAndReplayError::Reset(error));
         }
 
         run_transactional_projection_with_leader(projector, source, config, leader)
             .await
             .map_err(ProjectionResetAndReplayError::Replay)
+    }
+}
+
+// A failed rollback or lost commit acknowledgement leaves the session in
+// doubt. Only issue an explicit unlock after a confirmed rollback.
+async fn release_after_reset_error(
+    leader: ProjectionLeader,
+    projector_name: &ProjectorName,
+    error: &ProjectionResetError,
+) {
+    if !matches!(
+        error,
+        ProjectionResetError::LeadershipLost { .. }
+            | ProjectionResetError::CommitIndeterminate { .. }
+    ) {
+        leader.release_best_effort(projector_name).await;
     }
 }
 
@@ -254,12 +283,15 @@ where
     if let Err(error) = ProjectionLeader::delete_progress(&mut transaction, projector_name).await {
         return Err(rollback_preserving_reset_error(transaction, map_progress_error(error)).await);
     }
-    transaction
-        .commit()
-        .await
-        .map_err(|source| ProjectionResetError::CommitIndeterminate {
-            source: Box::new(source),
-        })
+    transaction.commit().await.map_err(|source| {
+        if super::error::commit_rejected(&source) {
+            ProjectionResetError::CommitRejected { source }
+        } else {
+            ProjectionResetError::CommitIndeterminate {
+                source: Box::new(source),
+            }
+        }
+    })
 }
 
 async fn rollback_preserving_reset_error(

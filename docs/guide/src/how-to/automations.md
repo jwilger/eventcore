@@ -20,17 +20,19 @@ or another system; when one command has all the information,
 
 On a durable backend the to-do projector's checkpoint
 [survives a restart](projections-in-production.md#keep-the-read-model-and-the-checkpoint-together),
-and a to-do list in process memory does not. After the restart the
-projection resumes from the checkpoint, so the events that would refill the
-list are never delivered again:
+and a to-do list in process memory does not. By default the projection
+resumes from the checkpoint after a restart, skipping the events that would
+refill the list:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_howto/automations.rs:lost_todo}}
 ```
 
 The copy stays on the shelf unreserved until someone notices.
-`run_projection` has no operation that moves a checkpoint back ([#74]), so
-the list has to last as long as the checkpoint does. Here it is two tables:
+If you keep the list in memory, [rebuild it](projections-in-production.md#rebuild-in-place)
+with `from_beginning()` on every restart. Wait for replay to finish before
+acting: a later event may already have removed a task. Here we avoid that
+startup cost by keeping the list in two durable tables:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_howto/automations.rs:todo_table}}
@@ -41,18 +43,17 @@ same when an event is
 [delivered twice](projections-in-production.md#make-apply-idempotent). An
 item leaves the list only when a projected event says the work is done.
 
-The list has a SQLite file of its own. A second connection to the event
-store's file would compete with the store's appends for SQLite's write lock,
-and the store reports a lost lock as a `StoreFailure` ([#88]; see
-[Run on SQLite](sqlite.md#concurrency-one-process-one-store-value)). On
-PostgreSQL, put the tables in the event store's database and feed them with
+The list has a SQLite file of its own so its updates do not compete with
+appends for the [event file's write lock](sqlite.md#how-writers-share-a-file).
+On PostgreSQL, put the tables in the event store's database and feed them with
 the [transactional runner](postgres-transactional-projections.md):
 `run_projection` can miss an event there
 ([the ordering caveat](../concepts/projections.md#ordering-and-the-postgresql-caveat)),
 and for an automation a missed event is work that is never done.
 
-The projector retries every failure, because `apply` can fail only when the
-to-do database does, and that says nothing about the event:
+The projector requests a retry for every `apply` failure, because `apply`
+can fail only when the to-do database does, and that says nothing about the
+event:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_howto/automations.rs:todo_projector}}
@@ -75,8 +76,9 @@ that observes, and a loop that reads the list and acts.
 `run_reservations` returns when either half fails. Spawn it on a task and
 supervise it as you would
 [a projection](projections-in-production.md#supervise-the-task): log what it
-returns and start it again after a delay. In the worst case an event waits
-one sleep of the projection and then `pause` before its command is issued.
+returns and start it again after a delay. Even without a backlog, an event
+can wait for the projection's [next poll](projections-in-production.md#choose-the-polling-intervals)
+(up to a second when idle by default) and then `pause` before its command is issued.
 
 A `ConcurrencyError` from `execute` means the copy's stream was busy; the
 copy is still listed and the next pass tries again. Any other error ends the
@@ -108,33 +110,29 @@ longer on the shelf, and records nothing.
 [Test for conflicts and failures](testing-failures.md#test-an-automations-crash-windows)
 shows a test for each gap.
 
-Recording nothing has a cost on durable backends. An append with no events is
-not version-checked by the SQLite, PostgreSQL or file store, a known defect
-([#58]; see
-[Commands that emit nothing](../concepts/command-execution.md#commands-that-emit-nothing)),
-so "nothing to do" can be decided on a stream that changed after it was
-read, and `execute` does not retry it. This automation loses nothing by
-that. Whatever changed the stream was an event, the projection applies it,
-and if it leaves the copy on the shelf with a hold waiting, the copy is
-listed and a later pass reserves it. The protection would fail if the loop
-treated `Ok` from `execute` as "done" and removed the item itself. Let
-events, and nothing else, take items off the list.
+Even when `ReserveCopy` [emits nothing](../concepts/command-execution.md#commands-that-emit-nothing),
+the store checks the copy's version. If it changed since the read, `execute`
+retries under the same policy as for a write. But the copy can change again
+as soon as the check passes. If the projection lists it for a new hold, a
+loop that treats the earlier `Ok` as "done" could delete that new work.
+Let events, and nothing else, take items off the list.
 
 ## Run more than one instance
 
 The observing half is covered by projector
-[leadership](../concepts/projections.md#leadership): a second instance's
-`run_projection` returns `ProjectionError::LeadershipError`, and because
-`run_reservations` ends when either half ends, that instance stops acting
-too. Wrap the call in the same
-[standby loop](projections-in-production.md#run-more-than-one-instance) you
-use for projections and one instance takes over when another stops.
+[leadership](../concepts/projections.md#leadership): when another instance
+holds the lock, `run_projection` returns `ProjectionError::LeadershipBusy`.
+Because `run_reservations` ends when either half ends, the instance that
+failed to acquire the lock stops acting too. Retry only `LeadershipBusy` in the
+[standby loop](projections-in-production.md#run-more-than-one-instance).
+Report `CoordinationFailed` and `LeadershipLost` to the supervisor.
 
 The acting half has no coordination of its own. Nothing in EventCore stops
 two processes from reading one to-do table and issuing the same commands, and
 tying the loop to the projection narrows that without closing it: a standby
-can finish a pass before its projection is turned away, and SQLite leadership
-does not reach across processes ([#68]). Two loops acting at once are safe
+can finish a pass before its projection is turned away. On SQLite the
+[file lock](sqlite.md#projector-leadership) covers only the projector,
+not the acting loop. Two loops acting at once are safe
 here only because `ReserveCopy` is safe to repeat; the cost is duplicate reads
 and version conflicts. If an item's work must not overlap, as with a call to
 another system, add your own exclusion, such as a row lock or a lease column
@@ -182,24 +180,17 @@ never as the delivery itself.
 
 ## See that it is stuck
 
-An automation that has stopped produces no errors; work stops being done.
-The value `run_reservations` returns is the only report of a failed half, so
-log it where you supervise the task.
+Watch the result of `run_reservations` where you supervise the task. The
+projection logs terminal `apply` and decode failures, but either half can
+stop the automation.
 [Projection lag](observability.md#measure-projection-lag) for the to-do
 projector shows an observing half that is running and behind. The age of the
 oldest item on the list shows an acting half that is failing or an item that
 can never be completed: store the time an item was first listed in its row
 and alert when the oldest exceeds what the business tolerates.
 
-None of these sees an event the projector was never given. A reader drops a
-stored event it cannot deserialize before the projector is called ([#66]), so
-the item is never listed. The count comparison in
-[Rebuild a read model](projections-in-production.md#rebuild-a-read-model)
-detects that, and [Evolve event schemas](schema-evolution.md) explains how to
-avoid it.
-
-[#58]: https://github.com/jwilger/eventcore/issues/58
-[#66]: https://github.com/jwilger/eventcore/issues/66
-[#68]: https://github.com/jwilger/eventcore/issues/68
-[#74]: https://github.com/jwilger/eventcore/issues/74
-[#88]: https://github.com/jwilger/eventcore/issues/88
+Keep the default fatal decode policy for a to-do list. If the projector
+cannot decode a return, skipping it could leave a reservation unmade even
+when lag reads zero. Instead, [fix the decoder](schema-evolution.md) and
+restart: the checkpoint still precedes the return. If an older reader
+already passed it, [rebuild the list](projections-in-production.md#rebuild-a-read-model).

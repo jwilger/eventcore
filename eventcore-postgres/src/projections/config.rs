@@ -45,7 +45,8 @@ pub trait ProjectionRetrySleeper: std::fmt::Debug + Send + Sync {
     /// Returns a future that completes when the runner may retry.
     ///
     /// `duration` is the delay the retry policy asks for. The runner holds no
-    /// transaction while it awaits the future.
+    /// transaction while it awaits the future. A continuous run drops the
+    /// future if shutdown arrives during the delay.
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
@@ -88,6 +89,7 @@ impl ProjectionPollSleeper for TokioProjectionPollSleeper {
 /// How often and how fast the transactional runner retries an event.
 ///
 /// The policy applies only when [`PostgresProjector::on_error`](crate::projections::PostgresProjector::on_error)
+/// or [`on_commit_error`](crate::projections::PostgresProjector::on_commit_error)
 /// answers [`Retry`](crate::projections::ProjectionFailureDecision::Retry); it never causes a
 /// retry by itself. The default policy inside [`PostgresProjectionConfig`]
 /// allows zero retries, so with it the first `Retry` ends the run with
@@ -195,10 +197,9 @@ pub enum PostgresProjectionMode {
     /// After each catch-up, wait for the poll interval, capture a new
     /// high-water mark and repeat, until the token is cancelled.
     ///
-    /// The runner looks at the token only while it waits between catch-up
-    /// cycles. Cancelling it does not interrupt an `apply`, a retry delay, a
-    /// commit or an after-commit action, and a runner with a backlog keeps
-    /// working through it first ([#87](https://github.com/jwilger/eventcore/issues/87)).
+    /// Cancellation interrupts poll and retry delays. The runner checks for
+    /// shutdown between pages and events, never interrupting an in-flight
+    /// query, `apply`, commit or after-commit action.
     Continuous(CancellationToken),
 }
 
@@ -317,12 +318,16 @@ impl PostgresProjectionConfig {
     ///
     /// Keep a clone of the token and cancel it to stop the run, which then
     /// returns [`ProjectionRunOutcome::Cancelled`](crate::projections::ProjectionRunOutcome::Cancelled).
-    /// The token is checked only while the runner waits between catch-up
-    /// cycles, so a runner with a backlog finishes it first
-    /// ([#87](https://github.com/jwilger/eventcore/issues/87)). The default is batch mode.
+    /// The runner checks the token between pages and events and while waiting
+    /// to poll or retry. It finishes the current transaction and any after-commit
+    /// action before stopping. The default is batch mode.
     pub fn continuous(mut self, cancellation: CancellationToken) -> Self {
         self.mode = PostgresProjectionMode::Continuous(cancellation);
         self
+    }
+
+    pub(super) fn is_cancelled(&self) -> bool {
+        matches!(&self.mode, PostgresProjectionMode::Continuous(token) if token.is_cancelled())
     }
 
     /// Sets how many events the runner reads from the source per page.

@@ -2,7 +2,7 @@
 
 use eventcore::{
     Command, CommandError, CommandLogic, CommandStreams, NewEvents, RetryPolicy,
-    StreamDeclarations, StreamId, execute, require,
+    StreamDeclarations, StreamDeclarationsError, StreamId, execute, require,
 };
 use eventcore_memory::InMemoryEventStore;
 
@@ -141,10 +141,10 @@ pub(crate) struct AcquireCopies {
 }
 
 impl AcquireCopies {
-    /// Returns `None` if `copies` is empty or names the same copy twice.
-    pub(crate) fn new(copies: Vec<StreamId>, title: &str) -> Option<Self> {
-        Some(Self {
-            copies: StreamDeclarations::try_from_streams(copies).ok()?,
+    /// Rejects an empty list or duplicate copy IDs before execution.
+    pub(crate) fn new(copies: Vec<StreamId>, title: &str) -> Result<Self, StreamDeclarationsError> {
+        Ok(Self {
+            copies: StreamDeclarations::try_from_streams(copies)?,
             title: title.to_string(),
         })
     }
@@ -212,6 +212,12 @@ async fn a_hand_written_declaration_covers_a_variable_number_of_streams() {
     assert_eq!(error.to_string(), "this copy is already in the library");
 
     // And a duplicate or empty list cannot become a command
-    assert!(AcquireCopies::new(vec![copy_stream("9"), copy_stream("9")], "Ulysses").is_none());
-    assert!(AcquireCopies::new(Vec::new(), "Ulysses").is_none());
+    assert!(matches!(
+        AcquireCopies::new(vec![copy_stream("9"), copy_stream("9")], "Ulysses"),
+        Err(StreamDeclarationsError::DuplicateStream { .. })
+    ));
+    assert!(matches!(
+        AcquireCopies::new(Vec::new(), "Ulysses"),
+        Err(StreamDeclarationsError::Empty)
+    ));
 }

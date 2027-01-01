@@ -4,7 +4,7 @@
 //! for commands, and `EventReader`, `CheckpointStore` and
 //! `ProjectorCoordinator` for projections. This module holds one test function
 //! for each behavior EventCore relies on, and [`backend_contract_tests!`],
-//! which turns all of them into `#[tokio::test]` functions for one backend.
+//! which turns the required checks into `#[tokio::test]` functions for one backend.
 //! The shipped in-memory, SQLite, PostgreSQL and file backends run the same
 //! suite.
 //!
@@ -14,21 +14,21 @@
 //! the generated module and three factories:
 //!
 //! ```
+//! use eventcore_memory::InMemoryEventStore;
 //! use eventcore_testing::backend_contract_tests;
 //!
 //! backend_contract_tests! {
 //!     suite = in_memory,
-//!     make_store = eventcore_memory::InMemoryEventStore::new,
-//!     make_checkpoint_store = eventcore_memory::InMemoryEventStore::new,
-//!     make_coordinator = eventcore_memory::InMemoryEventStore::new,
+//!     make_store = InMemoryEventStore::new,
+//!     make_checkpoint_store = InMemoryEventStore::new,
+//!     make_coordinator = InMemoryEventStore::new,
 //! }
 //! # fn main() {}
 //! ```
 //!
-//! Write each factory as a full path, or one that starts with `crate::`. The
-//! macro compiles the expression inside the module it generates, where a `use`
-//! from the test file is not in scope
-//! ([#135](https://github.com/jwilger/eventcore/issues/135)).
+//! Factory expressions can name functions and imports in the enclosing module.
+//! If your store uses the default snapshot methods, add `snapshots = disabled`
+//! after `make_coordinator`. The default is `snapshots = persistent`.
 //!
 //! Every function takes a factory instead of a store and calls it to get a
 //! store of its own. The `EventReader` tests read with an unfiltered or
@@ -59,34 +59,33 @@
 //!
 //! | Trait | Behavior checked |
 //! | --- | --- |
-//! | `EventStore` | A stream reads back what was appended, and only that stream's events. An unknown stream reads as empty. An append with a stale expected version on any registered stream, including one that receives no event, fails with `VersionConflict` and writes nothing to any stream. Stored JSON that does not decode into the requested type is an error and not an empty stream. `read_stream_after` leaves out the events up to the given version. A snapshot round-trips, a missing one loads as `None`, and an older snapshot does not replace a newer one. |
-//! | `EventReader` | Events of all streams come back in the order they were appended. `after_position` is exclusive. The limit is honored. Prefix filters match from the start of the stream ID. Glob patterns support `*`, `?` and character classes and are applied before the limit. |
+//! | `EventStore` | A stream reads back what was appended, and only that stream's events. An unknown stream reads as empty. An append with a stale expected version on any registered stream, including one that receives no event, fails with `VersionConflict` and writes nothing to any stream. Stored JSON that does not decode into the requested type is an error and not an empty stream. `read_stream_after` leaves out the events up to the given version. A missing snapshot loads as `None`. Persistent snapshots round-trip without regression; disabled snapshots still load as `None` after saving. |
+//! | `EventReader` | `read_events` fails rather than omitting a selected row it cannot decode. Events of all streams come back in the order they were appended. `after_position` is exclusive. Current and previous names share a page limit unless an explicit name overrides them. Prefixes match literally and case-sensitively at the start of the stream ID. Glob patterns support `*`, `?` and character classes and are applied before the limit. |
 //! | `CheckpointStore` | A saved position loads back, a later save replaces it, an unknown name loads as `None`, and names are independent. |
 //! | `ProjectorCoordinator` | Leadership of a name is granted once, refused without waiting while held, independent between names, and available again after the guard is dropped. |
 //!
+//! [`test_concurrent_single_stream_appends`] and
+//! [`test_concurrent_multi_stream_appends`] release several writers together
+//! at a barrier, first on an empty stream and then at successive versions.
+//! In each round exactly one append must succeed. Every loser must report the
+//! shared stream and the correct expected and actual versions. Only the
+//! winner's events may appear, including on the writers' private streams.
+//!
 //! # What passing does not establish
 //!
-//! No test runs two appends at the same time
-//! ([#108](https://github.com/jwilger/eventcore/issues/108)).
-//! [`test_concurrent_version_conflicts`] appends twice in sequence, the second
-//! time with a stale version. A store that reads the current version and then
-//! writes without holding a lock or relying on a constraint passes every test
-//! here and loses events under load. Write a test that races several appends
-//! to one stream, through separate connections for a database, and assert that
-//! exactly one succeeds, the others get `VersionConflict` and not
-//! `StoreFailure`, and the stream ends with one event.
+//! The macro checks page-level failures. For readers that support per-row
+//! decisions, also run [`test_positioned_decode_failure`] separately.
+//!
+//! The races share one store instance. Repeated rounds sample different
+//! schedules, but cannot prove atomicity under every interleaving. If your
+//! backend supports separate handles to the same storage, also race appends
+//! through independently opened handles.
 //!
 //! The suite also does not restart the store, use a second process, interrupt
-//! an append, append with no events, attempt to modify a stored event, or
+//! an append, attempt to modify a stored event, or
 //! check that a position assigned later compares greater when appends overlap.
 //! Durability, crash recovery and leadership across processes need tests of
 //! the backend's own.
-//!
-//! A store that keeps the default snapshot methods of `EventStore`, which the
-//! trait permits, fails
-//! [`test_command_state_snapshot_round_trip_and_monotonic`]
-//! ([#77](https://github.com/jwilger/eventcore/issues/77)). The macro cannot
-//! leave a test out, so such a backend calls the other functions one by one.
 //!
 //! [Write an event store backend](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/custom-backend.md)
 //! explains each obligation and shows a racing test.
@@ -102,6 +101,10 @@ use eventcore_types::{
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+mod concurrent;
+
+pub use concurrent::{test_concurrent_multi_stream_appends, test_concurrent_single_stream_appends};
 
 /// The reason a contract test failed.
 ///
@@ -261,16 +264,43 @@ where
     Ok(())
 }
 
+/// Checks that saving succeeds but loading the same ID still returns `None`.
+/// Use this for stores that rely on full replay rather than snapshot storage.
+pub async fn test_command_state_snapshot_disabled<F, S>(make_store: F) -> ContractTestResult
+where
+    F: Fn() -> S + Send + Sync + Clone + 'static,
+    S: EventStore + Send + Sync + 'static,
+{
+    const SCENARIO: &str = "command_state_snapshot_disabled";
+    let store = make_store();
+    let id = contract_snapshot_id(SCENARIO)?;
+    let (snapshot, _) = seed_snapshot_history(&store, SCENARIO).await?;
+    store
+        .save_command_state_snapshot(id.clone(), snapshot)
+        .await
+        .map_err(|error| ContractTestFailure::store_error(SCENARIO, "save_snapshot", error))?;
+    let loaded = store
+        .load_command_state_snapshot(id)
+        .await
+        .map_err(|error| ContractTestFailure::store_error(SCENARIO, "load_snapshot", error))?;
+    if loaded.is_some() {
+        return Err(ContractTestFailure::assertion(
+            SCENARIO,
+            "store declared snapshots disabled but returned a saved snapshot",
+        ));
+    }
+    Ok(())
+}
+
 /// Checks that a saved command-state snapshot loads back intact and is not
 /// replaced by an older one.
 ///
-/// The test saves a snapshot, then saves under the same ID a second snapshot
-/// whose stream versions are all lower, and loads. The store must return the
-/// first snapshot's state, stream versions and replay checkpoints.
+/// The test populates two streams, saves a snapshot covering both, then saves
+/// under the same ID a second snapshot whose stream versions are all lower.
+/// On load the store must return the first snapshot's state, stream versions
+/// and replay checkpoints.
 ///
-/// A store that keeps the trait's default snapshot methods saves nothing and
-/// fails here, although the trait permits the defaults
-/// ([#77](https://github.com/jwilger/eventcore/issues/77)).
+/// For stores using the trait defaults, run [`test_command_state_snapshot_disabled`] instead.
 pub async fn test_command_state_snapshot_round_trip_and_monotonic<F, S>(
     make_store: F,
 ) -> ContractTestResult
@@ -282,10 +312,7 @@ where
 
     let store = make_store();
     let snapshot_id = contract_snapshot_id(SCENARIO)?;
-    let primary_stream = contract_stream_id(SCENARIO, "primary")?;
-    let secondary_stream = contract_stream_id(SCENARIO, "secondary")?;
-    let newer = contract_snapshot(&primary_stream, &secondary_stream, 4, 9, 200);
-    let stale = contract_snapshot(&primary_stream, &secondary_stream, 3, 8, 100);
+    let (newer, stale) = seed_snapshot_history(&store, SCENARIO).await?;
 
     store
         .save_command_state_snapshot(snapshot_id.clone(), newer.clone())
@@ -314,6 +341,30 @@ where
         ));
     }
     Ok(())
+}
+
+// Backends can bind snapshots to the actual history they cover.
+async fn seed_snapshot_history(
+    store: &impl EventStore,
+    scenario: &'static str,
+) -> Result<(CommandStateSnapshot, CommandStateSnapshot), ContractTestFailure> {
+    let primary = contract_stream_id(scenario, "primary")?;
+    let secondary = contract_stream_id(scenario, "secondary")?;
+    let mut writes = StreamWrites::new();
+    for (stream, count) in [(&primary, 4), (&secondary, 9)] {
+        writes = register_contract_stream(scenario, writes, stream, StreamVersion::new(0))?;
+        for _ in 0..count {
+            writes = append_contract_event(scenario, writes, stream)?;
+        }
+    }
+    let _ = store
+        .append_events(writes)
+        .await
+        .map_err(|error| ContractTestFailure::store_error(scenario, "append_events", error))?;
+    Ok((
+        contract_snapshot(&primary, &secondary, 4, 9, 200),
+        contract_snapshot(&primary, &secondary, 3, 8, 100),
+    ))
 }
 
 /// Checks that `read_stream_after` returns only the events above the given
@@ -461,15 +512,14 @@ where
 /// `VersionConflict`.
 ///
 /// The test appends one event to a stream at expected version 0 and then
-/// appends again, still expecting version 0. Despite the name, the two appends
-/// run one after the other: nothing here exercises the store's behavior when
-/// appends overlap ([#108](https://github.com/jwilger/eventcore/issues/108)).
-pub async fn test_concurrent_version_conflicts<F, S>(make_store: F) -> ContractTestResult
+/// appends again, still expecting version 0. The appends run in sequence;
+/// see [`test_concurrent_single_stream_appends`] for competing writers.
+pub async fn test_stale_expected_version_is_rejected<F, S>(make_store: F) -> ContractTestResult
 where
     F: Fn() -> S + Send + Sync + Clone + 'static,
     S: EventStore + Send + Sync + 'static,
 {
-    const SCENARIO: &str = "concurrent_version_conflicts";
+    const SCENARIO: &str = "stale_expected_version_is_rejected";
 
     let store = make_store();
     let stream_id = contract_stream_id(SCENARIO, "shared")?;
@@ -507,6 +557,67 @@ where
             "expected version conflict but append succeeded",
         )),
     }
+}
+
+/// Former name of [`test_stale_expected_version_is_rejected`]. The two
+/// appends are sequential, not concurrent.
+#[deprecated(note = "use test_stale_expected_version_is_rejected for this sequential check")]
+pub async fn test_concurrent_version_conflicts<F, S>(make_store: F) -> ContractTestResult
+where
+    F: Fn() -> S + Send + Sync + Clone + 'static,
+    S: EventStore + Send + Sync + 'static,
+{
+    test_stale_expected_version_is_rejected(make_store).await
+}
+
+/// Checks that an append with no events validates the whole read set and
+/// leaves every stream at the same version, even when repeated.
+pub async fn test_empty_append_validates_versions<F, S>(make_store: F) -> ContractTestResult
+where
+    F: Fn() -> S,
+    S: EventStore,
+{
+    const SCENARIO: &str = "empty_append_validates_versions";
+    let store = make_store();
+    let changed = contract_stream_id(SCENARIO, "changed")?;
+    let untouched = contract_stream_id(SCENARIO, "untouched")?;
+    let zero = StreamVersion::new(0);
+    let one = StreamVersion::new(1);
+    let read_set = |version| {
+        let writes = register_contract_stream(SCENARIO, StreamWrites::new(), &untouched, zero)?;
+        register_contract_stream(SCENARIO, writes, &changed, version)
+    };
+
+    // Given one stream that advanced while another stayed empty
+    let seed = append_contract_event(SCENARIO, read_set(zero)?, &changed)?;
+    let _ = store
+        .append_events(seed)
+        .await
+        .map_err(|error| ContractTestFailure::store_error(SCENARIO, "seed", error))?;
+
+    // When a stale decision emits nothing, it still conflicts on that stream
+    match store.append_events(read_set(zero)?).await {
+        Err(EventStoreError::VersionConflict {
+            stream_id,
+            expected,
+            actual,
+        }) if (&stream_id, expected, actual) == (&changed, zero, one) => {}
+        _ => {
+            return Err(ContractTestFailure::assertion(
+                SCENARIO,
+                "expected conflict on changed stream at version 1, expected 0",
+            ));
+        }
+    }
+
+    // Then checking a fresh decision succeeds without advancing either stream
+    for _ in 0..2 {
+        let _ = store
+            .append_events(read_set(one)?)
+            .await
+            .map_err(|error| ContractTestFailure::store_error(SCENARIO, "validate", error))?;
+    }
+    Ok(())
 }
 
 /// Checks that a stale expected version on a stream that receives no event
@@ -872,6 +983,107 @@ where
     }
 }
 
+/// Checks that full and suffix reads decode stored JSON, not the original
+/// Rust value or a type selected by the projection routing name.
+///
+/// The writer omits a required field. Its stored events fit [`ContractTestEvent`]
+/// but can no longer be read as the writer's own type.
+pub async fn test_read_stream_decodes_stored_json<F, S>(make_store: F) -> ContractTestResult
+where
+    F: Fn() -> S + Send + Sync + Clone + 'static,
+    S: EventStore + Send + Sync + 'static,
+{
+    const SCENARIO: &str = "read_stream_decodes_stored_json";
+
+    #[derive(Clone, Serialize, Deserialize)]
+    struct Writer {
+        stream_id: StreamId,
+        #[serde(skip_serializing)]
+        required: u32,
+    }
+
+    impl Event for Writer {
+        fn stream_id(&self) -> &StreamId {
+            &self.stream_id
+        }
+        fn event_type_name() -> &'static str {
+            "Writer"
+        }
+    }
+
+    let store = make_store();
+    let id = contract_stream_id(SCENARIO, "json")?;
+    let mut writes =
+        register_contract_stream(SCENARIO, StreamWrites::new(), &id, StreamVersion::new(0))?;
+    for required in [1, 2] {
+        writes = writes
+            .append(Writer {
+                stream_id: id.clone(),
+                required,
+            })
+            .map_err(|error| ContractTestFailure::builder_error(SCENARIO, "append", error))?;
+    }
+    let _ = store
+        .append_events(writes)
+        .await
+        .map_err(|error| ContractTestFailure::store_error(SCENARIO, "append_events", error))?;
+
+    for (skip, expected) in [(0, 2), (1, 1)] {
+        let compatible = if skip == 0 {
+            store.read_stream::<ContractTestEvent>(id.clone()).await
+        } else {
+            store
+                .read_stream_after::<ContractTestEvent>(id.clone(), StreamVersion::new(skip))
+                .await
+        };
+        let events = collect_events(compatible.map_err(|error| {
+            ContractTestFailure::store_error(SCENARIO, "open compatible stream", error)
+        })?)
+        .await
+        .map_err(|error| {
+            ContractTestFailure::store_error(SCENARIO, "decode compatible JSON", error)
+        })?;
+        if events.len() != expected || events.iter().any(|event| event.stream_id() != &id) {
+            return Err(ContractTestFailure::assertion(
+                SCENARIO,
+                format!("expected {expected} compatible events for {id}"),
+            ));
+        }
+
+        let original = if skip == 0 {
+            store.read_stream::<Writer>(id.clone()).await
+        } else {
+            store
+                .read_stream_after::<Writer>(id.clone(), StreamVersion::new(skip))
+                .await
+        };
+        let result = match original {
+            Ok(stream) => collect_events(stream).await,
+            Err(error) => Err(error),
+        };
+        match result {
+            Err(EventStoreError::DeserializationFailed { stream_id, .. }) if stream_id == id => {}
+            Err(other) => {
+                return Err(ContractTestFailure::store_error(
+                    SCENARIO,
+                    "decode incomplete JSON",
+                    other,
+                ));
+            }
+            Ok(events) => {
+                return Err(ContractTestFailure::assertion(
+                    SCENARIO,
+                    format!(
+                        "missing required field went unnoticed: {:?}",
+                        events.first().map(|event| event.required)
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// An event type whose JSON shape differs from [`ContractTestEvent`] by one
 /// required field.
 ///
@@ -903,10 +1115,8 @@ impl Event for MismatchedEvent {
 /// that rebuilt its state from a history with a gap would decide on false
 /// premises.
 ///
-/// The mismatch is detected through the JSON shape. The test does not require
-/// a store to compare stored type names, and a different type whose shape fits
-/// the stored JSON is read without error on the JSON backends
-/// ([#62](https://github.com/jwilger/eventcore/issues/62)).
+/// The mismatch is detected through the JSON shape, not the routing name.
+/// See [`test_read_stream_decodes_stored_json`] for the compatible case.
 pub async fn test_read_stream_errors_on_type_mismatch<F, S>(make_store: F) -> ContractTestResult
 where
     F: Fn() -> S + Send + Sync + Clone + 'static,
@@ -935,7 +1145,7 @@ where
     // stream may succeed; the type mismatch surfaces as a per-event decode
     // failure when the stream is consumed. Either path (an open-time error or
     // an item-level error during collection) is acceptable, but the stream
-    // MUST NOT silently yield events of the wrong type.
+    // must not silently skip an incompatible payload.
     let result = match store.read_stream::<MismatchedEvent>(stream_id).await {
         Ok(stream) => collect_events(stream).await,
         Err(error) => Err(error),
@@ -965,26 +1175,30 @@ where
 }
 
 // NOTE: The old fragmented macros (event_store_contract_tests!, event_reader_contract_tests!)
-// have been removed. Use backend_contract_tests! which runs ALL contract tests.
+// have been removed. Use backend_contract_tests! for the required contracts.
 
 /// Generates the whole backend contract suite as Tokio tests for one backend.
 ///
 /// ```
+/// use eventcore_memory::InMemoryEventStore;
 /// use eventcore_testing::backend_contract_tests;
+///
+/// fn make_store() -> InMemoryEventStore { InMemoryEventStore::new() }
 ///
 /// backend_contract_tests! {
 ///     suite = in_memory,
-///     make_store = eventcore_memory::InMemoryEventStore::new,
-///     make_checkpoint_store = eventcore_memory::InMemoryEventStore::new,
-///     make_coordinator = eventcore_memory::InMemoryEventStore::new,
+///     make_store = make_store,
+///     make_checkpoint_store = || InMemoryEventStore::new(),
+///     make_coordinator = InMemoryEventStore::new,
+///     snapshots = persistent,
 /// }
 /// # fn main() {}
 /// ```
 ///
 /// # Arguments
 ///
-/// The macro has one form. All four arguments are required, in this order,
-/// and a trailing comma is optional.
+/// Give these arguments in order. The first four are required. A trailing
+/// comma is optional.
 ///
 /// | Argument | Accepts | Requirement |
 /// | --- | --- | --- |
@@ -992,6 +1206,7 @@ where
 /// | `make_store` | An expression callable with no arguments | Its result must implement `EventStore` and `EventReader`. |
 /// | `make_checkpoint_store` | An expression callable with no arguments | Its result must implement `CheckpointStore`. |
 /// | `make_coordinator` | An expression callable with no arguments | Its result must implement `ProjectorCoordinator`. |
+/// | `snapshots` | `persistent` (default) or `disabled` | Choose `disabled` if saving succeeds but the store always loads `None`. |
 ///
 /// Each factory expression is a closure or a function path. It must be
 /// `Fn() -> T + Send + Sync + Clone + 'static` and its result
@@ -1000,18 +1215,16 @@ where
 /// factory for a durable backend must return a store on fresh storage every
 /// time; the [module documentation](crate::contract) says why.
 ///
-/// The expression is compiled inside the generated `mod <suite>`, not where
-/// the macro is invoked, so names imported with `use` in the test file do not
-/// resolve in it ([#135](https://github.com/jwilger/eventcore/issues/135)). Write a function
-/// path in full (`my_backend::MyStore::new`) or from the crate root
-/// (`crate::common::make_store`). A closure follows the same rule for every
-/// name in its body.
+/// The generated module imports its parent's items. A factory can name a
+/// neighboring function or an imported type. Explicit `self::` and `super::`
+/// paths still start inside the generated module.
 ///
 /// # What is generated
 ///
-/// The macro expands to `mod <suite>` containing 27 functions marked
-/// `#[tokio::test(flavor = "multi_thread")]`, one for each `test_*` function
-/// in [`contract`](crate::contract). A generated test is named after the
+/// The macro expands to `mod <suite>` containing 34 functions marked
+/// `#[tokio::test(flavor = "multi_thread")]`, one per required contract.
+/// Run [`test_positioned_decode_failure`](crate::contract::test_positioned_decode_failure)
+/// separately for readers that support per-row errors. A generated test is named after the
 /// function it calls, without the `test_` prefix and with `_contract`
 /// appended: `test_basic_read_write` becomes
 /// `<suite>::basic_read_write_contract`. Each one panics with the
@@ -1019,25 +1232,19 @@ where
 /// fails. Later releases may add tests, and a backend that uses the macro then
 /// runs them without a change to its test file.
 ///
-/// There is no way to leave a test out. A backend that cannot pass one, such
-/// as a store without snapshot support
-/// ([#77](https://github.com/jwilger/eventcore/issues/77)), calls the
-/// functions it can pass from tests of its own.
+/// `snapshots = disabled` replaces the round-trip and monotonicity check with
+/// [`test_command_state_snapshot_disabled`](crate::contract::test_command_state_snapshot_disabled).
+/// Both modes check missing snapshots, suffix reads and all other contracts.
 ///
-/// The suite does not run appends concurrently
-/// ([#108](https://github.com/jwilger/eventcore/issues/108)); the
-/// [module documentation](crate::contract) lists what a green run leaves
-/// unproven.
+/// The concurrent append tests share a single `make_store()` result between
+/// tasks. The [module documentation](crate::contract) lists what a green run
+/// leaves unproven.
 ///
 /// # Compile errors
 ///
 /// - An unresolved `tokio` in the expansion: the generated tests name
 ///   `tokio` directly. Add it to the calling crate's development
 ///   dependencies with the `macros` and `rt-multi-thread` features.
-/// - `cannot find type ... in this scope` or `cannot find function ... in
-///   this scope` on a factory expression: the expression names something
-///   through a `use` of the test file, which the generated module does not
-///   see. Write the path in full or from `crate::`.
 /// - `no rules expected ...`: an argument is missing, misspelled or out of
 ///   order.
 /// - An unsatisfied trait bound naming `EventStore`, `EventReader`,
@@ -1045,28 +1252,33 @@ where
 ///   not implement the trait that argument requires.
 #[macro_export]
 macro_rules! backend_contract_tests {
-    (suite = $suite:ident, make_store = $make_store:expr, make_checkpoint_store = $make_checkpoint_store:expr, make_coordinator = $make_coordinator:expr $(,)?) => {
+    (suite = $suite:ident, make_store = $make_store:expr, make_checkpoint_store = $make_checkpoint_store:expr, make_coordinator = $make_coordinator:expr $(, snapshots = $snapshots:ident)? $(,)?) => {
         #[allow(non_snake_case)]
         mod $suite {
+            // Callers using only absolute paths need no names from the parent.
+            #[allow(unused_imports)]
+            use super::*;
             use $crate::contract::{
                 test_basic_read_write, test_batch_limiting,
                 test_checkpoint_independent_subscriptions,
                 test_checkpoint_load_missing_returns_none, test_checkpoint_save_and_load,
                 test_checkpoint_update_overwrites, test_command_state_snapshot_load_missing,
-                test_command_state_snapshot_round_trip_and_monotonic,
-                test_concurrent_version_conflicts, test_conflict_preserves_atomicity,
-                test_coordination_acquire_leadership, test_coordination_independent_subscriptions,
+                test_concurrent_multi_stream_appends, test_concurrent_single_stream_appends,
+                test_conflict_preserves_atomicity, test_coordination_acquire_leadership,
+                test_coordination_independent_subscriptions,
                 test_coordination_leadership_released_on_guard_drop,
                 test_coordination_second_instance_blocked,
                 test_current_read_only_participant_allows_write,
-                test_event_ordering_across_streams, test_missing_stream_reads,
+                test_empty_append_validates_versions, test_event_ordering_across_streams,
+                test_event_type_aliases, test_literal_stream_prefix, test_missing_stream_reads,
                 test_position_based_resumption,
                 test_read_only_participant_conflict_preserves_atomicity,
                 test_read_stream_after_excludes_reconstructed_events,
-                test_read_stream_errors_on_type_mismatch, test_stream_isolation,
-                test_stream_pattern_char_class, test_stream_pattern_filtering,
-                test_stream_pattern_single_char, test_stream_prefix_filtering,
-                test_stream_prefix_requires_prefix_match,
+                test_read_stream_decodes_stored_json, test_read_stream_errors_on_type_mismatch,
+                test_selected_decode_failure, test_stale_expected_version_is_rejected,
+                test_stream_isolation, test_stream_pattern_char_class,
+                test_stream_pattern_filtering, test_stream_pattern_single_char,
+                test_stream_prefix_filtering, test_stream_prefix_requires_prefix_match,
             };
 
             #[tokio::test(flavor = "multi_thread")]
@@ -1077,8 +1289,29 @@ macro_rules! backend_contract_tests {
             }
 
             #[tokio::test(flavor = "multi_thread")]
-            async fn concurrent_version_conflicts_contract() {
-                test_concurrent_version_conflicts($make_store)
+            async fn stale_expected_version_is_rejected_contract() {
+                test_stale_expected_version_is_rejected($make_store)
+                    .await
+                    .expect("event store contract failed");
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn concurrent_single_stream_appends_contract() {
+                test_concurrent_single_stream_appends($make_store)
+                    .await
+                    .expect("event store contract failed");
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn concurrent_multi_stream_appends_contract() {
+                test_concurrent_multi_stream_appends($make_store)
+                    .await
+                    .expect("event store contract failed");
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn empty_append_validates_versions_contract() {
+                test_empty_append_validates_versions($make_store)
                     .await
                     .expect("event store contract failed");
             }
@@ -1119,10 +1352,38 @@ macro_rules! backend_contract_tests {
             }
 
             #[tokio::test(flavor = "multi_thread")]
+            async fn read_stream_decodes_stored_json_contract() {
+                test_read_stream_decodes_stored_json($make_store)
+                    .await
+                    .expect("event store contract failed");
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
             async fn read_stream_errors_on_type_mismatch_contract() {
                 test_read_stream_errors_on_type_mismatch($make_store)
                     .await
                     .expect("event store contract failed");
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn event_type_aliases_contract() {
+                test_event_type_aliases($make_store)
+                    .await
+                    .expect("event reader contract failed");
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn literal_stream_prefix_contract() {
+                test_literal_stream_prefix($make_store)
+                    .await
+                    .expect("event reader contract failed");
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn selected_decode_failure_contract() {
+                test_selected_decode_failure($make_store)
+                    .await
+                    .expect("event reader contract failed");
             }
 
             #[tokio::test(flavor = "multi_thread")]
@@ -1188,12 +1449,7 @@ macro_rules! backend_contract_tests {
                     .expect("command state snapshot contract failed");
             }
 
-            #[tokio::test(flavor = "multi_thread")]
-            async fn command_state_snapshot_round_trip_and_monotonic_contract() {
-                test_command_state_snapshot_round_trip_and_monotonic($make_store)
-                    .await
-                    .expect("command state snapshot contract failed");
-            }
+            $crate::backend_contract_tests!(@snapshot $make_store $(, $snapshots)?);
 
             #[tokio::test(flavor = "multi_thread")]
             async fn read_stream_after_excludes_reconstructed_events_contract() {
@@ -1261,9 +1517,295 @@ macro_rules! backend_contract_tests {
             }
         }
     };
+    (@snapshot $make_store:expr $(, persistent)?) => {
+        #[tokio::test(flavor = "multi_thread")]
+        async fn command_state_snapshot_round_trip_and_monotonic_contract() {
+            $crate::contract::test_command_state_snapshot_round_trip_and_monotonic($make_store)
+                .await
+                .expect("command state snapshot contract failed");
+        }
+    };
+    (@snapshot $make_store:expr, disabled) => {
+        #[tokio::test(flavor = "multi_thread")]
+        async fn command_state_snapshot_disabled_contract() {
+            $crate::contract::test_command_state_snapshot_disabled($make_store)
+                .await
+                .expect("disabled snapshot contract failed");
+        }
+    };
 }
 
 pub use backend_contract_tests;
+
+/// Checks that previous and current routing names share one ordered cursor.
+pub async fn test_event_type_aliases<F, S>(make_store: F) -> ContractTestResult
+where
+    F: Fn() -> S,
+    S: EventStore + EventReader,
+{
+    const SCENARIO: &str = "event_type_aliases";
+    #[derive(Clone, Serialize, Deserialize)]
+    struct Current(ContractTestEvent);
+
+    impl Event for Current {
+        fn stream_id(&self) -> &StreamId {
+            self.0.stream_id()
+        }
+        fn event_type_name() -> &'static str {
+            "Current"
+        }
+        const PREVIOUS_EVENT_TYPE_NAMES: &'static [&'static str] =
+            &["Older", "ContractTestEvent", "Current", "ContractTestEvent"];
+    }
+
+    // Given compatible JSON under an unrelated name, then old, current and old names
+    let store = make_store();
+    let stream = contract_stream_id(SCENARIO, "mixed")?;
+    let writes = register_contract_stream(
+        SCENARIO,
+        StreamWrites::new(),
+        &stream,
+        StreamVersion::new(0),
+    )?;
+    let writes = builder_step(
+        SCENARIO,
+        "unrelated",
+        writes.append(MismatchedEvent {
+            stream_id: stream.clone(),
+            extra_field: String::new(),
+        }),
+    )?;
+    let writes = append_contract_event(SCENARIO, writes, &stream)?;
+    let writes = builder_step(
+        SCENARIO,
+        "current",
+        writes.append(Current(ContractTestEvent::new(stream.clone()))),
+    )?;
+    let writes = append_contract_event(SCENARIO, writes, &stream)?;
+    let _ = store
+        .append_events(writes)
+        .await
+        .map_err(|e| ContractTestFailure::store_error(SCENARIO, "append_events", e))?;
+    let failed = || {
+        ContractTestFailure::assertion(
+            SCENARIO,
+            "routing keys did not share a single ordered page and cursor",
+        )
+    };
+    let page = EventPage::first(BatchSize::new(2));
+
+    // When reading two selected rows, then resuming from the second
+    let first = store
+        .read_events::<Current>(EventFilter::all(), page)
+        .await
+        .map_err(|_| failed())?;
+    let [(_, a), (_, b)] = first.as_slice() else {
+        return Err(failed());
+    };
+    let rest = store
+        .read_events::<Current>(EventFilter::all(), EventPage::after(*b, BatchSize::new(2)))
+        .await
+        .map_err(|_| failed())?;
+    let [(_, c)] = rest.as_slice() else {
+        return Err(failed());
+    };
+
+    // Then explicit names still select just one key, and unrelated JSON never matched
+    let old = store
+        .read_events::<Current>(
+            EventFilter::all().with_event_type("ContractTestEvent".into()),
+            page,
+        )
+        .await
+        .map_err(|_| failed())?;
+    let current = store
+        .read_events::<Current>(EventFilter::all().with_event_type("Current".into()), page)
+        .await
+        .map_err(|_| failed())?;
+    let [(_, first_old), (_, last_old)] = old.as_slice() else {
+        return Err(failed());
+    };
+    let [(_, only_current)] = current.as_slice() else {
+        return Err(failed());
+    };
+    if [a, b, c] != [first_old, only_current, last_old] {
+        return Err(failed());
+    }
+    if ![a, b, c].is_sorted_by(|left, right| left.cmp(right).is_lt()) {
+        return Err(failed());
+    }
+    Ok(())
+}
+
+/// Checks case-sensitive literal prefix matching before the page limit.
+pub async fn test_literal_stream_prefix<F, S>(make_store: F) -> ContractTestResult
+where
+    F: Fn() -> S,
+    S: EventStore + EventReader,
+{
+    const SCENARIO: &str = "literal_stream_prefix";
+    let store = make_store();
+    // Given near misses for each wildcard and case, before the only match
+    for id in ["copyX%1", "copy_abc1", "Copy_%1", "copy_%1"] {
+        let stream = StreamId::try_new(id)
+            .map_err(|_| ContractTestFailure::assertion(SCENARIO, "invalid stream"))?;
+        let writes = register_contract_stream(
+            SCENARIO,
+            StreamWrites::new(),
+            &stream,
+            StreamVersion::new(0),
+        )?;
+        let _ = store
+            .append_events(append_contract_event(SCENARIO, writes, &stream)?)
+            .await
+            .map_err(|e| ContractTestFailure::store_error(SCENARIO, "append_events", e))?;
+    }
+    // When reading a single event with a prefix containing both SQL wildcards
+    let prefix = StreamPrefix::try_new("copy_%")
+        .map_err(|_| ContractTestFailure::assertion(SCENARIO, "invalid prefix"))?;
+    let events = store
+        .read_events::<ContractTestEvent>(
+            EventFilter::prefix(prefix),
+            EventPage::first(BatchSize::new(1)),
+        )
+        .await
+        .map_err(|_| ContractTestFailure::assertion(SCENARIO, "prefix read failed"))?;
+    // Then only the literal, case-sensitive match takes the first slot
+    if let [(event, _)] = events.as_slice()
+        && event.stream_id().as_ref() == "copy_%1"
+    {
+        return Ok(());
+    }
+    Err(ContractTestFailure::assertion(
+        SCENARIO,
+        format!("expected copy_%1 alone, got {events:?}"),
+    ))
+}
+
+/// Checks that a page of incompatible selected events is not reported as empty.
+pub async fn test_selected_decode_failure<F, S>(make_store: F) -> ContractTestResult
+where
+    F: Fn() -> S + Send + Sync + Clone + 'static,
+    S: EventStore + EventReader + Send + Sync + 'static,
+{
+    const SCENARIO: &str = "selected_decode_failure";
+    // Given a selected row without the field required by the new decoder
+    let store = make_store();
+    let stream = contract_stream_id(SCENARIO, "decode")?;
+    let writes = register_contract_stream(
+        SCENARIO,
+        StreamWrites::new(),
+        &stream,
+        StreamVersion::new(0),
+    )?;
+    let _ = store
+        .append_events(append_contract_event(SCENARIO, writes, &stream)?)
+        .await
+        .map_err(|error| ContractTestFailure::store_error(SCENARIO, "append_events", error))?;
+    let filter =
+        EventFilter::all().with_event_type(ContractTestEvent::event_type_name().to_owned());
+    let page = EventPage::first(BatchSize::new(1));
+
+    // When the reader uses the incompatible type for the same selection
+    let result = store.read_events::<MismatchedEvent>(filter, page).await;
+
+    // Then the bad row must not disappear or look like the end of the log
+    if result.is_ok() {
+        return Err(ContractTestFailure::assertion(
+            SCENARIO,
+            "expected a decode error for a selected row",
+        ));
+    }
+    Ok(())
+}
+
+/// Checks that a decoding error keeps its historical name, position and both neighbors.
+///
+/// Run this in addition to [`backend_contract_tests!`] when the backend supports
+/// per-row decisions. The default [`EventReader::read_event_results`] can only
+/// propagate a page failure, so it is not expected to pass this check.
+pub async fn test_positioned_decode_failure<F, S>(make_store: F) -> ContractTestResult
+where
+    F: Fn() -> S,
+    S: EventStore + EventReader,
+{
+    const SCENARIO: &str = "positioned_decode_failure";
+    #[derive(Clone, Serialize, Deserialize)]
+    struct RevisedEvent {
+        stream_id: StreamId,
+        revision: u32,
+    }
+    impl Event for RevisedEvent {
+        fn stream_id(&self) -> &StreamId {
+            &self.stream_id
+        }
+        fn event_type_name() -> &'static str {
+            "RevisedEvent"
+        }
+        const PREVIOUS_EVENT_TYPE_NAMES: &'static [&'static str] = &["ContractTestEvent"];
+    }
+
+    // Given two current rows surrounding a historical one without a revision
+    let store = make_store();
+    let stream = contract_stream_id(SCENARIO, "mixed")?;
+    let event = |revision| RevisedEvent {
+        stream_id: stream.clone(),
+        revision,
+    };
+    let writes = register_contract_stream(
+        SCENARIO,
+        StreamWrites::new(),
+        &stream,
+        StreamVersion::new(0),
+    )?;
+    let writes = builder_step(SCENARIO, "first", writes.append(event(1)))?;
+    let writes = append_contract_event(SCENARIO, writes, &stream)?;
+    let writes = builder_step(SCENARIO, "last", writes.append(event(3)))?;
+    let _ = store
+        .append_events(writes)
+        .await
+        .map_err(|error| ContractTestFailure::store_error(SCENARIO, "append_events", error))?;
+    let page = EventPage::first(BatchSize::new(3));
+    let originals = |name: &str| {
+        store.read_events::<ContractTestEvent>(
+            EventFilter::all().with_event_type(name.to_owned()),
+            page,
+        )
+    };
+    let failed = || ContractTestFailure::assertion(SCENARIO, "failed to read original positions");
+    let current = originals("RevisedEvent").await.map_err(|_| failed())?;
+    let historical = originals("ContractTestEvent").await.map_err(|_| failed())?;
+    let ([(_, before), (_, after)], [(_, middle)]) = (current.as_slice(), historical.as_slice())
+    else {
+        return Err(failed());
+    };
+
+    // When reading through the alias with a decoder that requires revision
+    let rows = store
+        .read_event_results::<RevisedEvent>(EventFilter::all(), page)
+        .await
+        .map_err(|_| {
+            ContractTestFailure::assertion(
+                SCENARIO,
+                "expected a positioned error, not a failed page",
+            )
+        })?;
+
+    // Then even the error identifies exactly the original row
+    if let [Ok((first, a)), Err(error), Ok((last, c))] = rows.as_slice()
+        && [first.revision, last.revision] == [1, 3]
+        && error.stream_id == stream
+        && error.event_type == ContractTestEvent::event_type_name()
+        && !error.detail.is_empty()
+        && [a, &error.position, c] == [before, middle, after]
+    {
+        return Ok(());
+    }
+    Err(ContractTestFailure::assertion(
+        SCENARIO,
+        "expected a positioned error between both valid events",
+    ))
+}
 
 /// Checks that `read_events` returns events of all streams in the order they
 /// were appended.
@@ -1585,9 +2127,7 @@ where
 /// With events on `account-123-…`, `my-account-456-…` and `order-789-…`, the
 /// prefix `account-` must return the first stream's event alone.
 ///
-/// The test does not cover the characters `_` and `%` or letter case, which
-/// the SQL backends mishandle
-/// ([#104](https://github.com/jwilger/eventcore/issues/104)).
+/// [`test_literal_stream_prefix`] covers `_`, `%` and letter case.
 pub async fn test_stream_prefix_requires_prefix_match<F, S>(make_store: F) -> ContractTestResult
 where
     F: Fn() -> S + Send + Sync + Clone + 'static,
@@ -1864,6 +2404,8 @@ where
 /// character from the set.
 ///
 /// The pattern `account-[0-9]*` must match `account-7-…` and not `account-a-…`.
+/// Also compares class punctuation, ranges and recursive components against
+/// [`StreamPattern::matches`] so backends cannot substitute a different dialect.
 pub async fn test_stream_pattern_char_class<F, S>(make_store: F) -> ContractTestResult
 where
     F: Fn() -> S + Send + Sync + Clone + 'static,
@@ -1938,6 +2480,81 @@ where
         ));
     }
 
+    // Given punctuation, Unicode and paths that distinguish glob dialects,
+    let mut streams = Vec::new();
+    let mut writes = StreamWrites::new();
+    for suffix in [
+        "0", "1", "!", "^", "a", "B", "\\", "d", "-", ":", "é", "💡", "x", "a/x", "a/b/x", "ax",
+        "a/", "a/b",
+    ] {
+        let id = StreamId::try_new(format!("{run}/{suffix}"))
+            .map_err(|e| ContractTestFailure::assertion(SCENARIO, e.to_string()))?;
+        writes = register_contract_stream(SCENARIO, writes, &id, StreamVersion::new(0))?;
+        streams.push(id);
+    }
+    for id in &streams {
+        writes = append_contract_event(SCENARIO, writes, id)?;
+    }
+    let _ = store
+        .append_events(writes)
+        .await
+        .map_err(|e| ContractTestFailure::store_error(SCENARIO, "append_events", e))?;
+
+    // When reading these streams through a backend's query language,
+    for glob in [
+        "[!0]",
+        "[^0]",
+        "[!-0]",
+        r"[\d]",
+        r"[a\-]",
+        "[[:alpha:]]",
+        "[]0]",
+        "[!]0]",
+        "[0-9-]",
+        "[a-z]",
+        "[à-ÿ]",
+        "[💡]",
+        "[z-a]",
+        "[!z-a]",
+        "[z-a0]",
+        // PostgreSQL cannot bind a literal NUL in a text parameter.
+        "x\0",
+        "[\x000]",
+        // *x includes ax; */x requires the separator; **/x also includes x.
+        "*x",
+        "*/x",
+        "**/x",
+        "a/**/x",
+        "a/**",
+        "?",
+    ] {
+        let pattern = StreamPattern::try_new(format!("{run}/{glob}"))
+            .map_err(|e| ContractTestFailure::assertion(SCENARIO, e.to_string()))?;
+        let mut expected: Vec<_> = streams
+            .iter()
+            .map(StreamId::as_ref)
+            .filter(|id| pattern.matches(id))
+            .collect();
+        let events = store
+            .read_events::<ContractTestEvent>(EventFilter::pattern(pattern), page)
+            .await
+            .map_err(|_| {
+                ContractTestFailure::assertion(SCENARIO, format!("read failed for {glob:?}"))
+            })?;
+        let mut actual: Vec<_> = events
+            .iter()
+            .map(|(event, _)| event.stream_id().as_ref())
+            .collect();
+        // Then compare membership, not the order of independent streams.
+        expected.sort();
+        actual.sort();
+        if actual != expected {
+            return Err(ContractTestFailure::assertion(
+                SCENARIO,
+                format!("{glob:?}: expected {expected:?}, got {actual:?}"),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -2225,14 +2842,13 @@ where
     Ok(())
 }
 
-/// Checks that `try_acquire` returns an error while another guard for the same
-/// name is alive.
+/// Checks that `try_acquire` reports contention, not an operational error,
+/// while another guard for the same name is alive.
 ///
 /// Both attempts go through one coordinator value in one process. The call
 /// must return: a `try_acquire` that waits for the holder hangs this test. The
-/// test says nothing about two coordinator values or two processes, which the
-/// shipped SQLite backend does not coordinate
-/// ([#68](https://github.com/jwilger/eventcore/issues/68)).
+/// test says nothing about two coordinator values or two processes. Test
+/// that scope separately, as the SQLite file leadership tests do.
 pub async fn test_coordination_second_instance_blocked<F, C>(
     make_coordinator: F,
 ) -> ContractTestResult
@@ -2258,11 +2874,11 @@ where
     // When: Second instance attempts to acquire leadership while first holds it
     let second_result = coordinator.try_acquire(&subscription_name).await;
 
-    // Then: Second attempt returns an error (leadership unavailable)
-    if second_result.is_ok() {
+    // Then: Standby is distinguishable from an unavailable coordinator.
+    if !second_result.is_err_and(|error| C::is_contention(&error)) {
         return Err(ContractTestFailure::assertion(
             SCENARIO,
-            "expected second instance to be blocked but try_acquire succeeded",
+            "expected the coordinator to report another leader via is_contention",
         ));
     }
 
@@ -2312,11 +2928,8 @@ where
     Ok(())
 }
 
-/// Checks that dropping the guard releases leadership, so that the same name
-/// can be acquired again.
-///
-/// The guard is dropped in the normal way. A process that dies without running
-/// `Drop` is outside what this test can show.
+/// Checks immediate handoff after explicit release and eventual handoff
+/// after dropping a guard. Process death without `Drop` is not simulated.
 pub async fn test_coordination_leadership_released_on_guard_drop<F, C>(
     make_coordinator: F,
 ) -> ContractTestResult
@@ -2331,30 +2944,37 @@ where
     // Given: A unique subscription name
     let subscription_name = format!("contract::{}::{}", SCENARIO, Uuid::now_v7());
 
-    // And: First instance acquires leadership, then drops the guard
-    {
-        let _first_guard = coordinator
-            .try_acquire(&subscription_name)
-            .await
-            .map_err(|_| {
-                ContractTestFailure::assertion(
-                    SCENARIO,
-                    "first instance failed to acquire leadership",
-                )
-            })?;
-        // Guard is dropped here when scope ends (simulates process exit/crash)
+    // When: The owner waits for an acknowledged release
+    let guard = coordinator
+        .try_acquire(&subscription_name)
+        .await
+        .map_err(|_| ContractTestFailure::assertion(SCENARIO, "first acquisition failed"))?;
+    coordinator
+        .release(guard)
+        .await
+        .map_err(|_| ContractTestFailure::assertion(SCENARIO, "explicit release failed"))?;
+
+    // Then: The next attempt must succeed immediately.
+    let successor = coordinator
+        .try_acquire(&subscription_name)
+        .await
+        .map_err(|_| {
+            ContractTestFailure::assertion(SCENARIO, "name still held after explicit release")
+        })?;
+
+    // And: A cancelled owner's disconnect may take time to reach a server.
+    drop(successor);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if coordinator.try_acquire(&subscription_name).await.is_ok() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(ContractTestFailure::assertion(
+                SCENARIO,
+                "name still held after guard drop",
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-
-    // When: Second instance attempts to acquire leadership after first guard dropped
-    let second_result = coordinator.try_acquire(&subscription_name).await;
-
-    // Then: Second acquisition succeeds (leadership was released)
-    if second_result.is_err() {
-        return Err(ContractTestFailure::assertion(
-            SCENARIO,
-            "expected second instance to acquire leadership after first guard dropped, but try_acquire failed - leadership should be released when guard is dropped",
-        ));
-    }
-
-    Ok(())
 }

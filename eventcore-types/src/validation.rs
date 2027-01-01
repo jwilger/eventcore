@@ -12,7 +12,7 @@ pub(crate) fn no_glob_metacharacters(s: &str) -> bool {
 
 /// Validation predicate: accept only strings that compile as a glob pattern.
 ///
-/// Per ADR-0047, `StreamPattern` carries a POSIX glob pattern used for
+/// Per ADR-0047, `StreamPattern` carries a `glob` crate pattern used for
 /// subscription filtering. Parsing the pattern at construction time
 /// (parse-don't-validate) guarantees that an invalid pattern (e.g. an
 /// unclosed character class `account-[`) can never be constructed, so

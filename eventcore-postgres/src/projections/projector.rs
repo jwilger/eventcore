@@ -73,8 +73,8 @@ impl AfterCommit for NoopAfterCommit {
     }
 }
 
-/// What the runner should do with an event whose `apply` failed, as answered by
-/// [`PostgresProjector::on_error`].
+/// What the runner should do after a failed application or rejected commit,
+/// as answered by [`PostgresProjector::on_error`] or [`PostgresProjector::on_commit_error`].
 ///
 /// Whatever the answer, the failed attempt's transaction is rolled back first.
 /// The enum is `#[non_exhaustive]`.
@@ -101,14 +101,15 @@ pub enum ProjectionFailureDecision {
     /// The next run begins at the same event. Fits an orderly pause.
     Stop,
     /// End the run with
-    /// [`TransactionalProjectionError::Application`](crate::projections::TransactionalProjectionError::Application),
+    /// [`TransactionalProjectionError::Application`](crate::projections::TransactionalProjectionError::Application)
+    /// or [`CommitRejected`](crate::projections::TransactionalProjectionError::CommitRejected),
     /// leaving progress before the event.
     ///
     /// The next run begins at the same event. This is the default answer.
     Fatal,
 }
 
-/// What [`PostgresProjector::on_error`] is told about a failed `apply`: the
+/// What a failure hook is told about a failed application or rejected commit: the
 /// event's position, the error and which attempt this was.
 ///
 /// The runner builds the value; [`new`](Self::new) is public so that a test
@@ -135,7 +136,7 @@ impl<'a, E> ProjectionFailureContext<'a, E> {
         self.position
     }
 
-    /// Returns the error `apply` returned.
+    /// Returns the error from `apply` or `COMMIT`.
     pub fn error(&self) -> &'a E {
         self.error
     }
@@ -150,8 +151,8 @@ impl<'a, E> ProjectionFailureContext<'a, E> {
 ///
 /// An implementor names the projection, says how a stored event is decoded,
 /// and applies one event through a transaction the runner owns. The runner
-/// calls [`decode`](Self::decode) and then [`apply`](Self::apply) once per
-/// selected event, in delivery order, and never concurrently.
+/// calls [`decode`](Self::decode) once per pending event, then
+/// [`apply`](Self::apply) once per attempt, in delivery order and never concurrently.
 ///
 /// The runner guarantees that everything `apply` writes through the given
 /// transaction commits together with the projector's progress, so an event
@@ -159,7 +160,7 @@ impl<'a, E> ProjectionFailureContext<'a, E> {
 /// that transaction and must not write to the read model through any other
 /// connection. A rollback does not undo what `apply` changed in `self`, so keep
 /// decisions in the database, or restore in-memory state in
-/// [`on_error`](Self::on_error).
+/// [`on_error`](Self::on_error) and [`on_commit_error`](Self::on_commit_error).
 ///
 /// The [module documentation](crate::projections) has a complete implementation.
 pub trait PostgresProjector: Send {
@@ -207,7 +208,7 @@ pub trait PostgresProjector: Send {
     ///
     /// `position` is the event's place in the source's delivery sequence. Run
     /// your SQL against `tx`; the runner then stores the new progress in the
-    /// same transaction and commits. Because an event is never applied twice,
+    /// same transaction and commits. Because an effect is never committed twice,
     /// the SQL needs no idempotency guard such as `ON CONFLICT`. The returned
     /// action runs after the commit.
     ///
@@ -237,6 +238,30 @@ pub trait PostgresProjector: Send {
     ) -> ProjectionFailureDecision {
         let _ = failure;
         ProjectionFailureDecision::Fatal
+    }
+
+    /// Decides what to do when PostgreSQL definitively rejects the commit
+    /// after a successful `apply`, for example on a deferred constraint.
+    /// The failed attempt has rolled back. A retry shares the same budget
+    /// and attempt counter as [`on_error`](Self::on_error).
+    ///
+    /// For `Error = sqlx::Error` the default delegates to `on_error`. Other
+    /// error types default to [`ProjectionFailureDecision::Fatal`]; override
+    /// this hook to classify database errors separately. Neither hook runs
+    /// for an indeterminate commit or a failed commit of a skip.
+    fn on_commit_error(
+        &mut self,
+        failure: ProjectionFailureContext<'_, sqlx::Error>,
+    ) -> ProjectionFailureDecision {
+        let error: &dyn std::any::Any = failure.error();
+        match error.downcast_ref::<Self::Error>() {
+            Some(error) => self.on_error(ProjectionFailureContext::new(
+                failure.position(),
+                error,
+                failure.attempt(),
+            )),
+            None => ProjectionFailureDecision::Fatal,
+        }
     }
 }
 

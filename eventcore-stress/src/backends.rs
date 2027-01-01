@@ -1,65 +1,92 @@
-//! PostgreSQL connection settings and cleanup for the stress scenarios.
+//! PostgreSQL connection settings and schema lifetime for the stress scenarios.
 
 use std::env;
+use std::error::Error;
+use std::sync::Arc;
 
-use sqlx::postgres::PgPoolOptions;
+use eventcore_postgres::PostgresEventStore;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use uuid::Uuid;
 
 use crate::config::BackendChoice;
+use crate::metrics::MetricsReport;
 
-/// Builds the PostgreSQL connection string from `POSTGRES_USER`,
-/// `POSTGRES_PASSWORD`, `POSTGRES_HOST`, `POSTGRES_PORT` and `POSTGRES_DB`.
-///
-/// Unset variables default to `postgres`, `postgres`, `localhost`, `5433` and
-/// `postgres`, the server the repository's `docker-compose.yml` starts.
-pub fn postgres_connection_string() -> String {
-    let port = env::var("POSTGRES_PORT").unwrap_or_else(|_| "5433".to_string());
-    let host = env::var("POSTGRES_HOST").unwrap_or_else(|_| "localhost".to_string());
-    let user = env::var("POSTGRES_USER").unwrap_or_else(|_| "postgres".to_string());
-    let password = env::var("POSTGRES_PASSWORD").unwrap_or_else(|_| "postgres".to_string());
-    let db = env::var("POSTGRES_DB").unwrap_or_else(|_| "postgres".to_string());
-    format!("postgres://{user}:{password}@{host}:{port}/{db}")
+// Keep credentials out of URLs: passwords may contain URL delimiters.
+fn postgres_options() -> Result<PgConnectOptions, Box<dyn Error>> {
+    let port = env::var("POSTGRES_PORT").unwrap_or_else(|_| "5433".into());
+    Ok(PgConnectOptions::new_without_pgpass()
+        .host(&env::var("POSTGRES_HOST").unwrap_or_else(|_| "localhost".into()))
+        .port(port.parse().map_err(|_| "invalid POSTGRES_PORT")?)
+        .username(&env::var("POSTGRES_USER").unwrap_or_else(|_| "postgres".into()))
+        .password(&env::var("POSTGRES_PASSWORD").unwrap_or_else(|_| "postgres".into()))
+        .database(&env::var("POSTGRES_DB").unwrap_or_else(|_| "postgres".into())))
 }
 
-/// Deletes every event and checkpoint from the PostgreSQL database.
-///
-/// Truncates `eventcore_events` and `eventcore_subscription_versions`, so that
-/// a scenario's invariant is checked against its own events only. The triggers
-/// that keep events immutable do not block `TRUNCATE`
-/// ([#79](https://github.com/jwilger/eventcore/issues/79)).
-///
-/// # Errors
-///
-/// Fails if the server cannot be reached or the tables do not exist, which
-/// is the case on a database that was never migrated, because the scenarios
-/// migrate only after this runs
-/// ([#128](https://github.com/jwilger/eventcore/issues/128)).
-pub async fn clean_postgres_database() -> Result<(), Box<dyn std::error::Error>> {
-    let conn = postgres_connection_string();
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&conn)
-        .await?;
-
-    sqlx::query("TRUNCATE TABLE eventcore_events, eventcore_subscription_versions")
-        .execute(&pool)
-        .await?;
-
-    println!("Cleaned PostgreSQL database (truncated eventcore tables)");
-    Ok(())
-}
-
-/// Prints which backend the run uses, with the connection string for
-/// PostgreSQL, password included
-/// ([#130](https://github.com/jwilger/eventcore/issues/130)).
-pub fn print_backend_info(backend: &BackendChoice) {
+/// Reports the target without printing credentials.
+pub fn announce_backend(backend: &BackendChoice) -> Result<(), Box<dyn Error>> {
     match backend {
         BackendChoice::Memory => println!("Using in-memory backend"),
         BackendChoice::Sqlite => println!("Using SQLite in-memory backend"),
         BackendChoice::Postgres => {
+            let options = postgres_options()?;
             println!(
-                "Using PostgreSQL backend at {}",
-                postgres_connection_string()
+                "Using PostgreSQL backend at {}:{}/{}",
+                options.get_host(),
+                options.get_port(),
+                options.get_database().unwrap_or("(default)"),
             );
         }
     }
+    Ok(())
+}
+
+/// Server errors can quote the login even after startup, e.g. on a reconnect.
+pub fn error_detail(backend: &BackendChoice, error: impl std::fmt::Display) -> String {
+    match backend {
+        BackendChoice::Postgres => "PostgreSQL operation failed".into(),
+        BackendChoice::Memory | BackendChoice::Sqlite => error.to_string(),
+    }
+}
+
+/// Migrates and runs one scenario in a fresh schema, then drops that schema.
+/// Server errors can quote the login, so report only the step that failed.
+pub async fn run_postgres<F>(
+    pool: PgPoolOptions,
+    scenario: impl FnOnce(Arc<PostgresEventStore>) -> F + Send + 'static,
+) -> Result<MetricsReport, Box<dyn Error>>
+where
+    F: Future<Output = MetricsReport> + Send + 'static,
+{
+    // Only this locally generated identifier is interpolated into DDL. PostgreSQL
+    // permits setting the path before CREATE; there is no fallback to public.
+    let schema = format!("eventcore_stress_{}", Uuid::new_v4().simple());
+    let options = postgres_options()?.options([("search_path", &schema)]);
+    let pool = pool.connect_with(options).await.map_err(
+        |_| "could not connect to PostgreSQL; check POSTGRES_* settings and server availability",
+    )?;
+    // Never adopt or clean up a pre-existing schema, even on a name collision.
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&pool)
+        .await
+        .map_err(
+            |_| "could not create PostgreSQL stress schema; check database CREATE privilege",
+        )?;
+
+    // Join before propagating errors so even a failed migration or a panicking
+    // scenario leaves the parent task able to clean up.
+    let store = Arc::new(PostgresEventStore::from_pool(pool.clone()));
+    let result = tokio::spawn(async move {
+        store
+            .try_migrate()
+            .await
+            .map_err(|_| "could not migrate PostgreSQL stress schema")?;
+        Ok::<_, &'static str>(scenario(store).await)
+    })
+    .await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&pool)
+        .await
+        .map_err(|_| format!("could not drop PostgreSQL stress schema {schema}"))?;
+    pool.close().await;
+    Ok(result.map_err(|_| "PostgreSQL stress scenario did not finish")??)
 }

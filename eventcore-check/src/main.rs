@@ -4,24 +4,23 @@
 //! The program is built only with the `experimental-teml` feature:
 //!
 //! ```sh
-//! cargo install eventcore-check --version 3.1.0 --features experimental-teml --locked
+//! cargo install --path eventcore-check --features experimental-teml --locked
 //! ```
 //!
 //! ```text
-//! eventcore-check [--exact-givens] [--grouped] [--sources] ROOT.teml.yaml
+//! eventcore-check [--exact-givens] [--grouped] [--sources] [--] ROOT.teml.yaml
 //! ```
 //!
-//! It takes exactly one file, and the flags must come before it. Run with no
-//! arguments, or with anything after the file name, it prints the usage line
-//! to standard error and exits with 2. There is no `--help` or `--version`:
-//! either is taken as the file name and reported as unreadable input
-//! ([#97](https://github.com/jwilger/eventcore/issues/97)).
+//! Supply one file, with flags before or after it. Use `--` before a path
+//! starting with `-`. `-h`/`--help` and `-V`/`--version` print information
+//! to standard output without reading a file. Unknown flags, missing files
+//! on the command line and extra arguments are usage errors.
 //!
 //! | Flag | Effect |
 //! | --- | --- |
 //! | `--exact-givens` | Adds the stricter pass of `Workflow::check_exact_givens`, which can add findings. |
 //! | `--grouped` | Prints each distinct message once with its number of occurrences and every location beneath it, and prints the number of distinct messages to standard output. Findings and exit code are unchanged. |
-//! | `--sources` | Lists on standard output the direct sources the check found, up to 500. Findings and exit code are unchanged. |
+//! | `--sources` | Lists on standard output up to 500 source candidates, including declared origins and derivations. Findings and exit code are unchanged. |
 //!
 //! Standard output carries a first line with the model's revision and its
 //! number of scenarios, and a last line with the number of findings. Findings
@@ -30,7 +29,7 @@
 //!
 //! | Exit code | Meaning |
 //! | --- | --- |
-//! | 0 | The file loaded and the check has no findings. |
+//! | 0 | Help or version printed, or the check has no findings. |
 //! | 1 | The file loaded and there is at least one finding to review. |
 //! | 2 | Wrong usage, or the file could not be read or was rejected. |
 //!
@@ -57,24 +56,62 @@ fn print_sources(report: &DesignReport) {
     }
 }
 
+const USAGE: &str =
+    "usage: eventcore-check [--exact-givens] [--grouped] [--sources] [--] ROOT.teml.yaml";
+const HELP: &str = "Check a TEML model without running application code.
+
+  --exact-givens  Match each Given exactly against a grounded Then.
+  --grouped       Group identical findings and list all locations.
+  --sources       Show up to 500 candidate sources for values.
+  -h, --help      Show this help.
+  -V, --version   Show the installed version.
+  --              Treat the following argument as a path, even if it starts with '-'.
+
+Exit status:
+  0: No findings, or help or version printed.
+  1: Findings to review.
+  2: Wrong usage or invalid input.";
+
+fn usage_error() -> ExitCode {
+    eprintln!("{USAGE}");
+    ExitCode::from(2)
+}
+
 fn main() -> ExitCode {
-    let mut args = std::env::args_os().skip(1);
     let mut exact = false;
     let mut grouped = false;
     let mut sources = false;
-    let path = loop {
-        match args.next() {
-            Some(arg) if arg == "--exact-givens" => exact = true,
-            Some(arg) if arg == "--grouped" => grouped = true,
-            Some(arg) if arg == "--sources" => sources = true,
-            other => break other,
+    let mut options = true;
+    let mut path = None;
+    for arg in std::env::args_os().skip(1) {
+        if options && arg.as_encoded_bytes().starts_with(b"-") {
+            match arg.to_str() {
+                Some("-h" | "--help") => {
+                    println!("{USAGE}\n\n{HELP}");
+                    return ExitCode::SUCCESS;
+                }
+                Some("-V" | "--version") => {
+                    println!("eventcore-check {}", env!("CARGO_PKG_VERSION"));
+                    return ExitCode::SUCCESS;
+                }
+                Some("--exact-givens") => exact = true,
+                Some("--grouped") => grouped = true,
+                Some("--sources") => sources = true,
+                Some("--") => options = false,
+                _ => return usage_error(),
+            }
+        } else if path.replace(arg).is_some() {
+            return usage_error();
         }
+    }
+    let Some(path) = path else {
+        return usage_error();
     };
-    let (Some(path), None) = (path, args.next()) else {
-        eprintln!("usage: eventcore-check [--exact-givens] [--grouped] [--sources] ROOT.teml.yaml");
-        return ExitCode::from(2);
-    };
-    let model = match Workflow::load(Path::new(&path)) {
+    check(Path::new(&path), exact, grouped, sources)
+}
+
+fn check(path: &Path, exact: bool, grouped: bool, sources: bool) -> ExitCode {
+    let model = match Workflow::load(path) {
         Ok(model) => model,
         Err(message) => {
             eprintln!("invalid or unsupported input: {message:?}");

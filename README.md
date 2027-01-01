@@ -139,7 +139,7 @@ library step by step, with dates, holds, read models and a durable store.
 
 ## Install
 
-The example above needs these dependencies:
+To run the example above with the published 3.1.0 crates, use:
 
 ```toml
 [dependencies]
@@ -149,26 +149,32 @@ serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-EventCore needs Rust 1.88 or later, which its manifests do not declare yet
-([#109](https://github.com/jwilger/eventcore/issues/109)). All EventCore
-crates share one version number, so use the same version for each. The
+The development version after 3.1.0 requires **Rust 1.95 or later**.
+All EventCore crates share one version number, so use the same version for each. The
 `eventcore` crate has these features:
 
 | Feature                    | Default | Effect                                                         |
 | -------------------------- | ------- | -------------------------------------------------------------- |
-| `macros`                   | on      | Re-exports `#[derive(Command)]`                                |
+| `macros`                   | on      | Re-exports `Command` and `StreamIdentity` derives              |
+| `memory`                   | off     | Adds the in-memory backend as `eventcore::memory`              |
+| `fs`                       | off     | Adds the file backend as `eventcore::fs`                       |
 | `postgres`                 | off     | Adds the PostgreSQL backend as `eventcore::postgres`           |
 | `sqlite`                   | off     | Adds the SQLite backend as `eventcore::sqlite`                 |
+| `sqlite-encryption`        | off     | Enables `sqlite` and links SQLCipher for encryption at rest    |
 | `experimental-modeling`    | off     | Adds the experimental modeling layer, `eventcore::model`       |
 | `experimental-model-check` | off     | Adds the experimental model check on top of the modeling layer |
 
+On `main`, select any combination of stores with one EventCore dependency.
+For example, replace the two EventCore dependencies above with this line
+and change the import to `use eventcore::memory::InMemoryEventStore;`:
+
 ```toml
-eventcore = { version = "3.1", features = ["postgres"] }
+eventcore = { git = "https://github.com/jwilger/eventcore", branch = "main", features = ["memory"] }
 ```
 
-The in-memory and file stores have no feature: add `eventcore-memory` or
-`eventcore-fs` as a dependency of its own. Features whose names start with
-`experimental-` are outside the compatibility guarantee;
+The `memory` and `fs` features are new after 3.1.0. Direct dependencies on
+`eventcore-memory` and `eventcore-fs` still work. Features whose names start
+with `experimental-` are outside the compatibility guarantee;
 [What experimental means](docs/guide/src/experimental/overview.md) gives the
 terms.
 
@@ -177,7 +183,7 @@ terms.
 | Crate                | Purpose                                                                                                                                                                                                                              |
 | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `eventcore`          | What an application uses: `execute`, `run_projection`, the retry policy, the `Command` derive, and the types a command or projector names                                                                                            |
-| `eventcore-types`    | The traits an event store implements (`EventStore`, `EventReader`, `CheckpointStore`, `ProjectorCoordinator`) and the types in their signatures. Backend authors depend on it, as does an application that names one of those traits |
+| `eventcore-types`    | The traits an event store implements (`EventStore`, `EventReader`, `CheckpointStore`, `ProjectorCoordinator`) and the types in their signatures. On `main`, applications can import `EventStore` from `eventcore`                    |
 | `eventcore-macros`   | The derive macros. Reached through `eventcore`, never depended on directly                                                                                                                                                           |
 | `eventcore-memory`   | In-memory event store for tests and development                                                                                                                                                                                      |
 | `eventcore-sqlite`   | SQLite event store, with optional SQLCipher encryption                                                                                                                                                                               |
@@ -203,6 +209,10 @@ projector on it takes a small wrapper, which its chapter shows.
 | SQLite     | A desktop or command-line application, or a service that runs as one process                                                  |
 | PostgreSQL | A service that runs as several processes, or read models that must change in the same transaction as the projector's progress |
 | File store | A tool whose data lives in a git repository and synchronizes through `git push` and `git pull`                                |
+
+On PostgreSQL, use [transactional projections](docs/guide/src/how-to/postgres-transactional-projections.md).
+`run_projection` is deprecated on that backend: its UUID checkpoint can miss
+later commits when writes overlap or writers' clocks differ.
 
 [Choose a backend](docs/guide/src/how-to/choose-a-backend.md) compares them in
 detail, including the places where they behave differently. If none fits,
@@ -253,15 +263,13 @@ behind the design are recorded in [`docs/adr`](docs/adr/README.md).
 ## Status
 
 EventCore is at version 3.1 and follows semantic versioning. All four stores
-pass the same contract test suite.
+pass the same contract test suite. On `main`, even a command that emits no
+events checks its read versions. A refusal based on multiple streams also
+checks them together before returning the error. See
+[command execution](docs/guide/src/concepts/command-execution.md).
 
-It also has known defects, and some change what you can rely on. For example,
-on the three durable stores a command that emits no events is not checked
-against concurrent changes
-([#58](https://github.com/jwilger/eventcore/issues/58)), an encryption key
-given to SQLite is ignored without an error unless the `encryption` feature of
-`eventcore-sqlite` is enabled ([#78](https://github.com/jwilger/eventcore/issues/78)), and merging
-in the file store has defects that
+Some known defects change what you can rely on. For example, merging in the
+file store has defects that
 [its chapter](docs/guide/src/how-to/file-store.md#merge-two-clones) describes.
 Every known defect is tracked in the
 [issue tracker](https://github.com/jwilger/eventcore/issues), and the guide

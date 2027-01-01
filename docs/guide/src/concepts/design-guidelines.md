@@ -138,17 +138,16 @@ because the projector that feeds it delivers at least once.
 [Run automations in production](../how-to/automations.md) covers operating
 one.
 
-## Do not build on a refusal or an empty result
+## Check a rule in the command that needs it
 
-`execute` checks versions when it appends events. A refusal appends nothing
-and is returned as `handle` decided it, from streams that were read one after
-another and not at one instant ([#72]). A command that returns no events is
-checked only by the in-memory store ([#58]). Both are known defects. An `Ok`
-with events proves the decision was made against current history, and the
-other two outcomes prove less. Do not record the refusal of a cross-stream
-rule as a fact, and do not use an empty result to mean "nothing has changed".
+A successful `ReserveCopy` that recorded nothing found nothing to reserve at
+its version check. A return can land a moment later. Likewise, `execute`
+checks a multi-stream refusal before returning it, but the member who hit
+the loan limit can return a book before the desk sees the refusal. A
+single-stream refusal reflects the read alone. If a later command depends
+on the same rule, give it the streams it needs to decide for itself.
 [How a command executes](command-execution.md#what-handle-can-rely-on)
-explains both.
+explains what the version check covers.
 
 ## Enforce uniqueness with a stream for each claimed value
 
@@ -267,20 +266,18 @@ part of the stored format.
 
 > **Warning:** If you tighten such a rule, stored events that break the new
 > rule stop deserializing. Commands that read those streams fail with
-> `EventStoreError::DeserializationFailed`, and `run_projection` leaves the
-> events out without an error, a known defect ([#66]). Tests on the in-memory
-> store do not show it, because that store never deserializes ([#101]). To
-> tighten a rule, add a new variant with a new type, as
-> [Evolve event schemas](../how-to/schema-evolution.md) describes.
+> `EventStoreError::DeserializationFailed`, and `run_projection` by default
+> stops at the first such event it selects. You can test both paths with old
+> events in the in-memory store. To tighten a rule, add a new variant with
+> a new type, as [Evolve event schemas](../how-to/schema-evolution.md) describes.
 
 ## Share one event enum, and review every fold when it grows
 
 A command has a single `Event` type, and every event in every stream it reads
-is deserialized into it ([Events](events.md#how-commands-read-events)). Streams
-that any command might read together therefore share one enum, which for most
-applications means one enum. A second enum is safe only for streams that no
-command will ever combine with the first, such as a separate bounded context
-with its own stream ID prefix.
+is deserialized into it ([Events](events.md#how-commands-read-events)). Use
+one enum for streams that any command might read together so that the command
+can decode them all. A separate bounded context with its own stream ID prefix
+and no shared commands is a natural place for a second enum.
 
 A wildcard arm in `apply` is the norm, because a command folds only the
 variants its decision needs. Its cost is that a newly added variant is ignored
@@ -297,10 +294,10 @@ first deployment.
 | Name | Where it is used | If you change it |
 | --- | --- | --- |
 | Stream ID | The key of a stream. | You are addressing a different, empty stream. |
-| [`Event::event_type_name()`] | Stored with every event; `run_projection` selects events by it. | Projectors stop receiving events stored under the old name, without an error ([#73]). |
+| [`Event::event_type_name()`] | Stored with every event; `run_projection` selects events by it. | Projectors silently miss earlier names unless you [declare them and rebuild](../how-to/schema-evolution.md#recover-history-written-under-an-earlier-name). |
 | Variant and field names | Inside every stored payload. | Old events fail to deserialize, unless a serde attribute keeps the old name. |
 | [`Projector::name()`] | Key of the checkpoint and of the leadership lock. | The projector starts again from the first event. |
-| [`command_state_snapshot_id`] | Key of a command's snapshot. | The command replays in full and stores a new snapshot. The hazard is keeping it when the state's shape changes; see [Command-state snapshots](snapshots.md). |
+| [`command_state_snapshot_id`] | Key of a command's snapshot. | A fresh key forces full replay. Change the shape version when old state could decode with the wrong meaning; see [Command-state snapshots](snapshots.md#choosing-the-snapshot-id). |
 
 Build each kind of stream ID in one function (`member-<id>`, `copy-<id>`), so
 that no two call sites format it differently. Return a fixed string from
@@ -311,8 +308,3 @@ moves.
 [`Event::event_type_name()`]: https://docs.rs/eventcore/latest/eventcore/trait.Event.html#tymethod.event_type_name
 [`Projector::name()`]: https://docs.rs/eventcore/latest/eventcore/trait.Projector.html#tymethod.name
 [`command_state_snapshot_id`]: https://docs.rs/eventcore/latest/eventcore/trait.CommandLogic.html#method.command_state_snapshot_id
-[#58]: https://github.com/jwilger/eventcore/issues/58
-[#66]: https://github.com/jwilger/eventcore/issues/66
-[#72]: https://github.com/jwilger/eventcore/issues/72
-[#73]: https://github.com/jwilger/eventcore/issues/73
-[#101]: https://github.com/jwilger/eventcore/issues/101

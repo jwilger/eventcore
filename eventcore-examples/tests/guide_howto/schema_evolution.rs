@@ -148,9 +148,13 @@ mod renamed {
             }
         }
 
+        // ANCHOR: previous_names
         fn event_type_name() -> &'static str {
             "CatalogEvent"
         }
+
+        const PREVIOUS_EVENT_TYPE_NAMES: &'static [&'static str] = &["LibraryEvent"];
+        // ANCHOR_END: previous_names
     }
 }
 
@@ -247,7 +251,7 @@ async fn events_stored_before_an_additive_change_still_read() {
 }
 
 #[tokio::test]
-async fn an_unknown_variant_fails_commands_and_is_skipped_by_projectors() {
+async fn an_unknown_variant_stops_commands_and_projectors() {
     // Given: a stream holding a variant the first release has never heard of,
     // as happens after removing a variant or rolling back a deployment
     let store = sqlite_store().await;
@@ -291,22 +295,15 @@ async fn an_unknown_variant_fails_commands_and_is_skipped_by_projectors() {
     // ANCHOR_END: unknown_variant_command
 
     // And when: a projector whose event type lacks that variant runs
-    let seen: Vec<v1::LibraryEvent> = recorded(&store, "first-release")
-        .await
-        .expect("the projection reports success");
+    let result = recorded::<v1::LibraryEvent, _>(&store, "first-release").await;
 
-    // Then: it receives the events it can decode and no sign of the other
-    assert_eq!(
-        seen,
-        vec![v1::LibraryEvent::CopyAcquired {
-            copy,
-            title: "Dune".to_string(),
-        }]
-    );
+    // Then: it identifies the incompatible event instead of reporting success
+    let error = result.expect_err("unknown variant").to_string();
+    assert!(error.contains("CopyWithdrawn") && error.contains(copy.as_ref()));
 }
 
 #[tokio::test]
-async fn changing_event_type_name_hides_stored_events_from_projectors() {
+async fn previous_event_type_names_restore_old_history_to_a_rebuilt_projection() {
     // Given: an event stored under the type name "LibraryEvent"
     let store = sqlite_store().await;
     let copy = stream("copy-7");
@@ -320,6 +317,17 @@ async fn changing_event_type_name_hides_stored_events_from_projectors() {
     )
     .await
     .expect("copy acquired");
+
+    let next = stream("copy-8");
+    let writes = StreamWrites::new()
+        .register_stream(next.clone(), StreamVersion::new(0))
+        .expect("new stream")
+        .append(renamed::LibraryEvent::CopyAcquired {
+            copy: next.clone(),
+            title: "Foundation".into(),
+        })
+        .expect("new routing key");
+    let _ = store.append_events(writes).await.expect("new event");
 
     // When: the same shape is read back under the type name "CatalogEvent"
     let by_stream = collect_events(
@@ -343,8 +351,21 @@ async fn changing_event_type_name_hides_stored_events_from_projectors() {
         }]
     );
 
-    // And: projection reads filter on it, so the projector receives nothing
-    assert!(by_projection.is_empty());
+    // And: the rebuilt projector sees both names in one ordered history
+    assert_eq!(
+        by_projection,
+        vec![
+            by_stream[0].clone(),
+            renamed::LibraryEvent::CopyAcquired {
+                copy: next,
+                title: "Foundation".into(),
+            }
+        ]
+    );
+    let caught_up = recorded::<renamed::LibraryEvent, _>(&store, "renamed-type")
+        .await
+        .expect("resume");
+    assert!(caught_up.is_empty());
 }
 
 #[tokio::test]
@@ -372,7 +393,7 @@ async fn serde_attributes_rename_in_rust_without_renaming_in_storage() {
 }
 
 #[tokio::test]
-async fn the_in_memory_store_does_not_replay_across_rust_types() {
+async fn the_in_memory_store_replays_across_compatible_rust_types() {
     // Given: an event written to the in-memory store through the v1 type
     let store = InMemoryEventStore::new();
     let copy = stream("copy-7");
@@ -388,20 +409,34 @@ async fn the_in_memory_store_does_not_replay_across_rust_types() {
     .expect("copy acquired");
 
     // When: a command with the compatible v2 type reads that stream
-    let result = execute(&store, v2::WithdrawCopy { copy }, RetryPolicy::new()).await;
+    let _ = execute(
+        &store,
+        v2::WithdrawCopy { copy: copy.clone() },
+        RetryPolicy::new(),
+    )
+    .await
+    .expect("v2 can withdraw a copy acquired by v1");
 
-    // Then: the read fails, because this store hands back the value it was
-    // given and a v1 value is not a v2 value, whatever its JSON looks like
-    assert!(matches!(
-        result,
-        Err(CommandError::EventStoreError(
-            EventStoreError::DeserializationFailed { .. }
-        ))
-    ));
+    // Then: the old JSON supplies the default, and the new event follows it.
+    let history = store
+        .read_stream::<v2::LibraryEvent>(copy.clone())
+        .await
+        .expect("open");
+    assert_eq!(
+        collect_events(history).await.expect("read"),
+        vec![
+            v2::LibraryEvent::CopyAcquired {
+                copy: copy.clone(),
+                title: "Dune".into(),
+                shelf_mark: None
+            },
+            v2::LibraryEvent::CopyWithdrawn { copy },
+        ]
+    );
 }
 
 #[tokio::test]
-async fn a_full_page_of_undecodable_events_stalls_a_projector() {
+async fn a_full_page_of_undecodable_events_stops_a_projector_until_repaired() {
     // Given: one thousand stored events of a variant the first release lacks,
     // followed by one event it can decode
     let store = InMemoryEventStore::new();
@@ -430,19 +465,21 @@ async fn a_full_page_of_undecodable_events_stalls_a_projector() {
         .expect("event appends");
     let _ = store.append_events(writes).await.expect("event commits");
 
-    // When: a projector built on the first release's type polls twice
-    let first_poll: Vec<v1::LibraryEvent> = recorded(&store, "first-release")
+    // When: the first release tries to read the page
+    let error = recorded::<v1::LibraryEvent, _>(&store, "first-release")
         .await
-        .expect("the projection reports success");
-    let second_poll: Vec<v1::LibraryEvent> = recorded(&store, "first-release")
-        .await
-        .expect("the projection reports success");
+        .expect_err("the first row cannot be decoded");
 
-    // Then: it never reaches the event it could have decoded. Each poll reads
-    // the same page of one thousand, every event in it is dropped, and with
-    // nothing applied the checkpoint has no reason to move.
-    assert!(first_poll.is_empty());
-    assert!(second_poll.is_empty());
+    // Then: it reports the mismatch and a compatible reader can replay all rows
+    assert!(error.to_string().contains("CopyWithdrawn"));
+    let repaired = recorded::<v2::LibraryEvent, _>(&store, "first-release")
+        .await
+        .expect("compatible projection");
+    assert_eq!(repaired.len(), 1001);
+    assert!(matches!(
+        repaired.last(),
+        Some(v2::LibraryEvent::CopyAcquired { .. })
+    ));
 }
 
 // ANCHOR: fixture_test

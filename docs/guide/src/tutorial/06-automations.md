@@ -38,6 +38,14 @@ projected. Until then every pass of the loop issues the command again.
 
 ## The to-do list
 
+This is the first chapter where the library names the three traits a store
+needs to run a projection. Add this line under `[dependencies]` in
+`Cargo.toml`, using the same source as `eventcore`:
+
+```toml
+eventcore-types = { git = "https://github.com/jwilger/eventcore", branch = "main" }
+```
+
 Start `src/automation.rs` with the read model:
 
 ```rust,ignore
@@ -79,17 +87,13 @@ once. That property is called *idempotency*, and the command gets it from the
 stream, with no bookkeeping of which events the automation has already
 handled.
 
-An empty result is checked less strictly than a write. The in-memory store
-still compares the versions the command read with the current ones and retries
-on a difference. The SQLite, PostgreSQL and file stores return success for an
-empty append without checking anything, a known defect
-([#58](https://github.com/jwilger/eventcore/issues/58)). On those stores,
-"nothing to reserve" means nothing as of the command's read, and a return
-recorded a moment later goes unnoticed by that execution. The automation
-tolerates this because the list, and not any single execution, decides when
-the work is finished: the copy stays on it until `CopyReserved` is projected.
+Even when `handle` returns an empty list, the store checks the copy's
+version. If the desk takes the copy back between the read and the empty
+append, the attempt conflicts and `execute` retries. The next attempt can
+reserve the copy. A return *after* the check is work for a later pass of the
+automation, so the list still matters.
 [Commands that emit nothing](../concepts/command-execution.md#commands-that-emit-nothing)
-explains the defect.
+shows the race in a test.
 
 ## One pass
 
@@ -106,18 +110,21 @@ A pass joins the two halves, which completes the file except for the loop:
 {{#include ../../../../eventcore-examples/tests/library/automation.rs:pass}}
 ```
 
-A pass runs the to-do projection in batch mode, which processes one page of
-the events recorded since the last pass (at most 1,000, so a longer backlog
-is worked off over several passes) and returns. The pass then takes a copy of
-the list and issues `ReserveCopy` for each entry. Each command goes through
-`execute` with a retry policy like any other, so a desk lending the same copy
-at the same moment is handled by the version check.
+A pass runs the to-do projection in batch mode, reading from the last
+checkpoint until a page comes back empty. Only then does it copy the list
+and issue `ReserveCopy` for each entry. If writes keep the projection busy
+indefinitely, the pass never gets to the commands. For a busy library, run
+the projection continuously on a separate task and check the list on a timer.
 
-The `where` clause is what `run_projection` asks of a store, beyond
-`EventStore`: the ability to read events across streams, to keep checkpoints,
-and to grant leadership. Every store in this book provides all three. The
-traits come from `eventcore-types`, like `EventStore`
-([#64](https://github.com/jwilger/eventcore/issues/64)).
+Each command goes through `execute` with a retry policy like any other, so a
+desk lending the same copy at the same moment is handled by the version check.
+
+The `where` clause names the traits the pass needs. `eventcore::EventStore`
+lets it execute commands. For `run_projection`, import `EventReader`,
+`CheckpointStore` and `ProjectorCoordinator` from `eventcore_types` to read
+across streams, keep checkpoints and grant leadership. You only need those
+imports because the pass is generic over the store; calling `run_projection`
+with a concrete store does not require them.
 
 ## Test it
 

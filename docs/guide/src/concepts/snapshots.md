@@ -48,9 +48,11 @@ replay for that execution.
 
 `serialize_command_state_snapshot` and `deserialize_command_state_snapshot`
 convert the state to and from a `serde_json::Value`, and deserializing what
-was serialized must give a state that behaves identically. If you return a
-snapshot ID and leave these two at their defaults, every execution fails with
-a `ValidationError`, whatever the length of the stream.
+was serialized must give a state that behaves identically. Both defaults
+return `ValidationError`. Leaving the default serializer in place fails even
+a short replay: EventCore serializes a checkpoint after each stream. Leaving
+the default deserializer in place forces a full replay whenever EventCore
+tries to restore saved state.
 
 ### Choosing the snapshot ID
 
@@ -66,17 +68,11 @@ because two different commands over the same stream have different `State`
 types, hence the `reserve-copy` prefix. And it carries a version of the
 state's shape, hence `v1`.
 
-The shape version exists because of a known defect ([#71]). If
-`deserialize_command_state_snapshot` returns an error, the command fails with
-that error. EventCore does not fall back to replaying the stream, and it has
-no operation that deletes a snapshot. An incompatible change to
-`ReservationState` deployed under the old key therefore breaks every
-execution for every copy that has a snapshot, until code with a different key
-is deployed. Changing `v1` to `v2` makes the new code look for snapshots that
-do not exist yet, find none, and replay. Do the same when you change `apply`
-in a way that alters the state earlier events produce. Nothing fails in that
-case, which is worse: the stored state is wrong, and only a new key makes
-EventCore stop using it. Old snapshots stay in the store, unused.
+Change `v1` to `v2` when you make an incompatible change to `ReservationState`
+or change what `apply` computes from earlier events. EventCore can recover
+when the old state fails to decode. It cannot tell that a field which still
+decodes now means something different. A new key forces a replay rather than
+silently using the wrong state. Old snapshots stay in the store, unused.
 
 ## When a snapshot is written and used
 
@@ -84,22 +80,24 @@ With a snapshot ID in hand, `execute` replaces the read phase of each attempt
 with these steps:
 
 1. **Load** the snapshot stored under the ID.
-2. **If there is none**, replay all streams in the usual order. If the total
+2. **If there is no usable snapshot**, replay all streams in the usual order. If the total
    number of events folded, across all streams, is at least
    [`COMMAND_STATE_SNAPSHOT_REFRESH_THRESHOLD`](https://docs.rs/eventcore/latest/eventcore/constant.COMMAND_STATE_SNAPSHOT_REFRESH_THRESHOLD.html)
    (100), save a snapshot of the result.
-3. **If there is one**, restore it and read, for each stream, only the events
+3. **If it is usable**, restore it and read, for each stream, only the events
    after the version the snapshot recorded. If any stream has new events, fold
    them in and save a replacement snapshot. If none has, use the stored state
    as it is and save nothing.
-4. **Continue as usual**: call `handle`, append with the expected versions,
-   and retry on a version conflict.
+4. **Continue as usual**: call `handle` and follow the same
+   [append and retry rules](command-execution.md#the-lifecycle-of-one-attempt)
+   as for a full replay.
 
-The threshold governs only the first snapshot. Once a snapshot exists, it is
-replaced whenever an execution finds new events, however few.
+The threshold applies to a full replay, including one that rebuilds an
+unusable snapshot. When catching up a usable snapshot, even one new event
+triggers a save.
 
 The snapshot is saved before `handle` runs, and it is kept whatever `handle`
-then decides. It records what the streams contained, which stays true even if
+then decides. It records how far the command read in each stream, even if
 this command is refused, returns no events, or loses a race. The test below
 runs `ReserveCopy` twice against a copy with a long history. The second run
 records nothing, and the snapshot still moves forward:
@@ -138,39 +136,75 @@ same state in either order, as
 Dynamically discovered streams go through the same mechanism. Before using a
 snapshot, EventCore derives the replay order again from the declarations and
 the resolver, using the checkpoint states, and checks that it matches the
-order the snapshot was built in. If it does not, the snapshot is ignored for
-that execution and the streams are replayed in full.
+order the snapshot was built in. Each checkpoint must list exactly the
+streams folded so far, at the versions recorded in the final snapshot.
+Otherwise, a checkpoint that reports version 49 for a state that already
+includes event 50 could cause event 50 to be folded twice. A mismatch in
+order or versions triggers a warning and a full replay. This check cannot
+detect arbitrary changes to the state that still decode successfully.
+
+The [stream limit](streams.md#discovering-streams-at-run-time) applies even
+when a snapshot covers the whole history. Declared and discovered streams
+count once per distinct ID in the attempt. A cached stream set that exceeds
+`RetryPolicy::max_streams` triggers full replay: newer events may have changed
+which streams are needed. If the actual declarations or discoveries exceed
+the limit, `execute` returns `CommandError::ValidationError` without calling
+`handle`, saving a snapshot, appending events or retrying.
+
+### When a snapshot cannot be decoded
+
+Return an error from `deserialize_command_state_snapshot` if you cannot
+interpret the saved state. For example, return `CommandError::ValidationError`
+for an unsupported schema. Unlike in 3.1.0, `execute` logs a warning with
+`snapshot_id` and discards the entire snapshot for this attempt. This applies
+to the final state and to any replay checkpoint, including one decoded to
+check the replay order or reconstruct which streams the resolver discovered.
+
+The fold starts over from `State::default()` and the declared streams.
+EventCore reads each stream from its first event and discovers related
+streams afresh. At 100 or more events in total it saves the rebuilt snapshot
+under the same ID, subject to the [coverage check](#conflicts-and-correctness).
+Below 100 it saves nothing, so a later execution may warn and replay again.
+
+The store can also fail to parse the snapshot record itself, before the
+command sees any state. PostgreSQL, SQLite and the file store warn and treat
+such a record as absent, both on load and when comparing versions for a
+save. There are no usable versions to protect in that case.
+
+The fallback is specific to the cache. An I/O or database failure, an
+undecodable **event**, an error from `serialize_command_state_snapshot` or
+a failed replacement write still stops the command before `handle` runs.
 
 ## Conflicts and correctness
 
-On the in-memory, SQLite and PostgreSQL stores a snapshot does not weaken the
-consistency guarantee. The expected versions sent with the append are the
+A snapshot does not weaken the consistency guarantee. The expected versions
+sent with the append are the
 snapshot's versions plus the events read since, so they are the true versions
 as of this attempt's read, and the store checks them exactly as it does for a
-full replay. A stale snapshot cannot cause a stale decision, because the tail
-is always read. The file store is the exception after a merge, described
-[below](#which-backends-store-snapshots).
+full replay. The tail is always read. The file store also checks that a
+[merge has not changed the saved prefix](#which-backends-store-snapshots).
 
-After a version conflict, the retry loads the snapshot again and reads the
-tail again, which makes retries cheaper than without a snapshot: only the
-events that caused the conflict are folded.
+The store checks every expected version even when `handle` returns no
+events. If `handle` returns an error, `execute` makes the same check with an
+empty append whenever the attempt read more than one distinct stream. A
+version conflict in either case follows the usual retry policy. Each retry
+loads the snapshot again and catches up from the first changed stream.
 
-A store replaces a stored snapshot only when the new one covers at least the
-stored version of every stream the stored one lists. A slow attempt that read
-older history therefore cannot overwrite a newer snapshot with an older one.
+For a valid record, the replacement must cover at least the stored version
+of every stream in that record. This holds even if the command cannot decode
+the state inside it. A slow attempt that read older history therefore cannot
+overwrite a newer snapshot with an older one.
 The rule has a consequence for snapshot IDs: if two executions under one key
 read different sets of streams, the snapshot from one may never be replaced by
 the other, which is one more reason the key must determine the streams.
 
-### What the snapshot path does not report
+### Observing snapshot retries
 
-A command with a snapshot ID is observed less well than one without, a known
-defect ([#63]). The [metrics hook](concurrency.md#observing-retries) is called
-with the declared streams only and not the discovered ones, and no `tracing`
-events are emitted for retries, for success or for exhausted retries, so a
-dashboard built on EventCore's retry warnings shows a snapshotted command as
-never conflicting. Until that is fixed, count retries for these commands from
-`ExecutionResponse::attempts()` and from `ConcurrencyError` at the call site.
+After 3.1.0, snapshot-enabled commands emit the same [success, retry and
+exhaustion events](../how-to/observability.md#commands) as ordinary commands.
+The [metrics hook](concurrency.md#observing-retries) includes discovered streams
+in read order, even when a tail read found no new events. Falling back to full
+replay within an attempt does not count as a retry.
 
 ## Which backends store snapshots
 
@@ -183,29 +217,41 @@ never conflicting. Until that is fixed, count retries for these commands from
 
 An event store that does not implement snapshot storage inherits default
 methods that load nothing and save nothing, so a command with a snapshot ID
-still works there and replays in full every time. The store wrappers in
-`eventcore-testing`, `DeterministicConflictStore` and `ChaosEventStore`, do
-not forward the snapshot methods and fall back to those defaults, a known
-defect ([#92]): a test that runs a snapshotted command through either one
-exercises full replay and never touches a snapshot. Test snapshot behavior
-against the store itself, as the test above does. The backend contract suite,
-for its part, fails a custom store that relies on the defaults, also a known
-defect ([#77]), which
-[Write an event store backend](../how-to/custom-backend.md) covers.
+still works there and replays in full every time.
 
-Snapshot storage is on the execution path. If loading or saving a snapshot
-fails, the command fails with an `EventStoreError` before `handle` runs, even
-though the events themselves could have been read, so a command that opts in
-is exposed to one more kind of outage than one that does not.
+**After 3.1.0**, `DeterministicConflictStore` and `ChaosEventStore` forward
+`read_stream_after`, `load_command_state_snapshot` and
+`save_command_state_snapshot` to the wrapped store. To test reuse, seed 100
+events and [force one conflict](../how-to/testing-failures.md#force-a-version-conflict).
+The first attempt can save a snapshot before its append is rejected. With
+no other writes, the retry can restore it without folding those events
+again. Use `inner()` to inspect the saved record without risking an injected
+failure: `ChaosEventStore` can fail snapshot loads, saves and tail reads.
 
-> **Warning:** The file store does not invalidate snapshots when a `git merge`
-> changes history, a known defect ([#61]). A merge can place another clone's
-> events ahead of local ones in a stream's order. A snapshot taken before the
-> merge then holds state folded from a history that no longer exists, and a
-> command that restores it can decide on that state and commit. If you use
-> snapshots with a file store that is merged, delete the files in
-> `.eventcore/snapshots/` after each merge, while the store is closed. They
-> are rebuilt on demand.
+For a custom store that keeps the defaults, pass `snapshots = disabled` to
+[`backend_contract_tests!`](../how-to/custom-backend.md#prove-it-with-the-contract-suite).
+The suite checks that a save succeeds but a subsequent load still returns
+`None`. Otherwise it checks that the newest snapshot survives a stale save.
+
+Snapshot storage is on the execution path. A storage failure stops the
+command before `handle` runs, even if all events are readable. Look for
+`Operation::LoadCommandStateSnapshot` or `Operation::SaveCommandStateSnapshot`
+on the [store failure](../reference/errors.md#eventstoreerror). A storage
+failure reading the stream after the snapshot still reports
+`Operation::ReadStream`.
+
+A file-store merge can change which events are the first 100 in a stream.
+Suppose a hold from another desk lands before the hundredth event. Restoring
+state at version 100 and reading only the tail would miss the hold and fold
+one of the original events twice. The file store checks a fingerprint of the
+ordered event IDs through each saved version. If any prefix changed or is
+now shorter, the entire snapshot counts as absent, including for the next
+save. A command replays in full and can save a replacement even at lower
+versions. A new event *after* the saved prefix only requires normal catch-up.
+
+Files written by EventCore 3.1.0 lack these fingerprints and are ignored.
+[Pause work before merging](../how-to/file-store.md#prepare-the-directory),
+then refresh or reopen the store to check snapshots against the new history.
 
 ## What must not go in a snapshot
 
@@ -224,8 +270,8 @@ the next execution that restores it.
 Do not include more than `handle` needs, because the state is serialized and
 deserialized often. A full replay serializes it once per stream to build the
 replay checkpoints, whether or not a snapshot ends up being saved, and an
-execution that uses a snapshot deserializes one checkpoint per stream and
-serializes again if it finds new events. A state that keeps every past loan
+execution that uses a snapshot decodes the final state and all checkpoints
+before reading any tails. It serializes again if it finds new events. A state that keeps every past loan
 so as to count the open ones turns a cheap fold into an expensive snapshot.
 
 ## When to leave snapshots off
@@ -256,9 +302,3 @@ a stream, so a history that grows without end is bounded only by how you
 choose stream IDs.
 [Design guidelines](design-guidelines.md#bound-a-long-history-by-starting-a-new-stream)
 shows how to start a new stream for each period.
-
-[#61]: https://github.com/jwilger/eventcore/issues/61
-[#63]: https://github.com/jwilger/eventcore/issues/63
-[#71]: https://github.com/jwilger/eventcore/issues/71
-[#77]: https://github.com/jwilger/eventcore/issues/77
-[#92]: https://github.com/jwilger/eventcore/issues/92

@@ -30,7 +30,7 @@ To use another database, set `DATABASE_URL`:
 DATABASE_URL="postgres://user:password@host:5432/dbname" cargo run -p eventcore-demo
 ```
 
-The program creates EventCore's schema with `PostgresEventStore::migrate()`,
+The program creates EventCore's schema with `PostgresEventStore::try_migrate()`,
 which is idempotent, and then runs a fixed script:
 
 1. It opens an account for Alice and one for Bob, each in a stream of its own.
@@ -40,15 +40,16 @@ which is idempotent, and then runs a fixed script:
    `TransactionHistory` read model.
 5. It prints each balance and the transaction log from that read model.
 
-Every run opens two new accounts. The events of earlier runs stay in the
-database, and so does the projector's checkpoint, while the read model lives
-in the program's memory. A second run against the same database therefore
-reports only the two accounts it opened, although the store holds more
-([#125](https://github.com/jwilger/eventcore/issues/125)).
+Use a dedicated database and run one demo at a time. Every run opens two
+new accounts and reports the whole bank history in delivery order. Starting
+with an empty store, the first run reports two accounts and 1,250 cents.
+The second reports four accounts, twelve log entries and 2,500 cents.
 
-The program prints the connection string it uses, password included
-([#130](https://github.com/jwilger/eventcore/issues/130)), so keep its output out of shared logs when `DATABASE_URL` holds a
-real credential.
+The connection message shows the host, port and database. It omits the user,
+password and URL query string. Use a `postgres://` or `postgresql://` URL.
+Percent-encode reserved characters in credentials and any `@` in the database
+name. On a connection failure, check `DATABASE_URL` and the server logs; the
+demo does not echo the server's authentication error.
 
 ## What it shows
 
@@ -79,6 +80,16 @@ an ordered log of transactions. `eventcore::run_projection` drives it. The
 read model is computed separately from the state each command folds for its
 own decision, so the two can change independently.
 
+The history lives only in memory, but PostgreSQL retains the checkpoint.
+`ProjectionConfig::from_beginning()` ignores that checkpoint on each start
+and saves progress as usual during replay. Resuming instead would leave
+older accounts out of the new, empty history.
+
+The demo uses the legacy runner, deprecated on PostgreSQL. It emits a
+tracing warning, which the demo does not display. Its UUID cursor can miss
+events if writes overlap or clocks differ. For a
+production PostgreSQL read model, use the [transactional runner](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres-transactional-projections.md).
+
 ### Domain types
 
 | Concept        | Type                  | Notes                                                      |
@@ -103,7 +114,9 @@ cargo test -p eventcore-demo --test postgres_e2e_test
 `tests/bank_account_test.rs` covers opening, depositing and withdrawing, the
 refusals for a low balance and an unopened account, and the transfer. Its two
 transfer tests show the atomic write: after a successful transfer both
-balances have changed, and after a refused one neither has. `tests/postgres_e2e_test.rs` runs the same flow against PostgreSQL.
+balances have changed, and after a refused one neither has.
+`tests/postgres_e2e_test.rs` runs the same flow against PostgreSQL and
+checks the CLI report across two runs in an isolated schema.
 
 ## Code layout
 

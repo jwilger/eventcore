@@ -132,27 +132,24 @@
 //! | [`scenario`] | [`TestScenario`], [`ScenarioResult`] | Specify one command as Given events, When command, Then events or refusal. |
 //! | [`event_collector`] | [`EventCollector`] | Read the events of all streams through a projection. |
 //! | [`deterministic`] | [`DeterministicConflictStore`] | Make the next *n* appends report a version conflict, to test retries and retry exhaustion. |
-//! | [`chaos`] | [`ChaosEventStore`], [`ChaosConfig`], [`ChaosEventStoreExt`] | Fail stream reads and appends at random, to test what a command leaves behind when the store fails. |
+//! | [`chaos`] | [`ChaosEventStore`], [`ChaosConfig`], [`ChaosEventStoreExt`] | Fail stream reads, appends and command-state snapshot operations at random. |
 //! | [`contract`] | [`backend_contract_tests!`] and the functions behind it | Check that a backend's `EventStore`, `EventReader`, `CheckpointStore` and `ProjectorCoordinator` behave as EventCore requires. |
 //! | [`projection_contract`] | [`transactional_projection_contract`] and related functions | Check a runner that commits a projector's effect and its progress in one transaction. |
 //!
 //! # Limits to know before relying on a green test
 //!
-//! - The backend contract suite never runs two appends at the same time, so a
-//!   store that checks versions and then writes without a lock passes it
-//!   ([#108](https://github.com/jwilger/eventcore/issues/108)). The
+//! - The backend contract suite races appends through one shared store, not
+//!   through independently opened handles to the same storage. The
 //!   [`contract`] module lists what else it leaves untested.
-//! - [`DeterministicConflictStore`] and [`ChaosEventStore`] do not forward the
-//!   snapshot methods of `EventStore`, so a command that uses command-state
-//!   snapshots runs without them when wrapped
-//!   ([#92](https://github.com/jwilger/eventcore/issues/92)).
-//! - Every [`EventCollector`] has the same projector name, so a second
-//!   collector run against the same store receives only the events recorded
-//!   since the first
-//!   ([#65](https://github.com/jwilger/eventcore/issues/65)).
-//! - [`TestScenario`] and [`EventCollector`] read through one batch-mode
-//!   projection run, which delivers at most 1,000 events
-//!   ([#56](https://github.com/jwilger/eventcore/issues/56)).
+//! - [`DeterministicConflictStore`] and [`ChaosEventStore`] forward snapshot
+//!   operations and inject faults only on the command side. Projections use
+//!   the wrapped backend's reads, checkpoints and leadership unchanged.
+//! - [`EventCollector::new`] reads independently. Only reuse the same name
+//!   with [`EventCollector::named`] if you intend to resume from a checkpoint.
+//!   Check the projection result before asserting on the vector;
+//!   [`TestScenario::when`] panics if collection fails.
+//! - [`TestScenario`] and [`EventCollector`] collect all available pages
+//!   in a single batch run, so allow space for the full result.
 //!
 //! # Guide
 //!
@@ -171,6 +168,7 @@ pub mod deterministic;
 pub mod event_collector;
 pub mod projection_contract;
 pub mod scenario;
+mod wrappers;
 
 pub use chaos::*;
 pub use contract::*;

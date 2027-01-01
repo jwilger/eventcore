@@ -59,6 +59,52 @@ async fn command_state_snapshots_survive_reopen_and_do_not_regress() {
 }
 
 #[tokio::test]
+async fn concurrent_repairs_from_independent_connections_keep_the_newer_snapshot() {
+    // Given two stores sharing a file with an unreadable snapshot
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let config = SqliteConfig {
+        path: dir.path().join("snapshots.db"),
+        encryption_key: None,
+    };
+    let first = SqliteEventStore::new(config.clone()).expect("open");
+    first.migrate().await.expect("migrate");
+    let second = SqliteEventStore::new(config.clone()).expect("second connection");
+    let id = CommandStateSnapshotId::try_new("accounts::state").expect("snapshot ID");
+    let _ = rusqlite::Connection::open(config.path)
+        .expect("open for import")
+        .execute(
+            "INSERT INTO eventcore_command_state_snapshots (snapshot_id, snapshot_data, updated_at)
+             VALUES (?1, 'not JSON', CURRENT_TIMESTAMP)",
+            [id.as_ref()],
+        )
+        .expect("import snapshot");
+    let stream = StreamId::try_new("one").expect("stream ID");
+    let at = |version| {
+        CommandStateSnapshot::new(
+            json!({"balance": version}),
+            HashMap::from([(stream.clone(), StreamVersion::new(version))]),
+        )
+    };
+
+    // When both writers try to repair the same row
+    let (newer, stale) = tokio::join!(
+        first.save_command_state_snapshot(id.clone(), at(3)),
+        second.save_command_state_snapshot(id.clone(), at(2)),
+    );
+    newer.expect("newer save");
+    stale.expect("stale save");
+
+    // Then the second writer compared against the first writer's repair
+    let loaded = first
+        .load_command_state_snapshot(id)
+        .await
+        .expect("load")
+        .expect("repaired");
+    assert_eq!(loaded.state, at(3).state);
+    assert_eq!(loaded.stream_versions, at(3).stream_versions);
+}
+
+#[tokio::test]
 async fn read_stream_after_seeks_past_the_exclusive_version() {
     // Given: a stream with three persisted events.
     let store = SqliteEventStore::in_memory().expect("store opens");

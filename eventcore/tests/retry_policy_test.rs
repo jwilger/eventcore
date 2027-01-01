@@ -34,6 +34,7 @@ impl Event for TestEvent {
 /// Simple command for testing
 struct TestCommand {
     stream_id: StreamId,
+    snapshots: bool,
 }
 
 impl CommandStreams for TestCommand {
@@ -45,6 +46,19 @@ impl CommandStreams for TestCommand {
 impl CommandLogic for TestCommand {
     type Event = TestEvent;
     type State = ();
+
+    fn command_state_snapshot_id(&self) -> Option<eventcore::CommandStateSnapshotId> {
+        self.snapshots
+            .then(|| eventcore::CommandStateSnapshotId::try_new("retry").unwrap())
+    }
+
+    fn serialize_command_state_snapshot(&self, _: &()) -> Result<serde_json::Value, CommandError> {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn deserialize_command_state_snapshot(&self, _: serde_json::Value) -> Result<(), CommandError> {
+        Ok(())
+    }
 
     fn apply(&self, state: Self::State, _event: &Self::Event) -> Self::State {
         state
@@ -106,6 +120,95 @@ impl EventStore for ConflictNTimesStore {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn custom_delay_caps_only_exponential_retries_even_when_the_base_overflows() {
+    use eventcore::{BackoffStrategy, DelayMilliseconds};
+    // Given two retries with an overflowing exponential base or a fixed delay
+    let huge = BackoffStrategy::Exponential {
+        base_ms: DelayMilliseconds::new(u64::MAX),
+    };
+    let fixed = BackoffStrategy::Fixed {
+        delay_ms: DelayMilliseconds::new(19),
+    };
+    for snapshots in [false, true] {
+        for (strategy, cap, expected) in [(huge, 7, 14), (huge, 0, 0), (fixed, 0, 38)] {
+            let policy = RetryPolicy::new()
+                .max_delay(DelayMilliseconds::new(cap))
+                .backoff_strategy(strategy);
+            let command = TestCommand {
+                stream_id: test_stream_id(),
+                snapshots,
+            };
+            // When two attempts conflict
+            let start = tokio::time::Instant::now();
+            let response = execute(ConflictNTimesStore::new(2), command, policy)
+                .await
+                .unwrap();
+            // Then each retry sleeps for the adjusted delay, even without a metrics hook
+            assert_eq!(response.attempts(), 3);
+            assert_eq!(start.elapsed().as_millis(), expected);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_zero_delay_still_stops_at_the_retry_limit() {
+    for snapshots in [false, true] {
+        // Given two conflicts but only one retry
+        let store = ConflictNTimesStore::new(2);
+        let policy = RetryPolicy::new()
+            .max_retries(1)
+            .max_delay(eventcore::DelayMilliseconds::new(0));
+        let command = TestCommand {
+            stream_id: test_stream_id(),
+            snapshots,
+        };
+        // When the retry is immediate
+        let result = execute(&store, command, policy).await;
+        // Then the second conflict still ends the command
+        assert!(matches!(result, Err(CommandError::ConcurrencyError(1))));
+        assert_eq!(*store.conflict_count.lock().await, 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn exponential_retries_stop_growing_after_five_seconds() {
+    struct Delays(Arc<Mutex<Vec<u64>>>);
+    impl MetricsHook for Delays {
+        fn on_retry_attempt(&self, ctx: &RetryContext) {
+            self.0.lock().unwrap().push(ctx.delay_ms.into_inner());
+        }
+    }
+
+    for snapshots in [false, true] {
+        // Given twenty conflicts and enough retries to recover
+        let delays = Delays(Default::default());
+        let captured = delays.0.clone();
+        let policy = RetryPolicy::new().max_retries(20).with_metrics_hook(delays);
+        let command = TestCommand {
+            stream_id: test_stream_id(),
+            snapshots,
+        };
+
+        // When the clock advances through the retries
+        let start = tokio::time::Instant::now();
+        let response = execute(ConflictNTimesStore::new(20), command, policy)
+            .await
+            .unwrap();
+
+        // Then both the reported and actual delays are bounded, including jitter
+        assert_eq!(response.attempts(), 21);
+        let recorded = captured.lock().unwrap();
+        assert_eq!(recorded.len(), 20);
+        assert!(recorded.iter().all(|&ms| ms <= 5000));
+        assert_eq!(&recorded[10..], &[5000; 10]);
+        assert_eq!(
+            start.elapsed().as_millis(),
+            u128::from(recorded.iter().sum::<u64>())
+        );
+    }
+}
+
 /// Integration test: Verify MetricsHook receives correct RetryContext values.
 ///
 /// This test validates that the retry attempt counter is correctly calculated
@@ -140,6 +243,7 @@ async fn metrics_hook_receives_correct_attempt_numbers() {
     let stream_id = test_stream_id();
     let command = TestCommand {
         stream_id: stream_id.clone(),
+        snapshots: false,
     };
 
     // When: Execute command that will retry 3 times

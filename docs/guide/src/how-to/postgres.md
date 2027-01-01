@@ -12,24 +12,29 @@ commands.
 
 The backend lives in the `eventcore-postgres` crate. The `postgres` feature of
 `eventcore` re-exports it as `eventcore::postgres`, which keeps the two
-versions in step.
+versions in step. This guide uses the development branch after 3.1.0. Use
+the same Git revision for all EventCore crates and commit `Cargo.lock`.
 
 ```toml
 [dependencies]
-eventcore = { version = "3.1", features = ["postgres"] }
+eventcore = { git = "https://github.com/jwilger/eventcore", branch = "main", features = ["postgres"] }
 ```
 
-The backend talks to the server through [SQLx](https://docs.rs/sqlx) 0.8 on
-Tokio with rustls. SQLx types appear in its API and are not re-exported
-([#85]), so add `sqlx` as a dependency of your own if you build the
-connection pool yourself or name SQLx's error types.
+The backend uses [SQLx](https://docs.rs/sqlx/0.8) 0.8 on Tokio with rustls.
+Import `Pool`, `PgPool`, `Postgres`, `Transaction`, `Error` and `MigrateError`
+from `eventcore::postgres` (or `eventcore_postgres` if you depend on the
+backend directly). You can name the types in the backend's public API without
+adding `sqlx`. For queries or `PgPoolOptions`, add [SQLx 0.8](postgres-transactional-projections.md#dependencies)
+so your code uses the same pool and transaction types.
 
 ## Connect and migrate
 
 [`PostgresEventStore::new`][store] takes a connection URL, opens a pool with
 the default settings, and returns
 [`PostgresEventStoreError::ConnectionFailed`][store-error] when the server
-cannot be reached. Connecting does not touch the schema; `try_migrate` does.
+cannot be reached. No PostgreSQL constructor runs migrations. On a fresh
+schema, connect as the owner and call `try_migrate` before using the store.
+For an existing 3.1.0 installation, [upgrade the ledger first](#upgrade-a-310-database).
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_backends/postgres.rs:connect}}
@@ -47,17 +52,17 @@ but does not show that the migrations have run or that the role may write.
 
 `migrate()` and `ping()` call the `try_` variants and panic on an error.
 
-`try_migrate` returns `sqlx::migrate::MigrateError`, which propagates with
-`?` into a boxed error as it is. Naming the type requires `sqlx` with its
-`migrate` feature, and that does not resolve in a build that also enables
-EventCore's `sqlite` feature, because both then link a native SQLite
-library. Such a build cannot match on the error's variants ([#85]).
+`try_ping` returns `eventcore::postgres::Error` on failure, and `try_migrate`
+returns `eventcore::postgres::MigrateError`. Match migration errors directly,
+even when the application also enables `sqlite`. You do not need SQLx's
+`migrate` feature just to name the error.
 
 ## What the migrations create
 
-EventCore embeds seven migrations and applies them with SQLx's migrator. They
-create these objects in the schema that is first on the connection's
-`search_path`.
+The development version embeds nine event-store migrations. Version 3.1.0
+has only the first seven. Put the target schema first in `search_path` on
+**every** connection, both for the migration role and for the application.
+The following objects belong in that schema:
 
 | Object | Purpose |
 | --- | --- |
@@ -65,61 +70,99 @@ create these objects in the schema that is first on the connection's
 | `eventcore_events_stream_version_idx`, `eventcore_events_stream_idx` | A unique index on `(stream_id, stream_version)` and an index on `stream_id`. |
 | `eventcore_version_trigger` | Before each insert, assigns the next gap-free version in the stream and raises SQLSTATE `P0001` if the stream is not at the version the writer expected. |
 | `eventcore_prevent_update_trigger`, `eventcore_prevent_delete_trigger` | Raise SQLSTATE `P0002` for any `UPDATE` or `DELETE` of an event row. |
+| `eventcore_prevent_truncate_trigger` | A `BEFORE TRUNCATE` statement trigger. Raises SQLSTATE `P0002` even when `eventcore_events` is empty. |
 | `eventcore_subscription_versions`, with `eventcore_subscription_versions_updated_at_idx` | One row per projector name with its checkpoint. |
 | `eventcore_command_state_snapshots` | Stored [command-state snapshots](../concepts/snapshots.md). |
-| `_sqlx_migrations` | SQLx's ledger of applied migrations. |
+| `eventcore_schema_versions` | EventCore's ledger of applied event-store migrations: `version`, `description`, `checksum`, `applied_at`. |
 
-> **Warning:** The triggers do not stop `TRUNCATE`, a known defect ([#79]).
-> A role that owns the table or holds the `TRUNCATE` privilege can empty
-> `eventcore_events` in one statement. Privileges are the only protection:
-> connect the application with the
-> [restricted role](#give-the-application-a-restricted-role).
+The triggers guard against accidental changes, not a table owner who can
+remove them. Use a [restricted role](#give-the-application-a-restricted-role)
+for the application.
+
+Command reads deserialize `event_data` directly from PostgreSQL's JSONB
+representation. If 3.1.0 rejected a stored integer such as `u128::MAX` as a
+floating-point value, retry the read after upgrading. No rewrite is needed
+when the exact integer is already in JSONB.
 
 ### When to run them
 
-`try_migrate` is idempotent: SQLx takes an advisory lock, compares the ledger
-with the embedded migrations, and applies only the missing ones. Calling it
-from every instance at startup is therefore safe when the application
-connects as the role that owns the schema. With a restricted role, run the
-migrations from a separate deploy step under the owning role and leave the
-call out of the service. A new EventCore release may add migrations, so run
-`try_migrate` after every upgrade, before the new code serves traffic.
+Run `try_migrate` as the owner on first deployment and after each upgrade,
+before serving traffic. It checks the ledger against the embedded migrations
+and applies only the missing ones. Your application can use SQLx migrations
+in the same schema: EventCore neither creates nor writes `_sqlx_migrations`.
+[Transactional projections](postgres-transactional-projections.md#the-two-sides)
+have separate migrations and a separate ledger.
 
-> **Warning:** EventCore's migrator cannot share the `_sqlx_migrations` table
-> with another SQLx migrator, a known defect ([#86]). SQLx refuses to run
-> when the ledger contains a version it does not know, so a row written by
-> your application's own `sqlx::migrate!` makes `try_migrate` fail, and
-> EventCore's rows do the same to your migrator. Give EventCore a database or
-> a schema of its own, selected through the connection's `search_path`, or
-> manage your application's schema with a tool that keeps a different ledger.
+Concurrent calls to `try_migrate` serialize on a transaction-scoped advisory
+lock. Migration transactions use `READ COMMITTED` so a waiting instance sees
+its predecessor's changes, without changing the pool's default isolation.
+EventCore logs before requesting the lock. A failed migration rolls
+back its schema and ledger changes. PostgreSQL releases the lock on commit
+or rollback, even if the connection stays in the pool.
+
+### Upgrade a 3.1.0 database
+
+1. Stop all old migrators, including services that migrate at startup, and
+   close their pools. In 3.1.0 even `PostgresCheckpointStore::new` and
+   `with_config` ran migrations. Do not mix old and new migrators. Back up
+   the database, including `_sqlx_migrations`.
+2. As the owner, put the existing EventCore schema first in `search_path`.
+   Check that both `eventcore_events` and `_sqlx_migrations` are **in that
+   schema**, not just visible farther down the path.
+3. Run the new `try_migrate`. When creating `eventcore_schema_versions`,
+   it adopts **only versions 1 through 7** from `_sqlx_migrations`. It copies
+   successful matching entries without rerunning their DDL, then applies
+   outstanding migrations. A failed legacy entry or a checksum mismatch
+   aborts the upgrade. If you relied on a checkpoint constructor for setup,
+   add an explicit migration step now.
+4. Verify that the new ledger includes versions 8 and 9. Migration 8 blocks
+   `TRUNCATE`, which 3.1.0 allowed. Migration 9 replaces
+   `eventcore_assign_stream_version` so the version trigger reads the latest
+   version without `SELECT ... FOR UPDATE`. Only then remove the old `UPDATE`
+   grant on `eventcore_events` and [check the runtime grants](#give-the-application-a-restricted-role)
+   before restarting the service.
+
+**The old rows remain in `_sqlx_migrations`.** Leave them there unless you
+want to repurpose that ledger for your application's SQLx migrator, which can
+reject unknown versions. In that case, compare each legacy row's version,
+description and checksum with the verified EventCore history. Manually archive
+and remove **only** the confirmed EventCore rows from `_sqlx_migrations`
+before running the application migrator. Never clear the table or delete by
+version range alone: an application migration can have the same number.
 
 ### Give the application a restricted role
 
 Run the migrations as the role that owns the schema, and connect the
-application as a different role that holds these privileges and no others.
+application as a different role. For normal operation it needs these grants:
 
 ```sql
 {{#include ../../../../eventcore-examples/tests/guide_backends/grants.sql:event_store}}
 ```
 
-Appends need `UPDATE` on `eventcore_events` although they update nothing, a
-known defect ([#106]). The version trigger locks the newest row of the stream
-with `SELECT ... FOR UPDATE`, which PostgreSQL allows only to a role that may
-update the table, so with `SELECT` and `INSERT` alone every append fails with
-`StoreFailure`. The update trigger still refuses every actual `UPDATE`, and
-withholding `DELETE` and `TRUNCATE` closes the gap the triggers leave. The
-other two tables hold checkpoints and snapshots, which the store inserts and
-overwrites.
+After migration 9 the application needs only `SELECT` and `INSERT` on
+`eventcore_events`. EventCore takes a transaction-scoped advisory lock per
+stream before checking versions. The unique index on
+`(stream_id, stream_version)` also prevents two inserts from claiming the
+same version.
 
-In the `public` schema of a default installation nothing else needs a grant.
-In a schema of your own, grant `USAGE` on it as well.
+Revoke `UPDATE`, `DELETE` and `TRUNCATE` on **`eventcore_events`** from the
+application role. Check inherited privileges too. Keep `UPDATE` on the
+checkpoint and snapshot tables: the store overwrites those rows.
+
+The role also needs `USAGE` on the schema, granted by default on `public`.
 [Transactional projections](postgres-transactional-projections.md#the-two-sides)
-add tables and grants of their own. A role like this cannot run
-`try_migrate`, which needs the right to create tables even when there is
-nothing left to apply ([#143](https://github.com/jwilger/eventcore/issues/143)). Do not leave the call in a service
-that connects as such a role: after the failure its pool keeps SQLx's
-advisory lock, and every other migration of that database waits until that
-pool is closed ([#142](https://github.com/jwilger/eventcore/issues/142)).
+add tables and grants of their own.
+
+If the service calls `try_migrate` at startup, grant it `SELECT` on the
+event-store ledger as well. On a current schema, `USAGE` and this grant
+suffice for the migration check, without `CREATE`:
+
+```sql
+{{#include ../../../../eventcore-examples/tests/guide_backends/grants.sql:event_store_startup}}
+```
+
+This is optional if only the deploy step calls `try_migrate`. If a migration
+is pending, run it as the owner rather than broadening the service's grants.
 
 ## Configure the pool
 
@@ -132,9 +175,10 @@ long an operation waits for a free connection before it fails, and
 {{#include ../../../../eventcore-examples/tests/guide_backends/postgres.rs:with_config}}
 ```
 
-For anything else SQLx can configure, build the pool yourself and pass it to
-`from_pool`. This is also how you share one pool between EventCore and your
-own queries.
+To share a pool with your own queries, pass a `PgPool` (an alias for
+`Pool<Postgres>`) to `from_pool`. The example uses
+`sqlx::postgres::PgPoolOptions` from the direct SQLx dependency. This also
+lets you configure settings beyond those in `PostgresConfig`:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_backends/postgres.rs:from_pool}}
@@ -153,7 +197,8 @@ connection.
 A running projector holds more. Its leadership is a session-scoped advisory
 lock, which PostgreSQL ties to the connection that took it, so the store
 keeps one connection out of the pool for as long as the projection runs, in
-addition to the connections it borrows to read events and save checkpoints.
+addition to the connections the legacy runner borrows to load the checkpoint
+and read events. It saves checkpoints on the connection that owns the lock.
 
 Size `max_connections` as the number of projectors the process runs, plus
 the number of commands you want in flight at once, plus headroom for
@@ -178,43 +223,99 @@ form, which has a separate key space and cannot collide with them.
 
 ## Run projections
 
-[`run_projection`][run-projection] takes the store itself and behaves as
-[Projections](../concepts/projections.md) describes for every backend:
-delivery is at least once, and a batch-mode run stops after one page of 1,000
-events ([#56]).
+Use [transactional projections](postgres-transactional-projections.md) on
+PostgreSQL. [`run_projection`][run-projection] is **deprecated on this backend**:
+it can miss events permanently, so even at-least-once delivery is not guaranteed.
+[Moving an existing projector](postgres-transactional-projections.md#move-from-run_projection)
+requires replay, not copying the checkpoint.
+
+For existing applications, the legacy call below still takes the store itself.
+It emits a `WARN` at startup. Batch mode reads pages of up to 1,000 events
+until it sees an empty page. With sustained writes that may never happen.
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_backends/postgres.rs:projection}}
 ```
 
 The checkpoint is a row in `eventcore_subscription_versions` keyed by the
-projector's name. Leadership is exclusive across every process connected to
-the database, and a runner that finds the lock taken returns
-`ProjectionError::LeadershipError` at once.
+projector's name. A legacy runner that finds the name locked returns
+`ProjectionError::LeadershipBusy { projector }` without waiting for the holder.
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_backends/postgres.rs:leadership}}
 ```
 
-The same error comes back, after `acquire_timeout`, when the pool had no
-connection to take the lock on, and the two cases cannot be told apart
-([#94]). When several instances each start every projector, all but one get
-this error and must try again later, or the projector stops for good when the
-leader exits;
-[Run projections in production](projections-in-production.md#run-more-than-one-instance)
-shows the standby loop. If the leader crashes, PostgreSQL releases the lock
+Only `LeadershipBusy` belongs in the
+[standby loop](projections-in-production.md#run-more-than-one-instance).
+If no connection becomes available within `acquire_timeout`, or the lock
+query fails, the runner returns `ProjectionError::CoordinationFailed` with
+the coordinator error as its source. Report that failure.
+
+If the leader crashes, PostgreSQL releases the lock
 when it ends the dead session, which after a network partition depends on the
 server's TCP keepalive settings.
 
-Run projections on a multi-threaded Tokio runtime, where the lock is released
-before `run_projection` returns. On a current-thread runtime the release is
-only scheduled, so a runner that retries immediately may find its own
-previous lock still held ([#91]).
+### Projector leadership
+
+`PostgresEventStore` and `PostgresProjectorCoordinator` use the same session
+advisory lock as the transactional runner and its reset operations. The
+single `bigint` key is the 64-bit FNV-1a hash of the UTF-8 string formed by
+prefixing the projector name with `eventcore:transactional-projection:`.
+Same-name runners exclude one another only in the same database. The
+transactional runner locks its **destination**, so sharing just the event
+source is not enough. Use a direct connection or a
+[session-mode pooler](#size-it-for-what-holds-connections).
+
+The lock prevents a second acquisition only while the owning session lives.
+With `PostgresEventStore`, `run_projection` pings that session after each
+checkpoint load or save, page read and sleep, before resuming the pipeline.
+That includes before applying the next event and before retrying work. If
+the ping fails, the run stops with `ProjectionError::LeadershipLost`. Every
+checkpoint write, including a retry, uses the lock-owning session. A runner
+that loses it cannot advance the checkpoint through a fresh connection.
+
+A ping does not make `apply` atomic with the checkpoint. The session can
+end just after a successful check. A callback can still run while a new
+leader takes over, and an external effect can succeed without its position
+being saved. Make updates safe to replay and deduplicate external effects.
+For atomic read-model changes and progress, use the
+[transactional runner](postgres-transactional-projections.md).
+
+**Stop all old legacy runners before upgrading.** In 3.1.0 they hashed the
+name without the prefix, so an old and a new runner could both take
+leadership. Older runners also saved checkpoints on other connections and
+could continue after losing the session. If you wrap `PostgresEventStore`,
+[forward the coordinator hooks](custom-backend.md#implement-projectorcoordinator)
+to preserve the checks and session-bound writes. `PostgresEventStore` always
+returns `Some` from `save_checkpoint_on_session`, even if the write failed.
+It accepts only a guard acquired for that name by the same store or one of its
+clones. A standalone coordinator or another store, even one built from the
+same pool, cannot supply that guard. The standalone coordinator rejects
+session checkpoint writes with `Some(Err(...))`: it cannot verify which
+checkpoint store to use. Do not pair it with a separate pooled checkpoint
+writer for `run_projection`. Use the combined `PostgresEventStore`.
+
+The transactional key has not changed. Sharing a lock does not
+share progress: [switching runners still requires replay](postgres-transactional-projections.md#move-from-run_projection).
+
+After acquiring leadership, `run_projection` awaits release before returning
+success or failure, even on a current-thread Tokio runtime. If you acquired
+the guard yourself, call `guard.release().await` to unlock explicitly and
+close its connection. A release error goes to the caller of
+`CoordinationGuard::release`; `run_projection` [logs a warning](observability.md#projections)
+and returns the original result.
+
+Cancelling the run or simply dropping the guard discards the connection
+synchronously instead of returning it to the pool. The guard spawns no
+unlock task and is safe to drop even when no Tokio runtime is running.
+PostgreSQL may not notice the disconnect immediately, so a standby may have
+to retry.
 
 `PostgresCheckpointStore` and `PostgresProjectorCoordinator` exist for code
-that calls those traits directly. Build the checkpoint store with
-`from_pool`: its `new` and `with_config` apply every event-store migration as
-a side effect ([#90]).
+that calls those traits directly. Like `PostgresEventStore`, the checkpoint
+store only opens or accepts a pool. Its explicit `try_migrate` and `migrate`
+apply **all** event-store migrations, not just the checkpoint table. If the
+event store has already migrated the same schema, you need not do it again.
 
 ### What `run_projection` can miss here
 
@@ -222,17 +323,22 @@ a side effect ([#90]).
 generates before the transaction commits. With concurrent writers, a
 transaction that generates its identifiers early and commits late can land
 behind a checkpoint that has already moved past it, and the projector never
-sees its events. This is a known defect ([#67]);
+sees its events. Even sequential writes to one stream can do this when the
+second writer's clock runs behind the first writer's. A fresh UUID-ordered
+scan can then return version 2 before version 1. `read_stream` still reads
+by version. [Replaying with `from_beginning()`](projections-in-production.md#rebuild-in-place)
+skips the legacy checkpoint load but does not change UUID order or reset
+transactional progress.
+
+The startup warning is not a detector for missed events ([#67]);
 [Projections](../concepts/projections.md#ordering-and-the-postgresql-caveat)
-describes the window. As on every backend, an event of the projector's own
-type whose payload does not deserialize is also
-[dropped without an error](../concepts/projections.md#which-events-a-projector-receives)
-([#66]).
+describes the window. This differs from a selected event that fails to
+decode: by default, that [stops the run](projections-in-production.md#when-the-event-cannot-be-decoded)
+before the checkpoint advances past it.
 
 If a read model must not miss an event, project it with
 [transactional projections](postgres-transactional-projections.md), which
-read from a delivery sequence assigned in commit order and treat a payload
-that fails to decode as an error.
+read from a delivery sequence assigned in commit order.
 
 ## PostgreSQL versions
 
@@ -253,23 +359,33 @@ your own.
 
 ## Failure modes
 
-`EventStoreError::StoreFailure` names the operation and drops the database
-error ([#95]). The store logs that error through `tracing` at error level
-as `[postgres.database_error]`, so look in your application's log first and
-the server's log second.
+When the store wraps a SQLx failure in `EventStoreError::StoreFailure`,
+it keeps the `eventcore::postgres::Error` as the source. To diagnose an insert failure,
+follow the [source chain](observability.md#diagnose-a-store-failure),
+downcast the cause with `downcast_ref::<eventcore::postgres::Error>()` and check
+`as_database_error()` for a SQLSTATE and constraint name. The store also
+logs the error through `tracing` at ERROR as `[postgres.database_error]`.
+Keep both diagnostics private.
 
 | What you see | Cause | What to do |
 | --- | --- | --- |
 | `PostgresEventStoreError::ConnectionFailed` from a constructor | The server is unreachable, the URL is wrong, or authentication failed. The source error carries SQLx's detail. | Fail startup, or retry with a delay. |
-| `try_migrate` fails, naming a migration version that is missing from the resolved migrations | The `_sqlx_migrations` ledger holds a row this EventCore version does not know: a shared ledger ([#86]), or a database migrated by a newer EventCore. | Separate the ledgers, or upgrade the application. |
-| `try_migrate` fails with "permission denied for schema" | The role may not create tables. | Migrate as the owning role. |
-| `CommandError::EventStoreError` wrapping `StoreFailure` | Any other database error: pool timeout, lost connection, missing table, insufficient privilege, disk full. | `execute` does not retry these. Read the logged error. |
-| The same on every append, with "permission denied for table" in the log | The role lacks a grant, most often `UPDATE` on `eventcore_events` ([#106]). | Grant it, as [described above](#give-the-application-a-restricted-role). |
+| `try_migrate` reports a table exists without `eventcore_events` | Other EventCore tables are present but the event log is missing. | Check `search_path`. If the restore was incomplete, restore the log and its dependent tables from a consistent backup; do not create a blank log. |
+| `try_migrate` returns `MigrateError::Dirty` | A legacy version is marked unsuccessful in `_sqlx_migrations`. | Investigate the failed migration and reconcile the schema with its history before retrying the upgrade. |
+| `try_migrate` returns `MigrateError::VersionMissing` | `eventcore_schema_versions` lists a migration this build does not know, for example after a downgrade. | Check the target schema and use a compatible EventCore version. |
+| `try_migrate` returns `MigrateError::VersionMismatch` | A recorded checksum differs from the embedded migration. | Check the deployment and migration history against your backup. Do not overwrite a checksum to force the check to pass. |
+| A migration fails with "permission denied" | The role lacks schema or ledger access, or the schema needs changes. | Check `search_path` and the [startup grants](#give-the-application-a-restricted-role). Apply pending migrations as the owner. |
+| `CommandError::EventStoreError` wrapping `StoreFailure` | Any other database error: pool timeout, lost connection, missing table, insufficient privilege, disk full. | `execute` does not retry these. Inspect the source or the logged error. |
+| The same on event insert, with "permission denied" (SQLSTATE `42501`) | A grant is missing or the version function still requires `UPDATE` because migration 9 has not run. | Verify migration 9, then check the [runtime grants](#give-the-application-a-restricted-role), including [delivery tables](postgres-transactional-projections.md#the-two-sides) if installed. Do not grant `UPDATE` on the event log. |
 | The same on every command, right after deployment | The migrations have not run. The log says `relation "eventcore_events" does not exist`. | Run `try_migrate`. |
-| `CommandError::ConcurrencyError` on every execution of a command | A trigger or unique index of your own on `eventcore_events` refused the row. The store reports every SQLSTATE `23505` and `P0001` as `VersionConflict`, which `execute` retries until the policy is exhausted, a known defect ([#105]). | Read the `error` field of the logged `[postgres.version_conflict]` warning, which holds the database's message. |
-| `ProjectionError::LeadershipError` | Another runner leads this projector, or the pool had no connection to give. | Retry later; check pool size. |
+| `StoreFailure` on insert with SQLSTATE `23505` or `P0001` | A unique index or trigger rejected an event. Unlike 3.1.0, the store does not infer a conflict from the code alone. | Check the constraint or trigger in `[postgres.database_error]`. `execute` does not retry a `StoreFailure`. |
+| `CommandError::ConcurrencyError` | Another writer changed a registered stream on every attempt. If the version trigger or stream-version index rejects an insert, the store rolls back and verifies the mismatch before reporting a conflict. | Check `stream`, `expected` and `actual` in `[postgres.version_conflict]` and review which commands write that stream. |
+| `ProjectionError::LeadershipBusy` | Another session holds the lock. | Try again later. |
+| `ProjectionError::CoordinationFailed` | The pool was exhausted or the lock request failed. | Inspect the source, connectivity and pool size. |
+| `ProjectionError::LeadershipLost` | The leadership session failed a check during the run. | Inspect the source and restore connectivity. Expect possible replay when a runner takes over. |
 | Commands time out while projectors run | Projectors hold their leadership connections and the pool is exhausted. | Raise `max_connections` or give projectors their own pool. |
-| SQLSTATE `P0002` from your own SQL | Something tried to `UPDATE` or `DELETE` an event. | Record a compensating event instead. |
+| SQLSTATE `42501` from your own `UPDATE`, `DELETE` or `TRUNCATE` on `eventcore_events` | PostgreSQL refused the restricted role before a trigger ran. | Keep the restriction. Correct mistakes by appending events. |
+| SQLSTATE `P0002` from the same operations | The role had permission, but an append-only trigger rejected the row change or `TRUNCATE` statement. | Leave the trigger in place and check the role's grants. |
 
 Version conflicts that `execute` resolves by retrying appear only in logs
 and metrics, as [Observe execution](observability.md) shows.
@@ -278,15 +394,4 @@ and metrics, as [Observe execution](observability.md) shows.
 [store-error]: https://docs.rs/eventcore-postgres/latest/eventcore_postgres/enum.PostgresEventStoreError.html
 [config]: https://docs.rs/eventcore-postgres/latest/eventcore_postgres/struct.PostgresConfig.html
 [run-projection]: https://docs.rs/eventcore/latest/eventcore/fn.run_projection.html
-[#56]: https://github.com/jwilger/eventcore/issues/56
-[#66]: https://github.com/jwilger/eventcore/issues/66
 [#67]: https://github.com/jwilger/eventcore/issues/67
-[#79]: https://github.com/jwilger/eventcore/issues/79
-[#85]: https://github.com/jwilger/eventcore/issues/85
-[#86]: https://github.com/jwilger/eventcore/issues/86
-[#90]: https://github.com/jwilger/eventcore/issues/90
-[#91]: https://github.com/jwilger/eventcore/issues/91
-[#94]: https://github.com/jwilger/eventcore/issues/94
-[#95]: https://github.com/jwilger/eventcore/issues/95
-[#105]: https://github.com/jwilger/eventcore/issues/105
-[#106]: https://github.com/jwilger/eventcore/issues/106

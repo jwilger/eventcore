@@ -18,7 +18,7 @@ Each backend implements `EventStore`, `EventReader`, `CheckpointStore`, and `Pro
 | `EventStore`           | ACID transactions               | WAL mode                         | Mutex-guarded HashMap | One immutable JSONL file per transaction     |
 | `EventReader`          | SQL queries with UUID7 ordering | SQL queries                      | Global log scan       | Read-time linearization of a transaction DAG |
 | `CheckpointStore`      | Dedicated table                 | Dedicated table                  | HashMap               | Per-subscription JSON files (gitignored)     |
-| `ProjectorCoordinator` | Advisory locks (distributed)    | In-memory locks (single-process) | In-memory locks       | OS advisory file locks (`fs4`)               |
+| `ProjectorCoordinator` | Advisory locks (distributed)    | OS advisory locks for files      | In-memory locks       | OS advisory file locks (`fs4`)               |
 
 The file backend additionally exposes a **merge mode** — fork detection and domain-owned reconciliation of histories combined via `git merge` — as file-store-specific API _outside_ the shared traits (ADR-0045). See the [fs-merge-mode](fs-merge-mode.md) blueprint.
 
@@ -36,9 +36,9 @@ Per-backend streaming behavior:
 | Backend    | Read strategy                                                                                                                            |
 | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
 | PostgreSQL | Lazy `sqlx` `query(...).fetch(&pool)` over a cloned pool — rows pulled incrementally (real win)                                          |
-| SQLite     | `spawn_blocking` reads rows and sends them over a bounded `tokio::sync::mpsc` channel (backpressure); the async stream deserializes each |
-| In-Memory  | Per-event downcast + clone materialized under the lock, then yielded one at a time (data already in memory)                              |
-| File       | Per-event deserialize under the index read guard preserving linearization order, then yielded one at a time                              |
+| SQLite     | First query captures the head; each `spawn_blocking` fetches up to 64 rows by version and unlocks before yielding events                 |
+| In-Memory  | Capture the stream length at open, then decode one shared JSON payload per poll outside the mutex                                        |
+| File       | Capture the length in the current index at open, then decode one indexed payload per poll outside the read lock                          |
 
 A per-row/per-event decode failure is yielded as `EventStoreError::DeserializationFailed`, preserving the cross-backend type-mismatch contract.
 
@@ -56,8 +56,8 @@ A per-row/per-event decode failure is yielded as `EventStoreError::Deserializati
 - Database triggers enforce immutability (reject UPDATE/DELETE)
 - Version checking via session-level config + trigger (atomic within transaction)
 - Advisory locks (`pg_try_advisory_lock`) for distributed projector coordination
-- FNV-1a hash of subscription name for lock key
-- Guard releases lock via `pg_advisory_unlock()` on drop
+- Both runners and reset use the FNV-1a hash of `eventcore:transactional-projection:` plus the name in the same database. Stop 3.1.0 legacy processes before migrating; their key lacks the prefix.
+- Await `CoordinationGuard::release()` for a confirmed unlock. On cancellation, dropping the guard discards the session; PostgreSQL releases the lock when it detects disconnection.
 
 **Files:** `eventcore-postgres/src/lib.rs`
 
@@ -75,19 +75,22 @@ A per-row/per-event decode failure is yielded as `EventStoreError::Deserializati
 - `from_connection` constructor on `SqliteEventStore` and `SqliteCheckpointStore`
   for bring-your-own-connection setups
 - WAL journaling mode for better read concurrency (applied to crate-built connections)
-- Manual version checking (no trigger-based validation)
-- In-memory coordination locks (single-process only)
+- `BEGIN IMMEDIATE` before comparing versions for writes, including across connections. Validation-only batches use a read transaction. Lock timeouts are not version conflicts.
+- File-backed event stores take a nonblocking OS lock per projector in
+  `<canonical database path>.eventcore-locks/` (see the [SQLite guide](../docs/guide/src/how-to/sqlite.md#projector-leadership)). In-memory and
+  temporary stores keep a local set. The standalone `SqliteProjectorCoordinator`
+  shares its set only with its clones.
 
 **Files:** `eventcore-sqlite/src/lib.rs`
 
 ## In-Memory Backend
 
-**Storage:** `Mutex<StoreData>` with `HashMap<StreamId, Vec<Box<dyn Any>>>` per stream and a `Vec<GlobalLogEntry>` for global ordering.
+**Storage:** `Arc<Mutex<StoreData>>` with `HashMap<StreamId, Vec<Arc<RawValue>>>` and a `Vec<GlobalLogEntry>` for global ordering.
 
 **Key features:**
 
-- Type erasure via `Box<dyn Any + Send>` with downcast on read
-- Zero dependencies beyond std
+- Both indexes share the same serialized event. As in the durable stores,
+  command reads accept compatible JSON regardless of the stored routing name.
 - All-or-nothing atomicity via single mutex lock
 - Suitable for testing and single-process development
 
@@ -97,7 +100,8 @@ A per-row/per-event decode failure is yielded as `EventStoreError::Deserializati
 
 **Storage:** One immutable JSONL file per `append_events` transaction under
 `events/`, named by a transaction UUID7. Line 1 is a header (transaction id,
-replica id, parent transaction ids, `created_at`, per-stream base versions);
+replica id, parent transaction ids, `created_at`, base versions of written
+streams and, for resolutions, the reviewed fork and branch writes);
 lines 2..N are one event envelope each. Only `events/` is committed to git; the
 in-memory index, checkpoints, locks, replica id, and tmp staging are gitignored.
 
@@ -112,7 +116,7 @@ in-memory index, checkpoints, locks, replica id, and tmp staging are gitignored.
   locks via `fs4` (ADR-0040)
 - **Merge mode** (off-trait, ADR-0045): `detect_forks` / `reconcile` / `status`
   reconcile histories combined via `git merge`, with deterministic linearization
-  and domain-owned resolution (ADR-0041 through ADR-0046)
+  and domain-owned resolution (ADR-0041 through ADR-0046, amended by ADR-0053)
 
 **Files:** `eventcore-fs/src/lib.rs`
 
@@ -130,19 +134,21 @@ All backends share:
 ### EventFilter Pushdown
 
 `EventFilter` selects events by stream identity (literal `StreamPrefix` **or** glob
-`StreamPattern`, mutually exclusive) and optional event type. Each backend pushes the
-predicate down to its query layer (ADR-0047):
+`StreamPattern`, mutually exclusive) and stored type names. The current and previous
+names share one page limit unless an explicit filter selects a single name.
+Each backend pushes the predicate down to its query layer (ADR-0047):
 
-| Backend    | Prefix              | Glob pattern                                       |
-| ---------- | ------------------- | -------------------------------------------------- |
-| PostgreSQL | `stream_id LIKE $n` | `stream_id ~ $n` (anchored, injection-safe regex)  |
-| SQLite     | `stream_id LIKE ?`  | `stream_id GLOB ?` (native POSIX glob)             |
-| In-memory  | `starts_with`       | `StreamPattern::matches` (in-process, before take) |
-| File       | `starts_with`       | `StreamPattern::matches` (in-process, before take) |
+| Backend    | Prefix                       | Glob pattern                                       |
+| ---------- | ---------------------------- | -------------------------------------------------- |
+| PostgreSQL | `starts_with(stream_id, $n)` | `stream_id COLLATE "C" ~ $n` (anchored regex)      |
+| SQLite     | `instr(stream_id, ?) = 1`    | `eventcore_stream_matches(stream_id)` (Rust glob)  |
+| In-memory  | `starts_with`                | `StreamPattern::matches` (in-process, before take) |
+| File       | `starts_with`                | `StreamPattern::matches` (in-process, before take) |
 
-The Postgres glob→regex translation maps `*`→`.*`, `?`→`.`, keeps `[...]` character
-classes (`[!`→`[^`), escapes all regex metacharacters in literal segments, and
-anchors with `^...$`. Postgres and SQLite build their `read_events` query
+Both Postgres readers use one translator. It parses glob classes and ranges,
+encodes their members as character escapes, and lets `**/` match zero components.
+SQLite compiles the same glob as `StreamPattern::matches` once per pattern read.
+Postgres and SQLite build their `read_events` query
 dynamically so prefix XOR pattern + cursor + event_type compose without a
 combinatorial set of hand-written query strings.
 
@@ -151,8 +157,8 @@ combinatorial set of hand-written query strings.
 **Development/Testing:** InMemoryEventStore — zero dependencies, instant setup.
 
 **Embedded/Single-Process:** SqliteEventStore — persistence for CLI tools, desktop
-apps, single-instance servers. Optional SQLCipher encryption. In-memory coordination
-only (no distributed leader election).
+apps, single-instance servers. Optional SQLCipher encryption. Projector leadership
+covers processes opening the same local file path, not distributed deployments.
 
 **Production/Distributed:** PostgresEventStore — ACID transactions, advisory locks
 for distributed projector coordination, connection pooling.

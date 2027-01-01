@@ -13,11 +13,20 @@ fn grounded<'a, K: Hash + Eq + ?Sized>(
     model: &'a Workflow,
     key: fn(&'a Fact) -> &'a K,
 ) -> HashSet<&'a K> {
-    let mut waiting = HashMap::<&K, Vec<usize>>::new();
+    // Keep selection evidence scoped to its handler: a command with the
+    // same spelling as an event is not a producer of that event.
+    let handlers: HashSet<_> = model
+        .slices
+        .values()
+        .filter_map(|s| s.handler.as_deref())
+        .collect();
+    let mut waiting = HashMap::<(Option<&str>, &K), Vec<usize>>::new();
     let mut rules = Vec::new();
     let mut ready = VecDeque::new();
-    for slice in model.slices.values() {
-        if slice.kind != Kind::Change || !slice.triggers.iter().any(|s| model.origins.contains(s)) {
+    for (name, slice) in &model.slices {
+        if (slice.kind != Kind::Change && slice.handler.is_none())
+            || !slice.triggers.iter().any(|s| model.origins.contains(s))
+        {
             continue;
         }
         for case in &slice.scenarios {
@@ -25,22 +34,35 @@ fn grounded<'a, K: Hash + Eq + ?Sized>(
                 continue;
             };
             let index = rules.len();
-            let needs = &case.example.given;
-            for fact in needs {
-                waiting.entry(key(fact)).or_default().push(index);
+            for fact in &case.example.given {
+                waiting.entry((None, key(fact))).or_default().push(index);
             }
-            rules.push((needs.len(), outputs));
-            if needs.is_empty() {
+            let mut needs = case.example.given.len();
+            if handlers.contains(name.as_str()) {
+                let command = case
+                    .example
+                    .when
+                    .as_ref()
+                    .expect("change scenarios have a When");
+                waiting
+                    .entry((Some(name.as_str()), key(command)))
+                    .or_default()
+                    .push(index);
+                needs += 1;
+            }
+            rules.push((needs, outputs, slice.handler.as_deref()));
+            if needs == 0 {
                 ready.push_back(index);
             }
         }
     }
     let mut known = HashSet::new();
     while let Some(index) = ready.pop_front() {
-        for output in rules[index].1 {
-            let id = key(output);
+        let (_, outputs, handler) = rules[index];
+        for output in outputs {
+            let id = (handler, key(output));
             if known.insert(id) {
-                for next in waiting.remove(id).unwrap_or_default() {
+                for next in waiting.remove(&id).unwrap_or_default() {
                     rules[next].0 -= 1;
                     if rules[next].0 == 0 {
                         ready.push_back(next);
@@ -50,6 +72,9 @@ fn grounded<'a, K: Hash + Eq + ?Sized>(
         }
     }
     known
+        .into_iter()
+        .filter_map(|(handler, id)| handler.is_none().then_some(id))
+        .collect()
 }
 
 // Lookup by reader and producer, not field spelling. A path is evidence of
@@ -67,11 +92,10 @@ pub struct DesignReport {
     /// The questions the check raises, as [`Workflow::check`] returns them, or
     /// as [`Workflow::check_exact_givens`] does if that pass was requested.
     pub findings: Vec<Finding>,
-    /// Up to 500 direct sources: for a value a Then asserts, a property with
-    /// the same name, declared type and example value in the scenario's When
-    /// or in one of its Given events. Each entry gives the location and a
-    /// description. A source is a coincidence within one example. It does not
-    /// show that the implementation copies the value from there.
+    /// Up to 500 candidates with locations: matching names, types and values,
+    /// explicit initial observations, declared screen origins and declared
+    /// derivations. Neither a match nor a declaration establishes what the
+    /// implementation actually uses.
     pub sources: Vec<Finding>,
     /// Whether more than 500 sources were found and the rest left out.
     pub sources_truncated: bool,
@@ -80,12 +104,22 @@ pub struct DesignReport {
 // Bound work and diagnostic amplification when many examples share one large schema.
 struct Audit<'a> {
     report: DesignReport,
+    incomplete: Option<&'static str>,
     remaining: usize,
     hints: usize,
     observations: Observations<'a>,
 }
 
 impl<'m> Audit<'m> {
+    // Append after every pass, including exact Givens, so this notice never
+    // competes with ordinary findings or their truncation warning.
+    fn finish(mut self) -> DesignReport {
+        if let Some(reason) = self.incomplete {
+            self.report.findings.push(Finding::new("workflow", reason));
+        }
+        self.report
+    }
+
     fn inspect(&mut self, fields: &Fields) -> Option<()> {
         self.remaining = self.remaining.checked_sub(fields.len())?;
         Some(())
@@ -318,15 +352,28 @@ impl<'m> Audit<'m> {
                 && let Some(props) = &slice.command
             {
                 self.inspect(props)?;
-                if let Some(fields) =
-                    preview(props.keys().map(|key| format!("{}.{key}", slice.subject)))
-                {
+                let declared = slice.origins.get(source);
+                if let Some(origins) = declared {
+                    for (key, origin) in origins {
+                        self.support(
+                            at,
+                            &format!("{}.{key}", slice.subject),
+                            &format!("{source} ({origin})"),
+                        );
+                    }
+                }
+                if let Some(fields) = preview(
+                    props
+                        .keys()
+                        .filter(|key| !declared.is_some_and(|origins| origins.contains_key(*key)))
+                        .map(|key| format!("{}.{key}", slice.subject)),
+                ) {
                     self.issue(at, format!(
                         "{source}: origin of {fields} unresolved (entered, observed or displayed?); a trigger alone does not establish it"
                     ));
                 }
             }
-            if source.starts_with("automation:") && !readers.contains_key(source.as_str()) {
+            if slice.kind == Kind::Automation && !readers.contains_key(source.as_str()) {
                 self.issue(at, format!("{source}: missing input view"));
             }
         }
@@ -409,7 +456,36 @@ impl<'m> Audit<'m> {
                 } else {
                     format!("{}.{key}", fact.name)
                 };
-                if slice.kind == Kind::View && case.example.given.is_empty() {
+                if let Some(names) = slice
+                    .derived
+                    .get(&fact.name)
+                    .and_then(|props| props.get(key))
+                {
+                    self.remaining = self.remaining.checked_sub(names.len())?;
+                    let command = case.example.when.as_ref()?;
+                    if let Some(missing) =
+                        names.iter().find(|name| command.data.get(*name).is_none())
+                    {
+                        self.issue(
+                            &case.at,
+                            format!(
+                                "{target}: missing derivation input When {}.{missing}",
+                                command.name
+                            ),
+                        );
+                        continue;
+                    }
+                    let inputs = preview(
+                        names
+                            .iter()
+                            .map(|name| format!("When {}.{name}", command.name)),
+                    )?;
+                    self.support(
+                        &case.at,
+                        &target,
+                        &format!("declared derivation from {inputs}"),
+                    );
+                } else if slice.kind == Kind::View && case.example.given.is_empty() {
                     self.support(&case.at, &target, "explicit initial observation");
                 } else {
                     let assertion = Assertion {
@@ -681,26 +757,25 @@ impl Workflow {
     /// An event is *grounded*, and may appear in a Given, once some
     /// successful scenario whose own Given events are grounded produces an
     /// event of that name. Only the scenarios of a command slice with a
-    /// declared trigger count. An event that an automation slice lists is
-    /// therefore never grounded, and each one raises a finding on every run
-    /// ([#134](https://github.com/jwilger/eventcore/issues/134)).
+    /// declared trigger count, including a decision specified separately in
+    /// `x-eventcore-handler`. That decision also needs a grounded selection
+    /// of its command. Selecting work alone does not ground an event.
     ///
-    /// Many findings are questions with a legitimate answer. A value the
-    /// command computes, such as a due date, has no direct source, and is
-    /// reported on every run because a finding cannot be acknowledged
-    /// ([#110](https://github.com/jwilger/eventcore/issues/110)). A command
-    /// with properties that is triggered by a screen always raises a finding
-    /// ([#98](https://github.com/jwilger/eventcore/issues/98)).
+    /// A screen trigger alone does not establish its fields' origins; declare
+    /// them with `x-eventcore-origins`. Use `x-eventcore-derived` to identify
+    /// When inputs for computed event properties. Declarations answer only
+    /// the named questions and do not prove a calculation is correct.
     ///
-    /// At most 500 findings are returned, followed by one that says the limit
-    /// was exceeded.
+    /// Returns at most 500 ordinary findings, plus separate notices if further
+    /// findings were omitted or the analysis ran out of work budget. Neither
+    /// notice can displace the other.
     ///
     /// An empty result means the examples are shaped consistently. It does
     /// not establish that the Given events of a scenario can occur together,
     /// that two properties with the same value refer to the same thing, or
     /// that the business rules are right.
     pub fn check(&self) -> Vec<Finding> {
-        self.audit().report.findings
+        self.audit().finish().findings
     }
 
     /// Runs the design check with a stricter pass over Given events.
@@ -708,7 +783,8 @@ impl Workflow {
     /// In addition to the findings of [`Workflow::check`], each Given event
     /// must match, property for property and value for value, an event
     /// asserted in the Then of a successful scenario whose own Given events
-    /// are matched in the same way. Use it when the examples are meant to
+    /// are matched in the same way. An automated decision's When must likewise
+    /// match a grounded selection to supply an exact Given. Use it when the examples are meant to
     /// chain, so that one scenario's Then is another's Given. When scenarios
     /// use independent sample data, the extra findings are noise.
     ///
@@ -719,7 +795,7 @@ impl Workflow {
     }
 
     /// Runs the design check and returns its findings together with the
-    /// direct sources it found.
+    /// source candidates it found, including declared origins and derivations.
     ///
     /// With `exact_givens` set, the findings are those of
     /// [`Workflow::check_exact_givens`], and otherwise those of
@@ -727,7 +803,7 @@ impl Workflow {
     pub fn design_report(&self, exact_givens: bool) -> DesignReport {
         let mut audit = self.audit();
         if !exact_givens {
-            return audit.report;
+            return audit.finish();
         }
         let known = grounded(self, |fact| fact);
         for case in self.slices.values().flat_map(|s| &s.scenarios) {
@@ -740,7 +816,7 @@ impl Workflow {
                 }
             }
         }
-        audit.report
+        audit.finish()
     }
 
     fn audit(&self) -> Audit<'_> {
@@ -751,6 +827,7 @@ impl Workflow {
                 sources: Vec::new(),
                 sources_truncated: false,
             },
+            incomplete: None,
             remaining: 1_000_000,
             hints: 100_000,
             observations: Observations::new(),
@@ -791,20 +868,15 @@ impl Workflow {
         {
             if slice.kind == Kind::View {
                 if audit.view_contrasts(slice, &mut view_groups).is_none() {
-                    audit.issue(
-                        "workflow",
-                        "reader comparison limit exceeded; incomplete analysis",
-                    );
+                    audit.incomplete =
+                        Some("reader comparison limit exceeded; incomplete analysis");
                     break;
                 }
             } else {
                 audit.contrasts(slice, &mut ExampleGroups::new());
             }
             if audit.slice(self, slice, &known, &readers).is_none() {
-                audit.issue(
-                    "workflow",
-                    "schema comparison limit exceeded; incomplete analysis",
-                );
+                audit.incomplete = Some("schema comparison limit exceeded; incomplete analysis");
                 break;
             }
         }

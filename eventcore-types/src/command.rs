@@ -212,10 +212,11 @@ pub trait CommandStreams {
 /// checked when the command's events are appended. Discovery runs again from
 /// the start on every retry.
 ///
-/// Nothing limits how many streams a resolver may add, so a resolver that
-/// keeps finding new streams keeps the execution reading without end
-/// ([#69](https://github.com/jwilger/eventcore/issues/69)). Return only
-/// streams the decision depends on.
+/// `RetryPolicy::max_streams` limits distinct IDs per attempt, including
+/// declared streams (default 1,024). The first excess ID causes a
+/// [`CommandError::ValidationError`] before `handle` or append. This guards
+/// against chains of new IDs, not a resolver that never returns or builds
+/// a very large vector. Return only streams the decision depends on.
 ///
 /// The type parameter is the command's [`CommandLogic::State`]. The guide
 /// chapter
@@ -346,16 +347,24 @@ pub trait Event: Clone + Send + Serialize + DeserializeOwned + 'static {
     /// and no others. Commands do not consult the name when they read a
     /// stream.
     ///
-    /// Treat the name as part of the storage format. If a later version of
-    /// the program returns a different string, commands keep working and every
-    /// projector for the type stops receiving the events stored under the old
-    /// name, with no error
-    /// ([#73](https://github.com/jwilger/eventcore/issues/73)). Return a fixed
-    /// literal that does not depend on the module path, and keep returning it
-    /// if the Rust type is renamed.
+    /// This is a persistent routing key. Return a fixed literal independent of
+    /// the module path and never change it after writing events, even when
+    /// renaming the Rust type. If the key has already changed, declare the old
+    /// names in [`PREVIOUS_EVENT_TYPE_NAMES`](Self::PREVIOUS_EVENT_TYPE_NAMES)
+    /// or projections silently miss those events.
     fn event_type_name() -> &'static str
     where
         Self: Sized;
+
+    /// Earlier routing keys accepted for projection reads, never for writes.
+    ///
+    /// List only historical names whose payloads this type can decode. Shipped
+    /// [`EventReader`](crate::EventReader) implementations select these names
+    /// together with the current name unless given an explicit type filter.
+    /// Rebuild any model that may have passed omitted events: adding names
+    /// does not rewind a checkpoint. PostgreSQL transactional projections
+    /// instead require every accepted name in their explicit selection.
+    const PREVIOUS_EVENT_TYPE_NAMES: &'static [&'static str] = &[];
 }
 
 /// The decision a command makes: how to fold events into state, and which
@@ -500,10 +509,9 @@ pub trait CommandLogic: CommandStreams + Send + Sync {
     /// stream that holds an event of another shape fails the read, and with it
     /// the command, with
     /// [`EventStoreError::DeserializationFailed`](crate::EventStoreError::DeserializationFailed).
-    /// The durable backends decide this by deserializing the stored JSON and
-    /// the in-memory backend by comparing Rust types, so they disagree about
-    /// a stream that holds two event types with compatible JSON
-    /// ([#62](https://github.com/jwilger/eventcore/issues/62)).
+    /// All shipped stores accept compatible JSON even when the original
+    /// Rust type or routing name differs. Use a tagged enum when the meaning
+    /// of a record depends on which event was written.
     type Event: Event;
 
     /// The command state: what [`handle`](Self::handle) needs to know about
@@ -546,10 +554,11 @@ pub trait CommandLogic: CommandStreams + Send + Sync {
     /// Return [`CommandError::BusinessRuleViolation`] to refuse the command.
     /// A `&str`, a `String`, or any type with a `From` conversion into
     /// [`CommandError`] works with `?`, `.into()` and the `require!` macro of
-    /// the `eventcore` crate. Whatever error `handle` returns is passed back
-    /// to the caller of `execute` as it is, without a retry and without a
-    /// check that the streams are still at the versions that were read
-    /// ([#72](https://github.com/jwilger/eventcore/issues/72)).
+    /// the `eventcore` crate. For a single stream, `execute` returns the
+    /// error immediately. If the attempt read several distinct streams,
+    /// `execute` validates their versions before returning the original
+    /// error. A version conflict discards the decision and can run `handle`
+    /// again. Other validation failures return the store error instead.
     fn handle(&self, state: Self::State) -> Result<NewEvents<Self::Event>, CommandError>;
 
     /// Returns the resolver that adds streams at run time, if the command has
@@ -580,10 +589,10 @@ pub trait CommandLogic: CommandStreams + Send + Sync {
     /// determine everything that shapes the state: the command, every stream
     /// it reads, any other field that `apply` or the resolver consults, and a
     /// version of the state's serialized shape. Change the ID when `State` or
-    /// `apply` changes incompatibly. A stored snapshot that fails to
-    /// deserialize fails the command on every execution, because the executor
-    /// does not fall back to a full fold
-    /// ([#71](https://github.com/jwilger/eventcore/issues/71)).
+    /// `apply` changes incompatibly. If the state or a replay checkpoint
+    /// cannot be decoded, the executor warns with the ID and folds from
+    /// scratch, using the same 100-event threshold. This cannot detect a
+    /// change in meaning that still decodes successfully.
     ///
     /// The guide chapter
     /// [Command-state snapshots](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/snapshots.md)
@@ -625,8 +634,10 @@ pub trait CommandLogic: CommandStreams + Send + Sync {
     /// The default implementation returns [`CommandError::ValidationError`].
     /// An override should return that variant when the JSON has a shape it
     /// does not recognize, in preference to constructing a state that differs
-    /// from the one that was saved. Any error fails the execution and is not
-    /// retried ([#71](https://github.com/jwilger/eventcore/issues/71)).
+    /// from the one that was saved. Any error here discards the entire
+    /// snapshot for this attempt. The executor warns with the snapshot ID
+    /// and replays from the events. Errors serializing the replacement or
+    /// accessing the store still fail the command.
     fn deserialize_command_state_snapshot(
         &self,
         _state: Value,
@@ -645,10 +656,8 @@ pub trait CommandLogic: CommandStreams + Send + Sync {
 /// nothing. `Vec::from` converts it back, which is how a test inspects what a
 /// command produced.
 ///
-/// `NewEvents` does not implement `Debug`, so the `Result` that `handle`
-/// returns cannot be formatted with `{:?}` or passed to `Result::unwrap_err`
-/// ([#76](https://github.com/jwilger/eventcore/issues/76)). Match on the
-/// result instead, as the example does.
+/// When the event type implements `Debug`, tests can use `unwrap_err()` or
+/// `expect_err()` on a rejected decision. Other events need not implement it.
 ///
 /// # Examples
 ///
@@ -682,6 +691,7 @@ pub trait CommandLogic: CommandStreams + Send + Sync {
 /// # Ok(())
 /// # }
 /// ```
+#[derive(Debug)]
 pub struct NewEvents<E: Event> {
     events: Vec<E>,
 }

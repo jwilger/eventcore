@@ -1,9 +1,9 @@
 //! A projection runner that commits each read-model change and the projector's
 //! progress in one PostgreSQL transaction.
 //!
-//! `eventcore::run_projection` saves its checkpoint after the projector has
-//! applied an event, so a crash between the two repeats the event, and on
-//! PostgreSQL its reader can miss one ([#67](https://github.com/jwilger/eventcore/issues/67)). The runner in this
+//! `eventcore::run_projection` is deprecated on PostgreSQL. It checkpoints
+//! separately from `apply`, so a crash can repeat an event. Its UUID cursor
+//! can also miss one ([#67](https://github.com/jwilger/eventcore/issues/67)). The runner in this
 //! module closes both gaps for a read model that lives in PostgreSQL. Both the
 //! event store and the read model must be PostgreSQL; they may be the same
 //! database.
@@ -49,15 +49,12 @@
 //! pins one and reads each page of events through another.
 //!
 //! Both migrations are idempotent and record themselves in
-//! `eventcore_projection_schema_versions`, apart from the SQLx ledger the event
-//! store uses. You create the read-model tables yourself.
+//! `eventcore_projection_schema_versions`, separate from both the event-store
+//! and application ledgers. You create the read-model tables yourself.
 //!
-//! Each `migrate` issues `CREATE TABLE IF NOT EXISTS` for that ledger before it
-//! checks whether anything is left to apply, so it fails for a role that may
-//! not create tables in the schema even when the migration is already applied
-//! ([#143](https://github.com/jwilger/eventcore/issues/143)). With a restricted
-//! application role, call both from the deploy step under a role that owns the
-//! schema, not at application start.
+//! Install as the owner in a deploy step. Repeating either migration on a
+//! current schema requires only schema `USAGE` and `SELECT` on that ledger.
+//! A transaction-scoped advisory lock serializes the checks and installations.
 //!
 //! Once the migrations have run, the application role needs these grants.
 //! The source migration installs a trigger that runs as the appending role, so
@@ -176,7 +173,9 @@
 //!
 //! When `apply` fails, [`PostgresProjector::on_error`] chooses a
 //! [`ProjectionFailureDecision`]: retry, skip the event, stop the run, or fail
-//! it. Every way a run can fail is a variant of
+//! it. [`PostgresProjector::on_commit_error`] makes the same choice when
+//! PostgreSQL rejects the application commit. A lost acknowledgement stops
+//! the run without a retry. Every way a run can fail is a variant of
 //! [`TransactionalProjectionError`].
 //!
 //! To rebuild a read model, implement [`PostgresProjectionReset`] and call
@@ -190,8 +189,8 @@
 //! The module re-exports the identifier, selection and envelope types it uses
 //! from `eventcore-types`, and SQLx's [`Transaction`] and [`Postgres`], which
 //! appear in the signatures of `apply` and `reset`. To write SQL against the
-//! transaction you still need `sqlx` 0.8 as a dependency of your own
-//! ([#85](https://github.com/jwilger/eventcore/issues/85)); a different major version would not accept the type.
+//! transaction, depend on `sqlx` 0.8 for its query functions. Other release
+//! lines may not accept the same transaction type.
 //!
 //! The guide chapter
 //! [Project transactionally in PostgreSQL](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres-transactional-projections.md)

@@ -52,17 +52,13 @@ const FABRICATED_TYPES: &[&str] = &[
     "VersionedPayload",
 ];
 
-/// Symbols that live in `eventcore_types`, not the `eventcore` facade. A doc
-/// that writes `eventcore::EventStore` will not compile for a consumer.
+/// Generic projection bounds and the internal retry limit still require
+/// `eventcore_types`; direct stream reads use `eventcore::EventStore`.
 const WRONG_CRATE_PATHS: &[&str] = &[
-    "eventcore::EventStore",
     "eventcore::EventReader",
     "eventcore::CheckpointStore",
     "eventcore::ProjectorCoordinator",
-    "eventcore::StreamVersion",
     "eventcore::MaxRetries",
-    "eventcore::MaxRetryAttempts",
-    "eventcore::StreamWrites",
 ];
 
 /// Other fabricated call/path patterns. Matched as substrings (each is specific

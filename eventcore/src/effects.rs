@@ -15,6 +15,11 @@ pub(crate) enum StoreEffect {
     /// so the executor folds them without collecting the whole stream in
     /// memory.
     ReadStream { stream_id: StreamId },
+    /// Load, catch up and if needed refresh a command-state snapshot.
+    ReconstructSnapshot {
+        snapshot_id: crate::CommandStateSnapshotId,
+        streams: crate::StreamQueue,
+    },
     /// Atomically append events to one or more streams.
     AppendEvents { writes: StreamWrites },
     /// Sleep for a retry backoff duration.

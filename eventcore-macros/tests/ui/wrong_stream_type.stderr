@@ -1,6 +1,20 @@
-error: EventCore: #[stream] fields must have type eventcore::StreamId
-  --> tests/ui/wrong_stream_type.rs:9:5
+error[E0277]: EventCore: #[stream] fields must implement StreamIdentity
+  --> tests/ui/wrong_stream_type.rs:10:5
    |
- 9 | /     #[stream]
-10 | |     amount: MoneyAmount,
-   | |_______________________^
+ 7 | #[derive(Command)]
+   |          ------- in this derive macro expansion
+...
+10 |     amount: MoneyAmount,
+   |     ^^^^^^ unsatisfied trait bound
+   |
+help: the trait `StreamIdentity` is not implemented for `MoneyAmount`
+  --> tests/ui/wrong_stream_type.rs:5:1
+   |
+ 5 | struct MoneyAmount(u64);
+   | ^^^^^^^^^^^^^^^^^^
+help: the trait `StreamIdentity` is implemented for `StreamId`
+  --> $WORKSPACE/eventcore/src/lib.rs
+   |
+   | impl StreamIdentity for StreamId {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: this error originates in the derive macro `Command` (in Nightly builds, run with -Z macro-backtrace for more info)

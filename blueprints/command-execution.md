@@ -56,10 +56,10 @@ execute(store, command, policy)
 
 Commands can discover streams at runtime via `StreamResolver`:
 
-1. Declared streams are read and folded into initial state
-2. `stream_resolver().discover_related_streams(&state)` returns additional stream IDs
-3. Additional streams are read and folded into state
-4. `handle()` runs with the complete state
+1. Seed a FIFO queue with declared streams. Read and fold the next stream.
+2. `stream_resolver().discover_related_streams(&state)` returns additional stream IDs.
+3. Queue unseen IDs. If a declaration or discovery exceeds `max_streams`, return a validation error before `handle` or append. This includes snapshot replay and catch-up.
+4. Repeat until the queue is empty, then call `handle()` with the complete state.
 
 Use case: a command that discovers related entities from initial state (e.g., customer ID found in order stream).
 
@@ -68,10 +68,12 @@ Use case: a command that discovers related entities from initial state (e.g., cu
 | Parameter          | Default                 | Description                             |
 | ------------------ | ----------------------- | --------------------------------------- |
 | `max_retries`      | 4 (5 total attempts)    | Maximum retry count on version conflict |
+| `max_streams`      | 1,024                   | Distinct stream limit per attempt       |
+| `max_delay`        | 5,000 ms                | Per exponential retry, after jitter     |
 | `backoff_strategy` | Exponential (10ms base) | Fixed or exponential with ±20% jitter   |
 | `metrics_hook`     | None                    | Callback for retry observability        |
 
-Jitter formula: `delay * (1.0 + (random - 0.5) * 0.4)` — produces [0.8x, 1.2x] of base delay.
+Exponential wait: `min(max_delay, delay * (1.0 + (random - 0.5) * 0.4))`.
 
 ### Error Classification
 

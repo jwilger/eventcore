@@ -18,7 +18,11 @@ async fn the_desk_answers_from_its_tables_after_a_restart() {
     assert_eq!(desk.request("lend 7 12", today).await, "Done.");
 
     // And whose read models have caught up with the loan
-    eventually(async || desk.request("loans 12", today).await == "copy-7  due 2026-03-23").await;
+    eventually(async || {
+        desk.assert_running();
+        desk.request("loans 12", today).await == "copy-7  due 2026-03-23"
+    })
+    .await;
 
     // When the program stops and starts again
     desk.close().await;
@@ -60,7 +64,11 @@ async fn the_desk_reserves_a_returned_copy_with_nobody_asking() {
     assert_eq!(desk.request("return 7", today).await, "Done.");
 
     // Then the automation sets it aside, and the catalog comes to show that
-    eventually(async || desk.request("catalog", today).await == "copy-7  Dune  reserved").await;
+    eventually(async || {
+        desk.assert_running();
+        desk.request("catalog", today).await == "copy-7  Dune  reserved"
+    })
+    .await;
 
     // And the desk lends it to Grace and to nobody else
     assert_eq!(

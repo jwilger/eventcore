@@ -3,13 +3,19 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::sync::Arc;
 
+use serde_json::value::RawValue;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::config::Roots;
+use crate::config::{FsyncPolicy, Roots};
 use crate::error::FsEventStoreError;
-use crate::format::{EventEnvelope, LoadedTransaction, TransactionHeader, load_transaction};
-use crate::ingestion::{IngestionLog, position_from_seq};
+use crate::format::{
+    EventEnvelope, EventRecord, LoadedTransaction, TransactionHeader, load_transaction,
+};
+use crate::ingestion::{DeliveryPrefix, IngestionLog};
+use crate::merge_index::MergeIndex;
 
 /// An event as held in the in-memory linearized index.
 #[derive(Debug, Clone)]
@@ -17,26 +23,53 @@ pub(crate) struct IndexedEvent {
     pub(crate) event_id: Uuid,
     pub(crate) stream_id: String,
     pub(crate) event_type: String,
-    pub(crate) event_data: serde_json::Value,
+    pub(crate) event_data: Arc<RawValue>,
+}
+
+/// A canonical stream and the identity of each prefix (ADR-0054). Compute
+/// these once as events arrive, not by rereading history on snapshot hits.
+#[derive(Debug, Default)]
+pub(crate) struct CanonicalStream(Vec<(IndexedEvent, [u8; 32])>);
+
+impl CanonicalStream {
+    pub(crate) fn push(&mut self, event: IndexedEvent) {
+        let mut hash = Sha256::new();
+        if let Some((_, previous)) = self.0.last() {
+            hash.update(previous);
+        }
+        hash.update(event.event_id.as_bytes());
+        self.0.push((event, hash.finalize().into()));
+    }
+
+    pub(crate) fn payload(&self, offset: usize) -> Option<Arc<RawValue>> {
+        self.0
+            .get(offset)
+            .map(|(event, _)| Arc::clone(&event.event_data))
+    }
 }
 
 /// The linearized read model, rebuilt from `events/` on open.
 #[derive(Debug, Default)]
 pub(crate) struct Index {
     pub(crate) headers: HashMap<Uuid, TransactionHeader>,
+    pub(crate) merge: MergeIndex,
     /// Events in this replica's local-ingestion order, paired with the
     /// position UUID derived from each event's local sequence (ADR-0043(c)).
     /// This is the order the `EventReader` cursor advances through, so it is
-    /// sorted ascending by position and a merge-introduced event always sorts
-    /// after everything previously ingested.
-    pub(crate) by_ingestion: Vec<(Uuid, IndexedEvent)>,
+    /// sorted ascending by position. Only previously unseen events sort
+    /// after everything already ingested.
+    by_ingestion: Vec<(Uuid, IndexedEvent)>,
+    delivery_prefix: DeliveryPrefix,
     /// Per-stream events in canonical order.
-    pub(crate) streams: HashMap<String, Vec<IndexedEvent>>,
+    pub(crate) streams: HashMap<String, CanonicalStream>,
     /// Transactions with no children — the current head(s).
     pub(crate) tips: Vec<Uuid>,
     /// This replica's local-ingestion order (sequence-per-event), held so the
     /// append path can hand out the next position.
     pub(crate) log: IngestionLog,
+    /// Never append past a possibly torn tail or serve unstable cursors.
+    /// Keep the original cause for every global reader until reopen.
+    pub(crate) ingestion_error: Option<Arc<FsEventStoreError>>,
     /// Transaction files rejected by the read-time fsck because their payload
     /// did not match the recorded content-hash anchor (ADR-0046). They are
     /// excluded from the linearized history and surfaced via `status()`.
@@ -44,72 +77,125 @@ pub(crate) struct Index {
 }
 
 impl Index {
-    pub(crate) fn stream_head(&self, stream_id: &str) -> usize {
-        self.streams.get(stream_id).map(Vec::len).unwrap_or(0)
+    /// Missing history can make the current event count coincide with a
+    /// surviving writer's base. Never extend or settle such a history.
+    pub(crate) fn history_is_complete(&self) -> bool {
+        self.merge.dangling.is_empty() && self.integrity_failures.is_empty()
     }
 
-    /// Record a newly-appended event in local-ingestion order: allocate the
-    /// next local sequence, append it to the ingestion view at the largest
-    /// position (so the view stays sorted), and return both the position UUID
-    /// to use as the cursor key and the `(event_id, seq)` entry the caller must
-    /// persist to the ingestion log.
-    pub(crate) fn ingest_appended(&mut self, indexed: IndexedEvent) -> (Uuid, (Uuid, u64)) {
-        let event_id = indexed.event_id;
-        let seq = self.log.allocate(event_id);
-        let position = position_from_seq(seq);
-        self.by_ingestion.push((position, indexed));
-        (position, (event_id, seq))
+    /// Every local transaction extends all known tips, including when the
+    /// resolver chooses not to emit any events.
+    pub(crate) fn record_header(&mut self, header: TransactionHeader) {
+        self.tips = vec![header.transaction_id];
+        self.merge.appended(&header);
+        let _ = self.headers.insert(header.transaction_id, header);
+    }
+
+    pub(crate) fn stream_head(&self, stream_id: &str) -> usize {
+        self.streams
+            .get(stream_id)
+            .map_or(0, |stream| stream.0.len())
+    }
+
+    /// The empty prefix exists even for a stream with no events.
+    pub(crate) fn prefix(&self, stream_id: &str, count: usize) -> Option<[u8; 32]> {
+        let Some(offset) = count.checked_sub(1) else {
+            return Some([0; 32]);
+        };
+        Some(self.streams.get(stream_id)?.0.get(offset)?.1)
+    }
+
+    /// Validate the complete position before filtering. A sequence alone can
+    /// refer to a different prefix after a checkout or local index rebuild.
+    pub(crate) fn events_after(&self, after: Option<Uuid>) -> Option<&[(Uuid, IndexedEvent)]> {
+        let Some(after) = after else {
+            return Some(&self.by_ingestion);
+        };
+        let offset = self
+            .by_ingestion
+            .binary_search_by_key(&after, |(position, _)| *position)
+            .ok()?;
+        Some(&self.by_ingestion[offset + 1..])
+    }
+
+    /// Ordinary appends extend the visible prefix. Repeating a deterministic
+    /// decision after checkout can instead restore previously hidden events,
+    /// even before the current cursor. Rebuild once for that whole batch.
+    pub(crate) fn ingest_appended(&mut self, events: Vec<IndexedEvent>) -> Vec<(Uuid, u64)> {
+        let mut assignments = Vec::with_capacity(events.len());
+        let mut restored = false;
+        for indexed in events {
+            self.streams
+                .entry(indexed.stream_id.clone())
+                .or_default()
+                .push(indexed.clone());
+            let id = indexed.event_id;
+            let position = if self.log.seq_of(&id).is_some() {
+                restored = true;
+                Uuid::nil() // replaced below while still holding the write lock
+            } else {
+                let seq = self.log.allocate(id);
+                assignments.push((id, seq));
+                self.delivery_prefix.push(seq, id)
+            };
+            self.by_ingestion.push((position, indexed));
+        }
+        if restored {
+            let sequence =
+                |event: &IndexedEvent| self.log.seq_of(&event.event_id).expect("assigned event");
+            self.by_ingestion
+                .sort_unstable_by_key(|(_, event)| sequence(event));
+            self.delivery_prefix = DeliveryPrefix::default();
+            for (position, event) in &mut self.by_ingestion {
+                *position = self.delivery_prefix.push(sequence(event), event.event_id);
+            }
+        }
+        assignments
     }
 }
 
-/// Compute the number of ancestor transactions reachable via parent pointers.
-/// In single-writer mode (a chain) this is a strictly increasing total order.
-fn transaction_depth(
-    id: Uuid,
-    headers: &HashMap<Uuid, TransactionHeader>,
-    memo: &mut HashMap<Uuid, usize>,
-) -> usize {
-    if let Some(depth) = memo.get(&id) {
-        return *depth;
+/// Kahn's algorithm, one depth at a time. A child becomes ready in the
+/// layer after its deepest known parent. Missing links are reported separately
+/// by `status`; a cycle among known transactions has no canonical order.
+fn linearize(headers: &HashMap<Uuid, TransactionHeader>) -> Option<Vec<Uuid>> {
+    let mut children: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    let mut remaining = HashMap::new();
+    let mut ready = Vec::new();
+    for (&id, header) in headers {
+        let mut count = 0usize;
+        for parent in &header.parent_transaction_ids {
+            if headers.contains_key(parent) {
+                children.entry(*parent).or_default().push(id);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            ready.push(id);
+        } else {
+            let _ = remaining.insert(id, count);
+        }
     }
-    let depth = match headers.get(&id) {
-        None => 0,
-        Some(header) => {
-            let mut best = 0;
-            for parent in &header.parent_transaction_ids {
-                if headers.contains_key(parent) {
-                    best = best.max(transaction_depth(*parent, headers, memo) + 1);
+
+    let mut order = Vec::with_capacity(headers.len());
+    let mut next = Vec::new();
+    while !ready.is_empty() {
+        ready.sort_unstable_by_key(|id| {
+            let header = &headers[id];
+            (&header.created_at, header.replica_id, *id)
+        });
+        for id in ready.drain(..) {
+            order.push(id);
+            for child in children.get(&id).into_iter().flatten() {
+                let count = remaining.get_mut(child).expect("child has a known parent");
+                *count -= 1;
+                if *count == 0 {
+                    next.push(*child);
                 }
             }
-            best
         }
-    };
-    let _ = memo.insert(id, depth);
-    depth
-}
-
-/// Order transactions into the canonical linear sequence.
-///
-/// Transactions are sorted by ancestor depth (so every parent precedes its
-/// children — `depth(child) >= depth(parent) + 1` makes depth-order a valid
-/// topological order), with concurrent transactions (equal depth) broken by
-/// the deterministic tuple `(created_at, replica_id, transaction_id)`. Every
-/// component is an immutable recorded value, so all replicas holding the same
-/// file set compute the identical order (ADR-0039 convergence guarantee).
-fn linearize(headers: &HashMap<Uuid, TransactionHeader>) -> Vec<Uuid> {
-    let mut memo: HashMap<Uuid, usize> = HashMap::new();
-    let mut keyed: Vec<(Uuid, (usize, String, Uuid, Uuid))> = headers
-        .iter()
-        .map(|(id, header)| {
-            let depth = transaction_depth(*id, headers, &mut memo);
-            (
-                *id,
-                (depth, header.created_at.clone(), header.replica_id, *id),
-            )
-        })
-        .collect();
-    keyed.sort_by(|(_, left), (_, right)| left.cmp(right));
-    keyed.into_iter().map(|(id, _)| id).collect()
+        std::mem::swap(&mut ready, &mut next);
+    }
+    (order.len() == headers.len()).then_some(order)
 }
 
 /// The tip transactions are those no other transaction lists as a parent.
@@ -132,35 +218,53 @@ pub(crate) fn compute_tips(headers: &HashMap<Uuid, TransactionHeader>) -> Vec<Uu
 fn build_index(
     transactions: Vec<(TransactionHeader, Vec<EventEnvelope>)>,
     mut log: IngestionLog,
-) -> (Index, Vec<(Uuid, u64)>) {
+    roots: &Roots,
+) -> Result<(Index, Vec<(Uuid, u64)>), FsEventStoreError> {
     let mut headers: HashMap<Uuid, TransactionHeader> = HashMap::new();
     let mut events_by_txn: HashMap<Uuid, Vec<EventEnvelope>> = HashMap::new();
-    for (header, events) in transactions {
+    for (mut header, events) in transactions {
+        // Older writers recorded every registered stream. Only writes
+        // participate in fork detection; never rewrite the original file.
+        let written: HashSet<_> = events
+            .iter()
+            .map(|event| event.stream_id.as_str())
+            .collect();
+        header
+            .stream_bases
+            .retain(|stream, _| written.contains(stream.as_str()));
         let id = header.transaction_id;
-        let _ = headers.insert(id, header);
+        if headers.insert(id, header).is_some() {
+            return Err(FsEventStoreError::Corrupted {
+                path: roots.events.clone(),
+                detail: format!("duplicate transaction ID {id}"),
+            });
+        }
         let _ = events_by_txn.insert(id, events);
     }
 
-    let order = linearize(&headers);
+    let order = linearize(&headers).ok_or_else(|| FsEventStoreError::Corrupted {
+        path: roots.events.clone(),
+        detail: "cycle in transaction parent links".to_owned(),
+    })?;
     let tips = compute_tips(&headers);
 
     // Walk events in canonical order to build the per-stream canonical view and
     // to assign a local-ingestion sequence to every event not already in the
-    // log. Events already known keep their persisted sequence (a projection
-    // checkpoint stays valid across reopen); events new to this replica — newly
+    // log. Events already known keep their persisted sequence even if the
+    // visible prefix has changed. Events new to this replica — newly
     // appended or arrived via a `git merge` — get fresh, larger sequences so a
     // cursor advances forward to cover them (ADR-0043(c)).
-    let mut streams: HashMap<String, Vec<IndexedEvent>> = HashMap::new();
-    let mut positioned: Vec<(Uuid, IndexedEvent)> = Vec::new();
+    let mut streams: HashMap<String, CanonicalStream> = HashMap::new();
+    let mut positioned = Vec::new();
     let mut new_entries: Vec<(Uuid, u64)> = Vec::new();
-    for transaction_id in order {
+    for &transaction_id in &order {
         let events = events_by_txn.remove(&transaction_id).unwrap_or_default();
         for envelope in events {
             let indexed = IndexedEvent {
                 event_id: envelope.event_id,
                 stream_id: envelope.stream_id,
                 event_type: envelope.event_type,
-                event_data: envelope.event_data,
+                event_data: Arc::from(envelope.event_data),
             };
             streams
                 .entry(indexed.stream_id.clone())
@@ -174,24 +278,41 @@ fn build_index(
                     seq
                 }
             };
-            positioned.push((position_from_seq(seq), indexed));
+            positioned.push((seq, indexed));
         }
     }
     // Local-ingestion order is the assigned sequence; sort so the cursor walks
     // events in the order this replica became aware of them.
-    positioned.sort_by_key(|(position, _)| *position);
+    positioned.sort_unstable_by_key(|(seq, _)| *seq);
+    let mut delivery_prefix = DeliveryPrefix::default();
+    let mut by_ingestion = Vec::with_capacity(positioned.len());
+    let mut previous = None;
+    for (seq, indexed) in positioned {
+        // The log is one-to-one, so equal sequences imply repeated event IDs.
+        if previous == Some(seq) {
+            return Err(FsEventStoreError::Corrupted {
+                path: roots.events.clone(),
+                detail: format!("duplicate event ID {}", indexed.event_id),
+            });
+        }
+        previous = Some(seq);
+        by_ingestion.push((delivery_prefix.push(seq, indexed.event_id), indexed));
+    }
 
-    (
+    Ok((
         Index {
+            merge: MergeIndex::build(&headers, order)?,
             headers,
-            by_ingestion: positioned,
+            by_ingestion,
+            delivery_prefix,
             streams,
             tips,
             log,
+            ingestion_error: None,
             integrity_failures: Vec::new(),
         },
         new_entries,
-    )
+    ))
 }
 
 /// Build event envelopes and their index entries for a transaction, assigning
@@ -200,7 +321,8 @@ fn build_index(
 /// arithmetic is computed — and tested — in exactly one place.
 pub(crate) fn build_envelopes(
     index: &Index,
-    items: Vec<(String, &'static str, serde_json::Value)>,
+    items: Vec<(String, &'static str, Box<RawValue>)>,
+    event_id_at: impl Fn(usize) -> Uuid,
 ) -> (Vec<EventEnvelope>, Vec<IndexedEvent>) {
     let mut added: HashMap<String, usize> = HashMap::new();
     let mut envelopes: Vec<EventEnvelope> = Vec::with_capacity(items.len());
@@ -210,8 +332,9 @@ pub(crate) fn build_envelopes(
         let offset = added.entry(key.clone()).or_insert(0);
         *offset += 1;
         let stream_version = head + *offset;
-        let event_id = Uuid::now_v7();
+        let event_id = event_id_at(envelopes.len());
         envelopes.push(EventEnvelope {
+            record: EventRecord::Event,
             event_id,
             stream_id: key.clone(),
             stream_version,
@@ -223,13 +346,13 @@ pub(crate) fn build_envelopes(
             event_id,
             stream_id: key,
             event_type: event_type.to_string(),
-            event_data,
+            event_data: Arc::from(event_data),
         });
     }
     (envelopes, new_events)
 }
 
-pub(crate) fn scan_index(roots: &Roots) -> Result<Index, FsEventStoreError> {
+pub(crate) fn scan_index(roots: &Roots, fsync: FsyncPolicy) -> Result<Index, FsEventStoreError> {
     let read_dir = fs::read_dir(&roots.events).map_err(|source| FsEventStoreError::InitFailed {
         path: roots.events.clone(),
         source,
@@ -257,8 +380,8 @@ pub(crate) fn scan_index(roots: &Roots) -> Result<Index, FsEventStoreError> {
         }
     }
     let log = IngestionLog::load(roots)?;
-    let (mut index, new_entries) = build_index(transactions, log);
-    index.log.persist(roots, &new_entries)?;
+    let (mut index, new_entries) = build_index(transactions, log, roots)?;
+    index.log.persist(roots, &new_entries, fsync)?;
     index.integrity_failures = integrity_failures;
     Ok(index)
 }

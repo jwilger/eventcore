@@ -11,14 +11,16 @@
 //! re-exports the types an application names from `eventcore-types`. It also
 //! provides [`run_projection`], which feeds stored events to a projector: the
 //! code that builds a read model, a view of the events shaped for queries.
-//! Event stores are separate crates.
+//! Event stores are separate crates. On PostgreSQL only, [`run_projection`]
+//! is deprecated because its UUID cursor can miss events. Use
+//! `eventcore::postgres::projections::run_transactional_projection` instead.
 //!
 //! # A first command
 //!
 //! A lending library lends a copy of a book to a member. The decision depends
 //! on two histories, the copy's and the member's, and records one event in
-//! each. The example runs against the in-memory store and needs `eventcore`,
-//! `eventcore-memory`, `serde` with its `derive` feature, and `tokio` with
+//! each. The example runs against the in-memory store and needs `eventcore`
+//! with `memory`, `serde` with its `derive` feature, and `tokio` with
 //! its `macros` and `rt-multi-thread` features in `Cargo.toml`.
 //!
 //! ```
@@ -26,7 +28,9 @@
 //!     Command, CommandError, CommandLogic, Event, NewEvents, RetryPolicy, StreamId, execute,
 //!     require,
 //! };
-//! use eventcore_memory::InMemoryEventStore;
+//! # #[cfg(not(feature = "memory"))] use eventcore_memory::InMemoryEventStore;
+//! # #[cfg(feature = "memory")]
+//! use eventcore::memory::InMemoryEventStore;
 //! use serde::{Deserialize, Serialize};
 //!
 //! // 1. Events are facts. Each one names the stream it belongs to.
@@ -136,7 +140,7 @@
 //! | [`RetryPolicy`], [`BackoffStrategy`], [`MetricsHook`], [`RetryContext`] | How many times [`execute`] retries, how long it waits, and how to observe it |
 //! | [`ExecutionResponse`] | What a successful [`execute`] returns |
 //! | [`CommandLogic`], [`CommandStreams`], [`StreamDeclarations`], [`StreamResolver`] | The traits and types a command implements |
-//! | `#[derive(Command)]` with `#[stream]` | Implements [`CommandStreams`] from a command's [`StreamId`] fields. Needs the `macros` feature |
+//! | `#[derive(Command)]` with `#[stream]` | Implements [`CommandStreams`] from fields implementing [`trait@StreamIdentity`]. Needs the `macros` feature |
 //! | [`require!`] | Refuses a command from `handle` when a condition is false |
 //! | [`Event`], [`NewEvents`], [`StreamId`] | The trait an event type implements, the events a command returns, and the name of a stream |
 //! | [`CommandError`] | Every way [`execute`] can fail |
@@ -145,71 +149,60 @@
 //! | [`EventStream`], [`collect_events`] | The events of one stream, read lazily or gathered into a `Vec` |
 //! | [`CommandStateSnapshotId`], [`CommandStateSnapshot`], [`CommandStateReplayCheckpoint`], [`COMMAND_STATE_SNAPSHOT_REFRESH_THRESHOLD`] | Command-state snapshots, which let a command with long streams skip most of the replay |
 //! | [`AttemptNumber`], [`DelayMilliseconds`] | Value types used by [`RetryContext`] and [`BackoffStrategy`] |
+//! | [`EventStore`], [`EventStoreError`], [`Operation`], [`StreamVersion`] | Direct stream reads, generic store bounds and store failures |
+//! | [`StreamIdError`], [`StreamDeclarationsError`], [`BusinessRuleMessage`] | Input validation and text-based command refusals |
+//! | [`MaxConsecutiveFailures`], [`MaxRetryAttempts`], [`BackoffMultiplier`], [`RetryCount`] | Projection settings and retry decisions |
 //!
-//! # What is not re-exported
-//!
-//! The traits a backend implements live in `eventcore-types` and are not
-//! re-exported here: [`eventcore_types::EventStore`],
+//! Backend authors and callers writing generic projection bounds import
 //! [`EventReader`](eventcore_types::EventReader),
 //! [`CheckpointStore`](eventcore_types::CheckpointStore) and
-//! [`ProjectorCoordinator`](eventcore_types::ProjectorCoordinator). An
-//! application that only calls [`execute`] and [`run_projection`] never names
-//! them.
-//!
-//! Some items that an application does name are missing too
-//! ([#64](https://github.com/jwilger/eventcore/issues/64)), and using them
-//! takes a direct dependency on `eventcore-types` at the same version:
-//!
-//! - [`eventcore_types::EventStore`], to write a function that is
-//!   generic over the store or to call `read_stream` on one.
-//! - [`eventcore_types::EventStoreError`], to match on the
-//!   value inside [`CommandError::EventStoreError`].
-//! - [`MaxConsecutiveFailures`](eventcore_types::MaxConsecutiveFailures),
-//!   [`MaxRetryAttempts`](eventcore_types::MaxRetryAttempts) and
-//!   [`BackoffMultiplier`](eventcore_types::BackoffMultiplier), the argument
-//!   types of three [`ProjectionConfig`] setters.
+//! [`ProjectorCoordinator`](eventcore_types::ProjectorCoordinator) from
+//! `eventcore-types`. Calling [`run_projection`] on a concrete store does
+//! not require a direct dependency on that crate.
 //!
 //! # Feature flags
 //!
 //! | Feature | Default | Effect |
 //! | --- | --- | --- |
-//! | `macros` | On | Re-exports `#[derive(Command)]` from `eventcore-macros` |
+//! | `macros` | On | Re-exports `#[derive(Command)]` and `#[derive(StreamIdentity)]` from `eventcore-macros` |
+//! | `memory` | Off | Re-exports `eventcore-memory` as `eventcore::memory` |
+//! | `fs` | Off | Re-exports `eventcore-fs` as `eventcore::fs` |
 //! | `postgres` | Off | Adds the `eventcore::postgres` module, a re-export of the `eventcore-postgres` crate |
 //! | `sqlite` | Off | Adds the `eventcore::sqlite` module, a re-export of the `eventcore-sqlite` crate with its default features |
-//! | `experimental-modeling` | Off | Adds the `eventcore::model` module, the `Model*` and `StreamIdentity` derives and the `mapping!` macro. Enables `macros` |
+//! | `sqlite-encryption` | Off | Enables `sqlite` and `eventcore-sqlite/encryption` to link SQLCipher for encryption at rest |
+//! | `experimental-modeling` | Off | Adds the `eventcore::model` module, the `Model*` derives and the `mapping!` macro. Enables `macros` |
 //! | `experimental-model-check` | Off | Adds the model check, `eventcore::model::check`, and the `inventory` dependency. Enables `experimental-modeling` |
 //!
 //! The APIs behind a feature whose name starts with `experimental-` are
 //! outside EventCore's compatibility guarantee and may change or be removed
-//! in any release. docs.rs builds this crate with its default features, so it
-//! shows none of the feature-gated items
-//! ([#100](https://github.com/jwilger/eventcore/issues/100)); run
-//! `cargo doc -p eventcore` in a project that enables them to read their
-//! documentation.
+//! in any release. The docs.rs build enables `memory`, `fs`, `postgres`, `sqlite` and
+//! `experimental-model-check` in addition to the defaults. To see just the
+//! APIs enabled by your application, run `cargo doc -p eventcore` there.
 //!
 //! # Event stores
 //!
 //! [`execute`] works with any [`eventcore_types::EventStore`].
 //! `eventcore-memory` keeps events in process memory and suits tests and
 //! examples; `eventcore-fs` keeps them in files that git can version and
-//! merge. Both are separate crates that an application adds beside this one.
-//! The PostgreSQL and SQLite stores are reached through the `postgres` and
-//! `sqlite` features. [Choose a backend] compares them.
+//! merge. Select one or more of `memory`, `fs`, `postgres` and `sqlite` to
+//! use the matching modules without separate adapter dependencies. Direct
+//! dependencies also work, and are required for the memory and file stores
+//! on 3.1.0. [Choose a backend] compares them.
 //!
 //! # Reading a stream directly
 //!
 //! [`execute`] reads streams for a command, and a projector receives events
 //! from [`run_projection`], so most applications never read a stream by hand.
 //! A test or a tool that wants one stream's history calls `read_stream`, a
-//! method of the [`eventcore_types::EventStore`] trait in
-//! `eventcore-types`. It returns an [`EventStream`], which yields the events
+//! method of the [`EventStore`] trait. It returns an [`EventStream`], which yields the events
 //! in the order they were appended, and [`collect_events`] gathers one into a
 //! `Vec`.
 //!
 //! ```
-//! use eventcore::{StreamId, collect_events};
-//! use eventcore_memory::InMemoryEventStore;
-//! use eventcore_types::EventStore;
+//! use eventcore::{EventStore, StreamId, collect_events};
+//! # #[cfg(not(feature = "memory"))] use eventcore_memory::InMemoryEventStore;
+//! # #[cfg(feature = "memory")]
+//! use eventcore::memory::InMemoryEventStore;
 //! # use eventcore::Event;
 //! # use serde::{Deserialize, Serialize};
 //! # #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,7 +219,7 @@
 //! # }
 //!
 //! # #[tokio::main]
-//! # async fn main() -> Result<(), eventcore_types::EventStoreError> {
+//! # async fn main() -> Result<(), eventcore::EventStoreError> {
 //! let store = InMemoryEventStore::new();
 //! let copy = StreamId::try_new("copy-7").expect("valid stream id");
 //!
@@ -283,14 +276,18 @@ pub mod model;
 
 // Re-export application-developer types from eventcore-types
 pub use eventcore_types::{
-    AttemptNumber, CommandError, CommandLogic, CommandStateReplayCheckpoint, CommandStateSnapshot,
-    CommandStateSnapshotId, CommandStreams, DelayMilliseconds, Event, EventStream, FailureContext,
-    FailureStrategy, NewEvents, Projector, StreamDeclarations, StreamId, StreamPosition,
-    StreamResolver, collect_events,
+    AttemptNumber, BackoffMultiplier, BackoffMultiplierError, BatchSize, BusinessRuleMessage,
+    CommandError, CommandLogic, CommandStateReplayCheckpoint, CommandStateSnapshot,
+    CommandStateSnapshotId, CommandStateSnapshotIdError, CommandStreams, DecodeFailureStrategy,
+    DelayMilliseconds, Event, EventDecodeError, EventStore, EventStoreError, EventStream,
+    EventStreamSlice, FailureContext, FailureStrategy, MaxConsecutiveFailures, MaxRetryAttempts,
+    NewEvents, Operation, Projector, RetryCount, StreamDeclarations, StreamDeclarationsError,
+    StreamId, StreamIdError, StreamPattern, StreamPatternError, StreamPosition, StreamPrefix,
+    StreamPrefixError, StreamResolver, StreamVersion, StreamWriteEntry, StreamWrites,
+    collect_events,
 };
 
-// Internal imports for types used by this crate but not re-exported
-use eventcore_types::{EventStore, EventStoreError, MaxRetries, StreamVersion, StreamWrites};
+use eventcore_types::MaxRetries;
 
 /// The number of replayed events at which [`execute`] saves a command's first
 /// command-state snapshot.
@@ -299,8 +296,8 @@ use eventcore_types::{EventStore, EventStoreError, MaxRetries, StreamVersion, St
 /// [`CommandLogic::command_state_snapshot_id`] and has no usable snapshot
 /// stored under it. Such an attempt replays every stream in full, and if the
 /// events folded across all of the command's streams number at least this
-/// many, the resulting state is saved. Once a snapshot exists the threshold no
-/// longer applies: any later attempt that finds new events saves a
+/// many, the resulting state is saved. When catching up a usable snapshot
+/// the threshold no longer applies: any attempt that finds new events saves a
 /// replacement, however few they are.
 ///
 /// The value is fixed and cannot be configured. [Command-state snapshots] in
@@ -312,15 +309,34 @@ pub const COMMAND_STATE_SNAPSHOT_REFRESH_THRESHOLD: usize = 100;
 // Re-export projection public API
 pub use projection::{ProjectionConfig, ProjectionError, run_projection};
 
-// Re-export Command derive macro when the "macros" feature is enabled (default)
+/// A value that names one stream.
+///
+/// Mark fields implementing this trait with `#[stream]` in a command.
+/// [`StreamId`] implements it directly. With the default `macros` feature,
+/// `#[derive(StreamIdentity)]` delegates to the only field of a newtype.
+/// The command borrows the ID and clones only the [`StreamId`], not its wrapper.
+#[diagnostic::on_unimplemented(
+    message = "EventCore: #[stream] fields must implement StreamIdentity"
+)]
+pub trait StreamIdentity {
+    /// Returns the ID of the stream this value names.
+    fn as_stream_id(&self) -> &StreamId;
+}
+
+impl StreamIdentity for StreamId {
+    fn as_stream_id(&self) -> &StreamId {
+        self
+    }
+}
+
+// Re-export stable derives when the "macros" feature is enabled (default)
 // Users can disable with: eventcore = { version = "...", default-features = false }
 #[cfg(feature = "macros")]
-pub use eventcore_macros::Command;
+pub use eventcore_macros::{Command, StreamIdentity};
 
 #[cfg(feature = "experimental-modeling")]
 pub use eventcore_macros::{
     ModelCommand, ModelEffect, ModelEvent, ModelInput, ModelOutput, ModelReadModel, ModelState,
-    StreamIdentity,
 };
 
 #[cfg(feature = "experimental-modeling")]
@@ -383,11 +399,19 @@ macro_rules! __eventcore_register_model_descriptor {
     };
 }
 
-// Re-export PostgreSQL backend when the "postgres" feature is enabled
+/// In-memory backend. Requires the `memory` feature.
+#[cfg(feature = "memory")]
+pub use eventcore_memory as memory;
+
+/// File backend. Requires the `fs` feature.
+#[cfg(feature = "fs")]
+pub use eventcore_fs as fs;
+
+/// PostgreSQL backend. Requires the `postgres` feature.
 #[cfg(feature = "postgres")]
 pub use eventcore_postgres as postgres;
 
-// Re-export SQLite backend when the "sqlite" feature is enabled
+/// SQLite backend. Requires the `sqlite` feature.
 #[cfg(feature = "sqlite")]
 pub use eventcore_sqlite as sqlite;
 
@@ -403,10 +427,15 @@ pub use eventcore_sqlite as sqlite;
 ///
 /// # Forms
 ///
-/// `require!(condition, error)` accepts any expression whose type implements
-/// `Into<CommandError>`:
+/// `require!(condition, "format string", ...)` formats a string literal as
+/// [`format!`] does, including inline captures, positional arguments and
+/// named arguments. After 3.1.0, even a literal without additional arguments
+/// is formatted. Write `{{` and `}}` to include literal braces.
 ///
-/// - A string literal or a `String`. The result is a
+/// `require!(condition, error)` accepts a non-literal expression whose type
+/// implements `Into<CommandError>`:
+///
+/// - A `&str` or `String` expression. The result is a
 ///   [`CommandError::BusinessRuleViolation`] that carries only that text.
 /// - A domain error type with a `From` implementation for [`CommandError`],
 ///   normally written with [`CommandError::business_rule_violated`]. The
@@ -415,18 +444,7 @@ pub use eventcore_sqlite as sqlite;
 ///   another.
 /// - A [`CommandError`] value, which is returned unchanged.
 ///
-/// `require!(condition, "format string", arg, ...)` takes a format string
-/// followed by at least one positional argument, formats them as
-/// [`format!`] does, and refuses with the resulting text.
-///
 /// Both forms allow a trailing comma.
-///
-/// A string with no argument after it is the first form and is **not**
-/// formatted, so a captured identifier is not interpolated
-/// ([#117](https://github.com/jwilger/eventcore/issues/117)):
-/// `require!(ok, "have {balance}")` refuses with the text `have {balance}`.
-/// Named arguments (`balance = balance`) are not accepted either. Pass the
-/// value positionally, or format it yourself and use the first form.
 ///
 /// # Examples
 ///
@@ -489,21 +507,24 @@ pub use eventcore_sqlite as sqlite;
 /// assert_eq!(text(preformatted(3)), "3 loans are open");
 /// ```
 ///
-/// A string without arguments is not a format string:
+/// Inline captures also work without any trailing arguments:
 ///
 /// ```
 /// use eventcore::{CommandError, require};
 ///
-/// fn unformatted(open_loans: usize) -> Result<(), CommandError> {
+/// fn captured(open_loans: usize) -> Result<(), CommandError> {
 ///     require!(open_loans < 3, "{open_loans} loans are open");
 ///     Ok(())
 /// }
 ///
-/// let refusal = unformatted(3).expect_err("a refusal");
-/// assert_eq!(refusal.to_string(), "{open_loans} loans are open");
+/// let refusal = captured(3).expect_err("a refusal");
+/// assert_eq!(refusal.to_string(), "3 loans are open");
 /// ```
 #[macro_export]
 macro_rules! require {
+    ($condition:expr, $format:literal $(,)?) => {
+        $crate::require!($condition, ::std::format!($format))
+    };
     ($condition:expr, $error:expr $(,)?) => {
         if !$condition {
             return ::core::result::Result::Err(
@@ -511,13 +532,8 @@ macro_rules! require {
             );
         }
     };
-    ($condition:expr, $format:expr, $($arg:expr),+ $(,)?) => {
-        if !$condition {
-            let message = ::std::format!($format, $($arg),+);
-            return ::core::result::Result::Err(
-                ::core::convert::Into::<$crate::CommandError>::into(message),
-            );
-        }
+    ($condition:expr, $format:expr, $($arg:tt)+) => {
+        $crate::require!($condition, ::std::format!($format, $($arg)+))
     };
 }
 
@@ -535,16 +551,18 @@ pub struct ExecutionResponse {
 }
 
 impl ExecutionResponse {
-    pub(crate) fn new(attempts: NonZeroU32) -> Self {
-        Self { attempts }
+    fn after_retries(retries: u32) -> Self {
+        Self {
+            attempts: NonZeroU32::new(retries.saturating_add(1)).expect("attempts start at one"),
+        }
     }
 
     /// Returns how many attempts [`execute`] made, counting the one that
     /// committed.
     ///
     /// The value is 1 when the first attempt committed and grows by one for
-    /// each version conflict that forced a retry. It never exceeds the
-    /// policy's `max_retries` plus one.
+    /// each version conflict that forced a retry. The count saturates at
+    /// `u32::MAX` if all `u32::MAX` permitted retries were needed.
     pub fn attempts(&self) -> u32 {
         self.attempts.get()
     }
@@ -584,11 +602,8 @@ pub enum BackoffStrategy {
     /// 40 and 80 ms. The jitter keeps commands that conflicted together from
     /// retrying in step and conflicting again.
     ///
-    /// The delay has no upper limit
-    /// ([#70](https://github.com/jwilger/eventcore/issues/70)): with a 10 ms
-    /// base the tenth retry waits about 5 seconds and the twentieth about 87
-    /// minutes, and [`execute`] does not return while it waits. Keep
-    /// `max_retries` small with this strategy.
+    /// [`RetryPolicy::max_delay`] caps each wait **after** jitter, at 5,000 ms
+    /// by default. This is not a deadline for the whole command.
     ///
     /// ```
     /// use eventcore::{BackoffStrategy, DelayMilliseconds, RetryPolicy};
@@ -650,11 +665,7 @@ pub trait MetricsHook: Send + Sync {
 pub struct RetryContext {
     /// The streams the failed attempt read, in the order it read them:
     /// declared streams first, then any that a [`StreamResolver`] added.
-    /// Never empty.
-    ///
-    /// For a command that uses command-state snapshots this holds the
-    /// declared streams only
-    /// ([#63](https://github.com/jwilger/eventcore/issues/63)).
+    /// Never empty. Snapshot tail reads count even when no events were added.
     pub streams: Vec<StreamId>,
     /// The number of the retry about to be made: 1 for the first retry, which
     /// is the command's second attempt.
@@ -670,9 +681,8 @@ pub struct RetryContext {
 /// A version conflict means another command appended to one of the streams
 /// this command read, after the read and before the append. Nothing was
 /// written, so [`execute`] can run the whole command again against the new
-/// history. The policy governs only that case. A refusal from `handle` and
-/// every other store failure end execution on the attempt where they occur,
-/// whatever the policy says.
+/// history. This includes conflicts while validating a no-op or multi-stream
+/// refusal. The policy does not retry a refusal itself or other store errors.
 ///
 /// Build a policy with [`RetryPolicy::new`] and adjust it with the chained
 /// setters. A policy is cheap to clone, so build one and clone it for each
@@ -698,6 +708,8 @@ pub struct RetryContext {
 #[derive(Clone)]
 pub struct RetryPolicy {
     max_retries: MaxRetries,
+    max_streams: usize,
+    max_delay: DelayMilliseconds,
     backoff_strategy: BackoffStrategy,
     metrics_hook: Option<Arc<dyn MetricsHook>>,
 }
@@ -707,11 +719,14 @@ impl RetryPolicy {
     ///
     /// The default allows 4 retries after the first attempt, so at most 5
     /// attempts. It waits with [`BackoffStrategy::Exponential`] from a base
-    /// of 10 ms (about 10, 20, 40 and 80 ms, each with ±20% jitter) and has
-    /// no metrics hook.
+    /// of 10 ms (about 10, 20, 40 and 80 ms, each with ±20% jitter), capped
+    /// at 5,000 ms per retry. Each attempt can read up to 1,024 distinct
+    /// streams. There is no metrics hook.
     pub fn new() -> Self {
         Self {
             max_retries: MaxRetries::new(4),
+            max_streams: 1024,
+            max_delay: DelayMilliseconds::new(5000),
             backoff_strategy: BackoffStrategy::Exponential {
                 base_ms: DelayMilliseconds::new(10),
             },
@@ -724,11 +739,27 @@ impl RetryPolicy {
     /// The count excludes the first attempt, so `max_retries(2)` permits 3
     /// attempts. The default is 4. Zero disables retrying: the first conflict
     /// is returned as [`CommandError::ConcurrencyError`], which is the right
-    /// setting when the caller has its own retry loop. Any `u32` is accepted,
-    /// but a large value combined with exponential backoff produces very long
-    /// waits ([#70](https://github.com/jwilger/eventcore/issues/70)).
+    /// setting when the caller has its own retry loop. Any `u32` is accepted.
+    /// The delay cap applies per retry, not to the sum of the waits.
     pub fn max_retries(mut self, retries: u32) -> Self {
         self.max_retries = MaxRetries::new(retries);
+        self
+    }
+
+    /// Limits distinct streams per attempt, including declarations and
+    /// resolver discoveries. The default is 1,024; zero rejects every command.
+    /// Repeated IDs do not count again. The first excess ID produces a
+    /// non-retryable [`CommandError::ValidationError`] before `handle` or append.
+    /// This does not bound the work a resolver does before returning IDs.
+    pub fn max_streams(mut self, limit: usize) -> Self {
+        self.max_streams = limit;
+        self
+    }
+
+    /// Caps each exponential retry delay after jitter (default 5,000 ms).
+    /// Zero removes the delay. [`BackoffStrategy::Fixed`] is unaffected.
+    pub fn max_delay(mut self, delay: DelayMilliseconds) -> Self {
+        self.max_delay = delay;
         self
     }
 
@@ -789,11 +820,18 @@ fn apply_jitter(base_delay: u64, jitter_factor: f64) -> u64 {
     (base_delay as f64 * jitter_factor) as u64
 }
 
-pub(crate) fn build_stream_writes_from_events<C: CommandLogic>(
-    events: Vec<C::Event>,
+/// A multi-stream decision can combine reads that never coexisted. Keep the
+/// original refusal only if the store confirms the entire read set together.
+fn prepare_decision<E: Event>(
+    decision: Result<NewEvents<E>, CommandError>,
     expected_versions: HashMap<StreamId, StreamVersion>,
-) -> Result<StreamWrites, CommandError> {
-    expected_versions
+) -> Result<(StreamWrites, Option<CommandError>), CommandError> {
+    let (events, refusal) = match decision {
+        Ok(events) => (Vec::from(events), None),
+        Err(error) if expected_versions.len() > 1 => (Vec::new(), Some(error)),
+        Err(error) => return Err(error),
+    };
+    let writes = expected_versions
         .into_iter()
         .try_fold(
             StreamWrites::new(),
@@ -806,24 +844,21 @@ pub(crate) fn build_stream_writes_from_events<C: CommandLogic>(
                 .into_iter()
                 .try_fold(writes, |writes, event| writes.append(event))
         })
-        .map_err(CommandError::EventStoreError)
+        .map_err(CommandError::EventStoreError)?;
+    Ok((writes, refusal))
 }
 
-pub(crate) fn compute_retry_delay_ms(
-    strategy: &BackoffStrategy,
-    attempt: u32,
-) -> DelayMilliseconds {
-    match strategy {
-        BackoffStrategy::Fixed { delay_ms } => *delay_ms,
-        BackoffStrategy::Exponential { base_ms } => {
-            let base_ms_u64: u64 = (*base_ms).into();
-            let base_delay = 2_u64
-                .checked_pow(attempt)
-                .and_then(|exp| base_ms_u64.checked_mul(exp))
-                .unwrap_or(u64::MAX);
-            let random_value = rand::random::<f64>();
-            let jitter_factor = calculate_jitter_factor(random_value);
-            DelayMilliseconds::new(apply_jitter(base_delay, jitter_factor))
+impl RetryPolicy {
+    fn retry_delay(&self, attempt: u32) -> DelayMilliseconds {
+        match self.backoff_strategy {
+            BackoffStrategy::Fixed { delay_ms } => delay_ms,
+            BackoffStrategy::Exponential { base_ms } => {
+                let delay = base_ms
+                    .into_inner()
+                    .saturating_mul(2_u64.saturating_pow(attempt));
+                let jitter = calculate_jitter_factor(rand::random());
+                DelayMilliseconds::new(apply_jitter(delay, jitter)).min(self.max_delay)
+            }
         }
     }
 }
@@ -852,13 +887,14 @@ pub(crate) fn compute_retry_delay_ms(
 /// 3. **Discover.** If [`CommandLogic::stream_resolver`] returns a resolver,
 ///    it is called with the state so far, and any stream it names that is
 ///    not already known joins the back of the queue. Steps 2 and 3 repeat
-///    until the queue is empty. Nothing bounds this loop, so a resolver that
-///    keeps naming new streams keeps `execute` reading
-///    ([#69](https://github.com/jwilger/eventcore/issues/69)).
-/// 4. **Decide.** [`CommandLogic::handle`] receives the final state. If it
-///    returns an error, `execute` returns that error at once: nothing is
-///    written, nothing is retried, and the store is not consulted again.
-/// 5. **Append.** Every stream read in this attempt is registered with its
+///    until the queue is empty. [`RetryPolicy::max_streams`] bounds the
+///    distinct streams per attempt, including declarations and discoveries
+///    during snapshot catch-up. The default is 1,024.
+/// 4. **Decide.** [`CommandLogic::handle`] receives the final state. An
+///    error after reading just one stream is returned immediately. After
+///    reading multiple distinct streams, `execute` holds the error until
+///    the store validates all their versions with an empty append.
+/// 5. **Validate and append.** Every stream read in this attempt is registered with its
 ///    expected version, whether or not an event is written to it. Each
 ///    returned event is routed to the stream named by [`Event::stream_id`],
 ///    and the whole write goes to the store in one call. The store stores
@@ -892,17 +928,12 @@ pub(crate) fn compute_retry_delay_ms(
 /// every stream the attempt read at the moment of the append. The returned
 /// [`ExecutionResponse`] reports only the number of attempts.
 ///
-/// Two results are weaker than they look:
-///
-/// - A refusal is returned without a version check
-///   ([#72](https://github.com/jwilger/eventcore/issues/72)). Streams are
-///   read one after another, so a rule that compares two streams can refuse
-///   on a combination of their contents that never existed together.
-/// - A command that returns no events succeeds and leaves the store
-///   unchanged, but only the in-memory store checks the expected versions of
-///   such a write
-///   ([#58](https://github.com/jwilger/eventcore/issues/58)). On the other
-///   stores `Ok` means the decision was made against the history as read.
+/// A successful no-op and a multi-stream refusal record no events, but
+/// their reads must agree at the same instant. If validation succeeds,
+/// `execute` returns the original decision, including any typed error. A
+/// conflict discards it and follows the same retry policy as a write. A
+/// different validation failure returns the store error instead. Streams
+/// can change again immediately after the check.
 ///
 /// `execute` has no timeout and no cancellation signal. Dropping its future
 /// during the append leaves the outcome unknown to the caller: the events may
@@ -922,22 +953,22 @@ pub(crate) fn compute_retry_delay_ms(
 /// a full replay would give, and the decision, append and retries are
 /// unchanged.
 ///
-/// A stored snapshot that cannot be deserialized fails the command on every
-/// execution until the command uses a different ID; `execute` does not fall
-/// back to a replay
-/// ([#71](https://github.com/jwilger/eventcore/issues/71)).
+/// If the saved state or any checkpoint cannot be decoded, or its replay
+/// order or version vector is inconsistent, `execute` warns with `snapshot_id`
+/// and replays from scratch. The full replay threshold applies. Store access,
+/// event decoding and serialization errors still fail the command.
 ///
 /// # Errors
 ///
 /// | Error | Cause | Retried |
 /// | --- | --- | --- |
-/// | Whatever `handle` returns, normally [`CommandError::BusinessRuleViolation`] | The command refused. Nothing was written | No |
+/// | An error from `handle`, normally [`CommandError::BusinessRuleViolation`] | The command refused. No events were written | Only on a conflict validating a multi-stream decision |
 /// | [`CommandError::ConcurrencyError`]`(n)` | Every permitted attempt ended in a version conflict. `n` is the policy's `max_retries`. Nothing was written | It is the result of retrying |
 /// | [`CommandError::EventStoreError`] holding `StoreFailure` | The store could not complete a read, the append, or a snapshot load or save. After a failed append the outcome is unknown if the failure hit the commit itself | No |
 /// | [`CommandError::EventStoreError`] holding `DeserializationFailed` | A stored event in a stream the command read could not be decoded as the command's event type | No |
 /// | [`CommandError::EventStoreError`] holding `SerializationFailed` | An event returned by `handle` could not be serialized to JSON | No |
 /// | [`CommandError::EventStoreError`] holding `UndeclaredStream` | An event returned by `handle` names a stream the attempt did not read: one that is neither declared nor discovered | No |
-/// | [`CommandError::ValidationError`] | The command returned a snapshot ID without overriding the snapshot serialization methods, or one of those methods returned this error | No |
+/// | [`CommandError::ValidationError`] | The distinct stream limit was exceeded (names the limit and first excess ID), or snapshot serialization failed | No |
 ///
 /// The inner values are variants of
 /// [`eventcore_types::EventStoreError`]. Its
@@ -946,22 +977,23 @@ pub(crate) fn compute_retry_delay_ms(
 ///
 /// # Observability
 ///
-/// `execute` runs inside a `tracing` span named `execute`, which has no
-/// fields. It emits an INFO event when the append commits, a WARN event
-/// before each retry with the fields `attempt`, `delay_ms` and `streams`, and
-/// an ERROR event with `max_retries` and `streams` and no message when
-/// retries run out
-/// ([#93](https://github.com/jwilger/eventcore/issues/93)). A refusal or a
-/// store failure emits nothing. A command that uses snapshots emits the span
-/// and none of the events
-/// ([#63](https://github.com/jwilger/eventcore/issues/63)). For metrics,
-/// install a [`MetricsHook`].
+/// The `execute` span records `command_type` and `declared_streams`, then
+/// `attempts` and `outcome` on return. With or without snapshots, `execute`
+/// emits `command execution succeeded` at INFO on success and `retrying command
+/// after concurrency conflict` at WARN before each retry, with `attempt`,
+/// `delay_ms` and `streams`. The ERROR event `command failed after exhausting
+/// retries` includes `max_retries` and `streams`. Both stream lists include
+/// discovered streams in read order. Stream IDs can contain application data.
+/// A refusal or store failure has no separate event. For metrics, install a
+/// [`MetricsHook`].
 ///
 /// # Examples
 ///
 /// ```
 /// use eventcore::{CommandError, RetryPolicy, StreamId, execute};
-/// use eventcore_memory::InMemoryEventStore;
+/// # #[cfg(not(feature = "memory"))] use eventcore_memory::InMemoryEventStore;
+/// # #[cfg(feature = "memory")]
+/// use eventcore::memory::InMemoryEventStore;
 /// # use eventcore::{Command, CommandLogic, Event, NewEvents, require};
 /// # use serde::{Deserialize, Serialize};
 /// #
@@ -1038,7 +1070,6 @@ pub(crate) fn compute_retry_delay_ms(
 ///
 /// [How a command executes]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/command-execution.md
 /// [Concurrency and retries]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/concurrency.md
-#[tracing::instrument(name = "execute", skip_all, fields())]
 pub async fn execute<C, S>(
     store: S,
     command: C,
@@ -1048,28 +1079,34 @@ where
     C: CommandLogic,
     S: EventStore,
 {
-    if let Some(snapshot_id) = command.command_state_snapshot_id() {
-        let declarations = command.stream_declarations();
-        return execute_with_snapshot(
-            &store,
-            &command,
-            policy,
-            snapshot_id,
-            declarations.iter().cloned().collect(),
-        )
-        .await;
-    }
+    use tracing::Instrument;
 
+    let pipeline = execute_pipeline::ExecutePipeline::new(command, policy);
+    let span = pipeline.span.clone();
+    drive_execution(store, pipeline).instrument(span).await
+}
+
+async fn drive_execution<C: CommandLogic, S: EventStore>(
+    store: S,
+    mut pipeline: execute_pipeline::ExecutePipeline<C>,
+) -> Result<ExecutionResponse, CommandError> {
     use effects::{StoreEffect, StoreEffectResult};
-    use execute_pipeline::{ExecutePipeline, PipelineOutcome, PipelineStep};
+    use execute_pipeline::PipelineStep;
 
-    let mut pipeline = ExecutePipeline::new(command, policy);
     let mut step = pipeline.step();
 
     loop {
         match step {
-            PipelineStep::Done(PipelineOutcome::Success(response)) => return Ok(response),
-            PipelineStep::Done(PipelineOutcome::Error(err)) => return Err(err),
+            PipelineStep::Done(outcome) => return pipeline.finish(outcome),
+            PipelineStep::Yield(StoreEffect::ReconstructSnapshot {
+                snapshot_id,
+                streams,
+            }) => {
+                let result =
+                    load_and_refresh_snapshot(&store, &pipeline.command, streams, snapshot_id)
+                        .await;
+                step = pipeline.resume_snapshot(result);
+            }
             PipelineStep::WaitForResult => {
                 // The pipeline folded a streamed event and is ready for the
                 // next item; the surrounding `ReadStream` arm owns the pump
@@ -1094,67 +1131,46 @@ where
     }
 }
 
-/// Runs the attempt loop for a command that returned a snapshot ID.
-async fn execute_with_snapshot<C, S>(
-    store: &S,
-    command: &C,
-    policy: RetryPolicy,
-    snapshot_id: CommandStateSnapshotId,
+struct Reconstruction<State> {
+    state: State,
+    expected_versions: HashMap<StreamId, StreamVersion>,
     stream_ids: Vec<StreamId>,
-) -> Result<ExecutionResponse, CommandError>
-where
-    C: CommandLogic,
-    S: EventStore,
-{
-    let mut attempt = 0;
+}
 
-    loop {
-        let stored_snapshot = store
-            .load_command_state_snapshot(snapshot_id.clone())
-            .await
-            .map_err(CommandError::EventStoreError)?;
-
-        let (state, expected_versions, snapshot_to_persist) =
-            reconstruct_command_snapshot(store, command, &stream_ids, stored_snapshot).await?;
-
-        if let Some(snapshot) = snapshot_to_persist {
-            store
-                .save_command_state_snapshot(snapshot_id.clone(), snapshot)
-                .await
-                .map_err(CommandError::EventStoreError)?;
-        }
-
-        let events = command.handle(state)?;
-        let writes = build_stream_writes_from_events::<C>(Vec::from(events), expected_versions)?;
-
-        match store.append_events(writes).await {
-            Ok(_) => {
-                return Ok(ExecutionResponse::new(
-                    NonZeroU32::new(attempt + 1).expect("attempts are 1-based"),
-                ));
-            }
-            Err(EventStoreError::VersionConflict { .. }) if attempt < policy.max_retries.into() => {
-                let delay_ms = compute_retry_delay_ms(&policy.backoff_strategy, attempt);
-                let attempt_number = attempt + 1;
-                let attempt_number_domain = AttemptNumber::new(
-                    NonZeroU32::new(attempt_number).expect("attempt number is non-zero"),
-                );
-                if let Some(hook) = &policy.metrics_hook {
-                    hook.on_retry_attempt(&RetryContext {
-                        streams: stream_ids.clone(),
-                        attempt: attempt_number_domain,
-                        delay_ms,
-                    });
-                }
-                attempt += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(delay_ms.into())).await;
-            }
-            Err(EventStoreError::VersionConflict { .. }) => {
-                return Err(CommandError::ConcurrencyError(policy.max_retries.into()));
-            }
-            Err(error) => return Err(CommandError::EventStoreError(error)),
+impl<State> Reconstruction<State> {
+    fn from_checkpoints(
+        state: State,
+        expected_versions: HashMap<StreamId, StreamVersion>,
+        checkpoints: &[CommandStateReplayCheckpoint],
+    ) -> Self {
+        Self {
+            state,
+            expected_versions,
+            stream_ids: checkpoints.iter().map(|c| c.stream_id.clone()).collect(),
         }
     }
+}
+
+async fn load_and_refresh_snapshot<C: CommandLogic, S: EventStore>(
+    store: &S,
+    command: &C,
+    streams: StreamQueue,
+    snapshot_id: CommandStateSnapshotId,
+) -> Result<Reconstruction<C::State>, CommandError> {
+    let stored_snapshot = store
+        .load_command_state_snapshot(snapshot_id.clone())
+        .await
+        .map_err(CommandError::EventStoreError)?;
+    let (replay, snapshot_to_persist) =
+        reconstruct_command_snapshot(store, command, &streams, &snapshot_id, stored_snapshot)
+            .await?;
+    if let Some(snapshot) = snapshot_to_persist {
+        store
+            .save_command_state_snapshot(snapshot_id, snapshot)
+            .await
+            .map_err(CommandError::EventStoreError)?;
+    }
+    Ok(replay)
 }
 
 /// Reconstructs command state from a stored snapshot or a full replay, and
@@ -1168,91 +1184,80 @@ where
 async fn reconstruct_command_snapshot<C, S>(
     store: &S,
     command: &C,
-    stream_ids: &[StreamId],
+    streams: &StreamQueue,
+    snapshot_id: &CommandStateSnapshotId,
     stored_snapshot: Option<CommandStateSnapshot>,
-) -> Result<
-    (
-        C::State,
-        HashMap<StreamId, StreamVersion>,
-        Option<CommandStateSnapshot>,
-    ),
-    CommandError,
->
+) -> Result<(Reconstruction<C::State>, Option<CommandStateSnapshot>), CommandError>
 where
     C: CommandLogic,
     S: EventStore,
 {
-    if let Some(snapshot) = stored_snapshot
-        && snapshot_replay_order_is_valid(command, stream_ids, &snapshot)?
+    let restored = stored_snapshot.and_then(|snapshot| {
+        let restored = restore_snapshot(command, streams.clone(), snapshot);
+        if restored.is_none() {
+            tracing::warn!(%snapshot_id, "ignoring unusable command-state snapshot; replaying from events");
+        }
+        restored
+    });
+    if let Some(RestoredSnapshot {
+        snapshot,
+        states,
+        final_state,
+    }) = restored
     {
-        for (index, checkpoint) in snapshot.replay_checkpoints.iter().enumerate() {
+        let mut replay = ReplayProgress::new(streams.clone());
+        for (checkpoint, state) in snapshot.replay_checkpoints.into_iter().zip(states) {
             let stream_id = &checkpoint.stream_id;
+            let _ = replay.streams.pending.pop_front();
             let base_version = checkpoint.stream_versions[stream_id];
-            let state = command.deserialize_command_state_snapshot(checkpoint.state.clone())?;
             let (state, tail_count) =
                 apply_command_stream(store, command, state, stream_id.clone(), Some(base_version))
                     .await?;
 
+            replay.streams.discover(command, &state)?;
             if tail_count == 0 {
+                replay.checkpoints.push(checkpoint);
                 continue;
             }
 
-            let mut expected_versions = checkpoint.stream_versions.clone();
-            let _ = expected_versions.insert(
+            replay.expected_versions = checkpoint.stream_versions;
+            let _ = replay.expected_versions.insert(
                 stream_id.clone(),
                 StreamVersion::new(base_version.into_inner() + tail_count),
             );
-            let mut checkpoints = snapshot.replay_checkpoints[..index].to_vec();
-            checkpoints.push(CommandStateReplayCheckpoint {
+            replay.checkpoints.push(CommandStateReplayCheckpoint {
                 stream_id: stream_id.clone(),
                 state: command.serialize_command_state_snapshot(&state)?,
-                stream_versions: expected_versions.clone(),
+                stream_versions: replay.expected_versions.clone(),
             });
-
-            let ReplayProgress {
-                mut queue,
-                mut visited,
-                mut scheduled,
-                ..
-            } = discovery_before_checkpoint(
-                command,
-                stream_ids,
-                &snapshot.replay_checkpoints[..index],
-            )?;
-            let current = queue.pop_front().expect("validated checkpoint queue");
-            debug_assert_eq!(current, *stream_id);
-            let _ = visited.insert(stream_id.clone());
-            discover_related_streams(command, &state, &mut queue, &mut scheduled);
+            replay.state = state;
 
             let ReplayProgress {
                 state,
                 expected_versions,
                 checkpoints,
                 ..
-            } = replay_remaining_streams(
-                store,
-                command,
-                ReplayProgress {
-                    state,
-                    queue,
-                    visited,
-                    scheduled,
-                    expected_versions,
-                    checkpoints,
-                },
-            )
-            .await?;
+            } = replay_remaining_streams(store, command, replay).await?;
 
             let replacement = CommandStateSnapshot::new(
                 command.serialize_command_state_snapshot(&state)?,
                 expected_versions.clone(),
             )
             .with_replay_checkpoints(checkpoints);
-            return Ok((state, expected_versions, Some(replacement)));
+            let replay = Reconstruction::from_checkpoints(
+                state,
+                expected_versions,
+                &replacement.replay_checkpoints,
+            );
+            return Ok((replay, Some(replacement)));
         }
 
-        let state = command.deserialize_command_state_snapshot(snapshot.state)?;
-        return Ok((state, snapshot.stream_versions, None));
+        let result = Reconstruction::from_checkpoints(
+            final_state,
+            snapshot.stream_versions,
+            &replay.checkpoints,
+        );
+        return Ok((result, None));
     }
 
     let ReplayProgress {
@@ -1260,114 +1265,135 @@ where
         expected_versions,
         checkpoints,
         ..
-    } = replay_remaining_streams(
-        store,
-        command,
-        discovery_before_checkpoint(command, stream_ids, &[])?,
-    )
-    .await?;
+    } = replay_remaining_streams(store, command, ReplayProgress::new(streams.clone())).await?;
 
     let replayed_events: usize = expected_versions
         .values()
         .map(|version| version.into_inner())
         .sum();
+    let replay = Reconstruction::from_checkpoints(state, expected_versions, &checkpoints);
     let snapshot = if replayed_events >= COMMAND_STATE_SNAPSHOT_REFRESH_THRESHOLD {
         Some(
             CommandStateSnapshot::new(
-                command.serialize_command_state_snapshot(&state)?,
-                expected_versions.clone(),
+                command.serialize_command_state_snapshot(&replay.state)?,
+                replay.expected_versions.clone(),
             )
             .with_replay_checkpoints(checkpoints),
         )
     } else {
         None
     };
-    Ok((state, expected_versions, snapshot))
+    Ok((replay, snapshot))
 }
 
-fn snapshot_replay_order_is_valid<C: CommandLogic>(
+struct RestoredSnapshot<State> {
+    snapshot: CommandStateSnapshot,
+    states: Vec<State>,
+    final_state: State,
+}
+
+// Decode the whole cache before reading any tails. Only cache interpretation
+// can fall back; a failed read or serialization must reach the caller.
+fn restore_snapshot<C: CommandLogic>(
     command: &C,
-    stream_ids: &[StreamId],
-    snapshot: &CommandStateSnapshot,
-) -> Result<bool, CommandError> {
-    if snapshot.stream_versions.len() != snapshot.replay_checkpoints.len() {
-        return Ok(false);
+    mut streams: StreamQueue,
+    mut snapshot: CommandStateSnapshot,
+) -> Option<RestoredSnapshot<C::State>> {
+    if snapshot.stream_versions.len() > streams.limit
+        || snapshot.stream_versions.len() != snapshot.replay_checkpoints.len()
+    {
+        return None;
     }
-    let ReplayProgress {
-        mut queue,
-        mut visited,
-        mut scheduled,
-        ..
-    } = discovery_before_checkpoint(command, stream_ids, &[])?;
+    let final_state = command
+        .deserialize_command_state_snapshot(snapshot.state.take())
+        .ok()?;
+    let mut prefix = HashMap::new();
+    let mut states = Vec::with_capacity(snapshot.replay_checkpoints.len());
     for checkpoint in &snapshot.replay_checkpoints {
-        let Some(stream_id) = queue.pop_front() else {
-            return Ok(false);
-        };
+        let stream_id = streams.pending.pop_front()?;
+        let version = *snapshot.stream_versions.get(&stream_id)?;
         if stream_id != checkpoint.stream_id
-            || !visited.insert(stream_id.clone())
-            || !checkpoint.stream_versions.contains_key(&stream_id)
+            || prefix.insert(stream_id, version).is_some()
+            || checkpoint.stream_versions != prefix
         {
-            return Ok(false);
+            return None;
         }
-        let state = command.deserialize_command_state_snapshot(checkpoint.state.clone())?;
-        discover_related_streams(command, &state, &mut queue, &mut scheduled);
+        let state = command
+            .deserialize_command_state_snapshot(checkpoint.state.clone())
+            .ok()?;
+        // A stale cache may require more streams than live history. Only
+        // reject the command if reconstruction from events also exceeds the limit.
+        streams.discover(command, &state).ok()?;
+        states.push(state);
     }
-    Ok(queue.is_empty()
-        && snapshot.stream_versions.iter().all(|(stream_id, version)| {
-            snapshot
-                .replay_checkpoints
-                .last()
-                .is_some_and(|last| last.stream_versions.get(stream_id) == Some(version))
-        }))
+    streams.pending.is_empty().then_some(RestoredSnapshot {
+        snapshot,
+        states,
+        final_state,
+    })
 }
 
 struct ReplayProgress<State> {
     state: State,
-    queue: VecDeque<StreamId>,
-    visited: HashSet<StreamId>,
-    scheduled: HashSet<StreamId>,
+    streams: StreamQueue,
     expected_versions: HashMap<StreamId, StreamVersion>,
     checkpoints: Vec<CommandStateReplayCheckpoint>,
 }
 
-fn discovery_before_checkpoint<C: CommandLogic>(
-    command: &C,
-    declared_stream_ids: &[StreamId],
-    checkpoints: &[CommandStateReplayCheckpoint],
-) -> Result<ReplayProgress<C::State>, CommandError> {
-    let mut queue = VecDeque::from(declared_stream_ids.to_vec());
-    let mut scheduled = declared_stream_ids.iter().cloned().collect::<HashSet<_>>();
-    let mut visited = HashSet::new();
-    let mut state = C::State::default();
-    for checkpoint in checkpoints {
-        let stream_id = queue.pop_front().expect("validated checkpoint prefix");
-        debug_assert_eq!(stream_id, checkpoint.stream_id);
-        let _ = visited.insert(stream_id);
-        state = command.deserialize_command_state_snapshot(checkpoint.state.clone())?;
-        discover_related_streams(command, &state, &mut queue, &mut scheduled);
+impl<State: Default> ReplayProgress<State> {
+    fn new(streams: StreamQueue) -> Self {
+        Self {
+            state: State::default(),
+            streams,
+            expected_versions: HashMap::new(),
+            checkpoints: Vec::new(),
+        }
     }
-    Ok(ReplayProgress {
-        state,
-        queue,
-        visited,
-        scheduled,
-        expected_versions: HashMap::new(),
-        checkpoints: Vec::new(),
-    })
 }
 
-fn discover_related_streams<C: CommandLogic>(
-    command: &C,
-    state: &C::State,
-    queue: &mut VecDeque<StreamId>,
-    scheduled: &mut HashSet<StreamId>,
-) {
-    if let Some(resolver) = command.stream_resolver() {
-        for stream_id in resolver.discover_related_streams(state) {
-            if scheduled.insert(stream_id.clone()) {
-                queue.push_back(stream_id);
+/// A stream stays scheduled after being read, so cycles cost no extra budget.
+#[derive(Clone, Debug)]
+struct StreamQueue {
+    pending: VecDeque<StreamId>,
+    scheduled: HashSet<StreamId>,
+    limit: usize,
+}
+
+impl StreamQueue {
+    fn new(declared: &StreamDeclarations, limit: usize) -> Result<Self, CommandError> {
+        let mut streams = Self {
+            pending: VecDeque::new(),
+            scheduled: HashSet::new(),
+            limit,
+        };
+        streams.enqueue(declared.iter().cloned())?;
+        Ok(streams)
+    }
+
+    fn enqueue(&mut self, ids: impl Iterator<Item = StreamId>) -> Result<(), CommandError> {
+        for id in ids {
+            if self.scheduled.insert(id.clone()) {
+                if self.scheduled.len() > self.limit {
+                    return Err(CommandError::ValidationError(format!(
+                        "command stream limit of {} exceeded by stream {id}",
+                        self.limit
+                    )));
+                }
+                self.pending.push_back(id);
             }
         }
+        Ok(())
+    }
+
+    fn discover<C: CommandLogic>(
+        &mut self,
+        command: &C,
+        state: &C::State,
+    ) -> Result<(), CommandError> {
+        if let Some(resolver) = command.stream_resolver() {
+            self.enqueue(resolver.discover_related_streams(state).into_iter())?;
+        }
+        Ok(())
     }
 }
 
@@ -1380,10 +1406,7 @@ where
     C: CommandLogic,
     S: EventStore,
 {
-    while let Some(stream_id) = replay.queue.pop_front() {
-        if !replay.visited.insert(stream_id.clone()) {
-            continue;
-        }
+    while let Some(stream_id) = replay.streams.pending.pop_front() {
         let (next_state, count) =
             apply_command_stream(store, command, replay.state, stream_id.clone(), None).await?;
         replay.state = next_state;
@@ -1395,12 +1418,7 @@ where
             state: command.serialize_command_state_snapshot(&replay.state)?,
             stream_versions: replay.expected_versions.clone(),
         });
-        discover_related_streams(
-            command,
-            &replay.state,
-            &mut replay.queue,
-            &mut replay.scheduled,
-        );
+        replay.streams.discover(command, &replay.state)?;
     }
     Ok(replay)
 }

@@ -19,6 +19,57 @@ impl Event for PassthroughEvent {
 }
 
 #[test]
+fn failure_probability_rejects_non_finite_values() {
+    for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(
+            matches!(
+                FailureProbability::try_new(value),
+                Err(FailureProbabilityError::FiniteViolated)
+            ),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn version_conflict_probability_rejects_non_finite_values() {
+    for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(
+            matches!(
+                VersionConflictProbability::try_new(value),
+                Err(VersionConflictProbabilityError::FiniteViolated)
+            ),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn probability_setters_clamp_to_unit_interval_and_reset_nan_to_zero() {
+    for (input, expected) in [
+        (f32::NEG_INFINITY, 0.0),
+        (-0.25, 0.0),
+        (0.25, 0.25),
+        (1.25, 1.0),
+        (f32::INFINITY, 1.0),
+        (f32::NAN, 0.0),
+    ] {
+        let config = ChaosConfig::deterministic()
+            .with_failure_probability(1.0)
+            .with_version_conflict_probability(1.0)
+            .with_failure_probability(input)
+            .with_version_conflict_probability(input);
+
+        assert_eq!(config.failure_probability.into_inner(), expected, "{input}");
+        assert_eq!(
+            config.version_conflict_probability.into_inner(),
+            expected,
+            "{input}"
+        );
+    }
+}
+
+#[test]
 fn deterministic_config_sets_seed() {
     let default_is_none = ChaosConfig::default().deterministic_seed.is_none();
     let deterministic_is_some = ChaosConfig::deterministic().deterministic_seed.is_some();
@@ -28,6 +79,18 @@ fn deterministic_config_sets_seed() {
 
 #[tokio::test]
 async fn zero_probability_passthrough_allows_normal_operations() {
+    assert_passthrough(ChaosConfig::default()).await;
+}
+
+#[tokio::test]
+async fn nan_probabilities_allow_appends_and_reads_without_panicking() {
+    let config = ChaosConfig::deterministic()
+        .with_failure_probability(f32::NAN)
+        .with_version_conflict_probability(f32::NAN);
+    assert_passthrough(config).await;
+}
+
+async fn assert_passthrough(config: ChaosConfig) {
     let stream_id = StreamId::try_new("zero-probability-stream").expect("valid stream id");
     let append_writes = StreamWrites::new()
         .register_stream(stream_id.clone(), StreamVersion::new(0))
@@ -39,7 +102,7 @@ async fn zero_probability_passthrough_allows_normal_operations() {
         .expect("writes builder should succeed");
 
     let base_store = InMemoryEventStore::new();
-    let chaos_store = base_store.with_chaos(ChaosConfig::default());
+    let chaos_store = base_store.with_chaos(config);
     let append_result = chaos_store.append_events(append_writes).await;
     let read_result = chaos_store.read_stream::<PassthroughEvent>(stream_id).await;
 

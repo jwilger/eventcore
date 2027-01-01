@@ -3,7 +3,7 @@
 //!
 //! Applications do not depend on this crate. The `macros` feature of
 //! `eventcore`, which is on by default, re-exports
-//! [`#[derive(Command)]`](derive@Command) as `eventcore::Command`, and the
+//! [`#[derive(Command)]`](derive@Command) and [`#[derive(StreamIdentity)]`](derive@StreamIdentity). The
 //! code every macro here generates names its traits and types through
 //! `::eventcore::` paths. A crate that uses these macros must therefore depend
 //! on `eventcore` under that name; depending on `eventcore-macros` and
@@ -33,9 +33,9 @@
 //! | Macro | Feature | Purpose |
 //! | --- | --- | --- |
 //! | [`#[derive(Command)]`](derive@Command) with `#[stream]` | none | Implements `CommandStreams` from the fields that name a command's streams |
-//! | [`#[derive(StreamIdentity)]`](derive@StreamIdentity) | `experimental-modeling` | Lets a newtype around a `StreamId` name a stream in a modeled command |
-//! | [`#[derive(ModelInput)]`](derive@ModelInput), [`ModelCommand`](derive@ModelCommand), [`ModelEvent`](derive@ModelEvent), [`ModelState`](derive@ModelState), [`ModelReadModel`](derive@ModelReadModel), [`ModelEffect`](derive@ModelEffect), [`ModelOutput`](derive@ModelOutput) with `#[model(...)]` | `experimental-modeling` | Declare the fields of a modeled component and generate its builder |
-//! | [`mapping!`] | `experimental-modeling` | Declares how one modeled field is computed from others |
+//! | [`#[derive(StreamIdentity)]`](derive@StreamIdentity) | none | Lets a newtype around a `StreamId` name a stream in a command |
+//! | `ModelInput`, `ModelCommand`, `ModelEvent`, `ModelState`, `ModelReadModel`, `ModelEffect`, `ModelOutput` with `#[model(...)]` | `experimental-modeling` | Declare the fields of a modeled component and generate its builder |
+//! | `mapping!` | `experimental-modeling` | Declares how one modeled field is computed from others |
 //!
 //! `require!`, the macro that turns a failed condition into a refusal inside a
 //! command, is a declarative macro defined in `eventcore` itself and is
@@ -45,12 +45,16 @@
 //!
 //! | Feature | Default | Effect |
 //! | --- | --- | --- |
-//! | `experimental-modeling` | Off | Compiles the modeling derives and [`mapping!`]. Turn it on through the `experimental-modeling` feature of `eventcore`, which also provides the `eventcore::model` module the generated code needs |
+//! | `experimental-modeling` | Off | Compiles the modeling derives and `mapping!`. Turn it on through the `experimental-modeling` feature of `eventcore`, which also provides the `eventcore::model` module the generated code needs |
 //!
 //! Everything behind `experimental-modeling` is outside EventCore's
 //! compatibility guarantee and may change or disappear in any release. The
 //! guide chapter [What experimental means] states the policy.
 //!
+#![cfg_attr(
+    feature = "experimental-modeling",
+    doc = "\nSee [`ModelInput`](derive@ModelInput), [`ModelCommand`](derive@ModelCommand), [`ModelEvent`](derive@ModelEvent), [`ModelState`](derive@ModelState), [`ModelReadModel`](derive@ModelReadModel), [`ModelEffect`](derive@ModelEffect), [`ModelOutput`](derive@ModelOutput) and [`mapping!`].\n"
+)]
 //! # Further reading
 //!
 //! [Streams and consistency boundaries] explains what declaring a stream
@@ -68,12 +72,11 @@ use proc_macro2::TokenStream as TokenStream2;
 use quote::format_ident;
 use quote::quote;
 use syn::{
-    Data, DeriveInput, Error, Field, Fields, Meta, Path, Type, parse_macro_input,
-    punctuated::Punctuated,
+    Data, DeriveInput, Error, Field, Fields, Meta, parse_macro_input, punctuated::Punctuated,
 };
 #[cfg(feature = "experimental-modeling")]
 use syn::{
-    Token,
+    Path, Token, Type,
     parse::{Parse, ParseStream},
 };
 
@@ -82,7 +85,7 @@ use syn::{
 /// A command declares the streams that form its consistency boundary:
 /// [`execute`] reads every declared stream before the command decides, and
 /// the append succeeds only if none of them has changed since. Mark each
-/// [`StreamId`] field that names such a stream with `#[stream]` and the derive
+/// field that names such a stream with `#[stream]` and the derive
 /// writes the `CommandStreams` implementation that reports them. The decision
 /// itself is a [`CommandLogic`] implementation you write by hand.
 ///
@@ -118,18 +121,16 @@ use syn::{
 /// # The `#[stream]` attribute
 ///
 /// `#[stream]` is written bare, on a named field, and takes no arguments.
-/// The field's type must be spelled `StreamId`, alone or behind a path made
-/// only of the segments `eventcore`, `crate`, `self` and `super`, such as
-/// `eventcore::StreamId`. The derive compares the tokens of the type and does
-/// not resolve them, so a type alias, `eventcore_types::StreamId`,
-/// `Option<StreamId>`, `Vec<StreamId>` and `&StreamId` are all rejected.
+/// The field must implement `eventcore::StreamIdentity`. This includes
+/// [`StreamId`], its aliases, and newtypes that [derive](derive@StreamIdentity)
+/// or implement the trait. For a generic field, supply the bound yourself.
 /// Fields without the attribute are ignored, and at least one field must
 /// carry it.
 ///
 /// # What is generated
 ///
 /// The derive generates one `impl ::eventcore::CommandStreams` block for the
-/// struct. Its `stream_declarations` method clones the marked fields in the order the
+/// struct. Its `stream_declarations` method clones the IDs in the order the
 /// struct declares them and returns them as [`StreamDeclarations`]. Two
 /// marked fields that hold the same stream ID at run time declare that stream
 /// once, at the position of the first. Nothing else is generated: the struct
@@ -140,16 +141,13 @@ use syn::{
 /// [`StreamResolver`], and a command whose streams are held in a collection
 /// implements `CommandStreams` by hand.
 ///
-/// # Restrictions
+/// # Generic commands
 ///
-/// The struct cannot have type, lifetime or const parameters. The
-/// implementation is written for the bare type name, so a generic struct
-/// fails with rustc's own error E0107 (missing generics) at the derive and
-/// with no EventCore message
-/// ([#119](https://github.com/jwilger/eventcore/issues/119)):
+/// The generated implementation preserves lifetime, type and const parameters
+/// and the struct's `where` clause. It adds no bounds to unmarked fields.
 ///
-/// ```compile_fail,E0107
-/// use eventcore::{Command, StreamId};
+/// ```
+/// use eventcore::{Command, CommandStreams, StreamId};
 ///
 /// #[derive(Command)]
 /// struct Tagged<T> {
@@ -157,7 +155,14 @@ use syn::{
 ///     copy: StreamId,
 ///     tag: T,
 /// }
+///
+/// let copy = StreamId::try_new("copy-7").unwrap();
+/// let command = Tagged { copy, tag: 42 };
+/// assert_eq!(command.stream_declarations().len(), 1);
+/// assert_eq!(command.tag, 42);
 /// ```
+///
+/// # Restrictions
 ///
 /// The [crate-level requirement](crate) to depend on `eventcore` under that
 /// name applies here. With the dependency renamed or missing, the derive
@@ -172,8 +177,8 @@ use syn::{
 /// | --- | --- |
 /// | `EventCore: #[derive(Command)] can only be applied to structs, not enums or unions` | The derive is on an enum or a union |
 /// | `EventCore: #[derive(Command)] requires named fields; tuple structs are not supported` | The struct is a tuple struct or a unit struct |
-/// | `EventCore: #[derive(Command)] requires at least one #[stream] StreamId field; add #[stream] to your StreamId member` | No field carries `#[stream]` |
-/// | `EventCore: #[stream] fields must have type eventcore::StreamId` | Reported at the field: its type is not spelled as described above |
+/// | `EventCore: #[derive(Command)] requires at least one #[stream] field; mark a field implementing StreamIdentity` | No field carries `#[stream]` |
+/// | `EventCore: #[stream] fields must implement StreamIdentity` | A marked field lacks the trait implementation |
 /// | `EventCore: #[stream] does not accept parameters` | Reported at the attribute: it was written as `#[stream(...)]` or `#[stream = ...]` |
 ///
 /// ```compile_fail
@@ -210,12 +215,13 @@ fn expand_command(input: &DeriveInput) -> syn::Result<TokenStream2> {
     if stream_exprs.is_empty() {
         return Err(Error::new_spanned(
             ident,
-            "EventCore: #[derive(Command)] requires at least one #[stream] StreamId field; add #[stream] to your StreamId member",
+            "EventCore: #[derive(Command)] requires at least one #[stream] field; mark a field implementing StreamIdentity",
         ));
     }
 
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     Ok(quote! {
-        impl ::eventcore::CommandStreams for #ident {
+        impl #impl_generics ::eventcore::CommandStreams for #ident #ty_generics #where_clause {
             fn stream_declarations(&self) -> ::eventcore::StreamDeclarations {
                 let mut streams = ::std::vec::Vec::new();
                 for stream in [ #( #stream_exprs ),* ] {
@@ -286,7 +292,7 @@ fn has_stream_marker(field: &Field) -> syn::Result<bool> {
     Ok(marked)
 }
 
-/// Produces the `self.field.clone()` expression for a validated stream field.
+/// Borrow the domain identity and clone just its stream ID.
 fn stream_expression(field: &Field) -> syn::Result<TokenStream2> {
     let Some(field_ident) = &field.ident else {
         return Err(Error::new_spanned(
@@ -295,49 +301,17 @@ fn stream_expression(field: &Field) -> syn::Result<TokenStream2> {
         ));
     };
 
-    ensure_stream_id_type(field)?;
-
-    Ok(quote! { self.#field_ident.clone() })
+    // Keep `self` in the receiver's syntax context even if macro_rules!
+    // supplied the field name. Locate trait errors at the field itself.
+    let span = proc_macro2::Span::call_site().located_at(field_ident.span());
+    Ok(quote::quote_spanned! {span=>
+        ::eventcore::StreamIdentity::as_stream_id(&self.#field_ident).clone()
+    })
 }
 
-/// Confirms the field type resolves to StreamId (allowing qualified paths).
-fn ensure_stream_id_type(field: &Field) -> syn::Result<()> {
-    match &field.ty {
-        Type::Path(type_path) if is_eventcore_stream_id(&type_path.path) => Ok(()),
-        _ => Err(Error::new_spanned(
-            field,
-            "EventCore: #[stream] fields must have type eventcore::StreamId",
-        )),
-    }
-}
-
-fn is_eventcore_stream_id(path: &Path) -> bool {
-    let Some(last) = path.segments.last() else {
-        return false;
-    };
-
-    if last.ident != "StreamId" {
-        return false;
-    }
-
-    path.segments
-        .iter()
-        .take(path.segments.len().saturating_sub(1))
-        .all(|segment| {
-            matches!(
-                segment.ident.to_string().as_str(),
-                "eventcore" | "crate" | "self" | "super"
-            )
-        })
-}
-
-/// Derives `eventcore::model::StreamIdentity` for a newtype that wraps a
-/// stream identifier.
+/// Derives `eventcore::StreamIdentity` for a newtype that wraps a stream ID.
 ///
-/// **Experimental.** Requires the `experimental-modeling` feature and is
-/// outside EventCore's compatibility guarantee.
-///
-/// A `#[stream]` field of a [modeled command](derive@ModelCommand) may have
+/// A `#[stream]` field of a [command](derive@Command) may have
 /// any type that implements `StreamIdentity`. Wrapping `StreamId` in one
 /// newtype per kind of stream makes a copy's stream and a member's stream
 /// different Rust types, so a mapping cannot route one into the other.
@@ -348,7 +322,6 @@ fn is_eventcore_stream_id(path: &Path) -> bool {
 /// value's stream ID.
 ///
 /// ```
-/// use eventcore::model::StreamIdentity as _;
 /// use eventcore::{StreamId, StreamIdentity};
 ///
 /// #[derive(StreamIdentity)]
@@ -368,7 +341,6 @@ fn is_eventcore_stream_id(path: &Path) -> bool {
 ///
 /// A field whose type does not implement `StreamIdentity` fails with rustc's
 /// trait-bound error E0277 at the derive.
-#[cfg(feature = "experimental-modeling")]
 #[proc_macro_derive(StreamIdentity)]
 pub fn stream_identity(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -379,7 +351,6 @@ pub fn stream_identity(input: TokenStream) -> TokenStream {
     }
 }
 
-#[cfg(feature = "experimental-modeling")]
 fn expand_stream_identity(input: &DeriveInput) -> syn::Result<TokenStream2> {
     if !input.generics.params.is_empty() {
         return Err(Error::new_spanned(
@@ -421,9 +392,9 @@ fn expand_stream_identity(input: &DeriveInput) -> syn::Result<TokenStream2> {
     let ident = &input.ident;
 
     Ok(quote! {
-        impl ::eventcore::model::StreamIdentity for #ident {
+        impl ::eventcore::StreamIdentity for #ident {
             fn as_stream_id(&self) -> &::eventcore::StreamId {
-                ::eventcore::model::StreamIdentity::as_stream_id(#access)
+                ::eventcore::StreamIdentity::as_stream_id(#access)
             }
         }
     })

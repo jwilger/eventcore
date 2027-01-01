@@ -1,9 +1,9 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 
 use eventcore_types::{CommandError, CommandLogic, EventStoreError, StreamId, StreamVersion};
 
 use crate::effects::{StoreEffect, StoreEffectResult};
-use crate::{ExecutionResponse, RetryPolicy};
+use crate::{CommandStateSnapshotId, ExecutionResponse, RetryPolicy, StreamQueue};
 
 /// A step yielded by the `ExecutePipeline` state machine.
 pub(crate) enum PipelineStep {
@@ -28,23 +28,17 @@ impl std::fmt::Debug for PipelineStep {
 }
 
 /// The final outcome of the pipeline.
+#[derive(Debug)]
 pub(crate) enum PipelineOutcome {
     /// Command completed successfully.
     Success(ExecutionResponse),
+    /// The last allowed append conflicted.
+    Exhausted(Vec<StreamId>),
     /// Command failed with an error.
     Error(CommandError),
 }
 
-impl std::fmt::Debug for PipelineOutcome {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Success(r) => f.debug_tuple("Success").field(r).finish(),
-            Self::Error(e) => f.debug_tuple("Error").field(e).finish(),
-        }
-    }
-}
-
-/// Pure state machine for command execution.
+/// State machine for command execution.
 ///
 /// This state machine encapsulates the entire execution pipeline:
 /// 1. Stream resolution (BFS discovery)
@@ -58,7 +52,9 @@ impl std::fmt::Debug for PipelineOutcome {
 /// It yields `StoreEffect` values and accepts `StoreEffectResult` values,
 /// never performing I/O itself.
 pub(crate) struct ExecutePipeline<C: CommandLogic> {
-    command: C,
+    pub(super) command: C,
+    pub(super) span: tracing::Span,
+    snapshot_id: Option<CommandStateSnapshotId>,
     policy: RetryPolicy,
     phase: Phase<C>,
     attempt: u32,
@@ -67,11 +63,11 @@ pub(crate) struct ExecutePipeline<C: CommandLogic> {
 enum Phase<C: CommandLogic> {
     /// Initial phase: enqueue declared streams for reading.
     Init,
+    /// The shell is reconstructing state from a snapshot or a full replay.
+    AwaitingSnapshot,
     /// Reading streams one at a time for state reconstruction.
     ReadingStreams {
-        queue: VecDeque<StreamId>,
-        visited: HashSet<StreamId>,
-        scheduled: HashSet<StreamId>,
+        streams: StreamQueue,
         stream_ids: Vec<StreamId>,
         expected_versions: HashMap<StreamId, StreamVersion>,
         state: C::State,
@@ -84,9 +80,7 @@ enum Phase<C: CommandLogic> {
     /// becomes the stream's expected version.
     AwaitingStreamRead {
         current_stream: StreamId,
-        queue: VecDeque<StreamId>,
-        visited: HashSet<StreamId>,
-        scheduled: HashSet<StreamId>,
+        streams: StreamQueue,
         stream_ids: Vec<StreamId>,
         expected_versions: HashMap<StreamId, StreamVersion>,
         state: C::State,
@@ -99,7 +93,10 @@ enum Phase<C: CommandLogic> {
         state: C::State,
     },
     /// Waiting for append result.
-    AwaitingAppend { stream_ids: Vec<StreamId> },
+    AwaitingAppend {
+        stream_ids: Vec<StreamId>,
+        refusal: Option<CommandError>,
+    },
     /// Waiting for retry sleep to complete.
     AwaitingRetrySleep,
     /// Terminal state: the pipeline has produced its outcome.
@@ -109,6 +106,14 @@ enum Phase<C: CommandLogic> {
 impl<C: CommandLogic> ExecutePipeline<C> {
     pub(crate) fn new(command: C, policy: RetryPolicy) -> Self {
         Self {
+            span: tracing::info_span!(
+                "execute",
+                command_type = std::any::type_name::<C>(),
+                declared_streams = tracing::field::Empty,
+                attempts = tracing::field::Empty,
+                outcome = tracing::field::Empty,
+            ),
+            snapshot_id: None,
             command,
             policy,
             phase: Phase::Init,
@@ -119,27 +124,35 @@ impl<C: CommandLogic> ExecutePipeline<C> {
     /// Advance the pipeline by one step.
     ///
     /// Call this in a loop. When it returns `PipelineStep::Yield(effect)`,
-    /// dispatch the effect and call `resume(result)`. When it returns
-    /// `PipelineStep::Done(outcome)`, the pipeline is finished.
+    /// dispatch the effect and call `resume_snapshot` for a reconstructed
+    /// snapshot or `resume` for other effects. Pass the terminal outcome to
+    /// `finish` to record the result before leaving the execution span.
     pub(crate) fn step(&mut self) -> PipelineStep {
         match std::mem::replace(&mut self.phase, Phase::Done) {
             Phase::Init => {
-                let declared_streams = self.command.stream_declarations();
-                let mut scheduled: HashSet<StreamId> =
-                    HashSet::with_capacity(declared_streams.len());
-                let mut queue: VecDeque<StreamId> = VecDeque::with_capacity(declared_streams.len());
-
-                for stream_id in declared_streams.iter() {
-                    let stream_id = stream_id.clone();
-                    if scheduled.insert(stream_id.clone()) {
-                        queue.push_back(stream_id);
-                    }
+                if self.attempt == 0 {
+                    self.snapshot_id = self.command.command_state_snapshot_id();
                 }
+                let declared_streams = self.command.stream_declarations();
+                if self.attempt == 0 {
+                    let _ = self
+                        .span
+                        .record("declared_streams", tracing::field::debug(&declared_streams));
+                }
+                let streams = match StreamQueue::new(&declared_streams, self.policy.max_streams) {
+                    Ok(streams) => streams,
+                    Err(error) => return PipelineStep::Done(PipelineOutcome::Error(error)),
+                };
 
+                if let Some(snapshot_id) = &self.snapshot_id {
+                    self.phase = Phase::AwaitingSnapshot;
+                    return PipelineStep::Yield(StoreEffect::ReconstructSnapshot {
+                        streams,
+                        snapshot_id: snapshot_id.clone(),
+                    });
+                }
                 self.phase = Phase::ReadingStreams {
-                    queue,
-                    visited: HashSet::new(),
-                    scheduled,
+                    streams,
                     stream_ids: Vec::new(),
                     expected_versions: HashMap::new(),
                     state: C::State::default(),
@@ -148,28 +161,21 @@ impl<C: CommandLogic> ExecutePipeline<C> {
             }
 
             Phase::ReadingStreams {
-                mut queue,
-                mut visited,
-                scheduled,
+                mut streams,
                 stream_ids,
                 expected_versions,
                 state,
             } => {
-                // Find next unvisited stream
-                while let Some(stream_id) = queue.pop_front() {
-                    if visited.insert(stream_id.clone()) {
-                        self.phase = Phase::AwaitingStreamRead {
-                            current_stream: stream_id.clone(),
-                            queue,
-                            visited,
-                            scheduled,
-                            stream_ids,
-                            expected_versions,
-                            state,
-                            event_count: 0,
-                        };
-                        return PipelineStep::Yield(StoreEffect::ReadStream { stream_id });
-                    }
+                if let Some(stream_id) = streams.pending.pop_front() {
+                    self.phase = Phase::AwaitingStreamRead {
+                        current_stream: stream_id.clone(),
+                        streams,
+                        stream_ids,
+                        expected_versions,
+                        state,
+                        event_count: 0,
+                    };
+                    return PipelineStep::Yield(StoreEffect::ReadStream { stream_id });
                 }
 
                 // All streams read — proceed to handling
@@ -181,7 +187,7 @@ impl<C: CommandLogic> ExecutePipeline<C> {
                 self.step()
             }
 
-            Phase::AwaitingStreamRead { .. } => {
+            Phase::AwaitingSnapshot | Phase::AwaitingStreamRead { .. } => {
                 panic!("step() called while awaiting a result — call resume() instead")
             }
 
@@ -189,24 +195,16 @@ impl<C: CommandLogic> ExecutePipeline<C> {
                 stream_ids,
                 expected_versions,
                 state,
-            } => {
-                match self.command.handle(state) {
-                    Ok(events) => {
-                        // Build stream writes from events
-                        match crate::build_stream_writes_from_events::<C>(
-                            Vec::from(events),
-                            expected_versions,
-                        ) {
-                            Ok(writes) => {
-                                self.phase = Phase::AwaitingAppend { stream_ids };
-                                PipelineStep::Yield(StoreEffect::AppendEvents { writes })
-                            }
-                            Err(e) => PipelineStep::Done(PipelineOutcome::Error(e)),
-                        }
-                    }
-                    Err(e) => PipelineStep::Done(PipelineOutcome::Error(e)),
+            } => match crate::prepare_decision(self.command.handle(state), expected_versions) {
+                Ok((writes, refusal)) => {
+                    self.phase = Phase::AwaitingAppend {
+                        stream_ids,
+                        refusal,
+                    };
+                    PipelineStep::Yield(StoreEffect::AppendEvents { writes })
                 }
-            }
+                Err(error) => PipelineStep::Done(PipelineOutcome::Error(error)),
+            },
 
             Phase::AwaitingAppend { .. } => {
                 panic!("step() called while awaiting a result — call resume() instead")
@@ -222,14 +220,66 @@ impl<C: CommandLogic> ExecutePipeline<C> {
         }
     }
 
+    /// Snapshot replay and ordinary reads converge before the decision. Keep
+    /// the read order separately: the expected-version map has no ordering.
+    pub(super) fn resume_snapshot(
+        &mut self,
+        result: Result<crate::Reconstruction<C::State>, CommandError>,
+    ) -> PipelineStep {
+        assert!(matches!(self.phase, Phase::AwaitingSnapshot));
+        match result {
+            Ok(replay) => {
+                self.phase = Phase::Handling {
+                    stream_ids: replay.stream_ids,
+                    expected_versions: replay.expected_versions,
+                    state: replay.state,
+                };
+                self.step()
+            }
+            Err(error) => PipelineStep::Done(PipelineOutcome::Error(error)),
+        }
+    }
+
+    pub(super) fn finish(
+        &self,
+        result: PipelineOutcome,
+    ) -> Result<ExecutionResponse, CommandError> {
+        let _ = self.span.record("attempts", u64::from(self.attempt) + 1);
+        match result {
+            PipelineOutcome::Success(response) => {
+                let _ = self.span.record("outcome", "success");
+                tracing::info!("command execution succeeded");
+                Ok(response)
+            }
+            PipelineOutcome::Exhausted(streams) => {
+                let _ = self.span.record("outcome", "exhausted");
+                let max_retries = self.policy.max_retries.into_inner();
+                tracing::error!(
+                    max_retries,
+                    ?streams,
+                    "command failed after exhausting retries"
+                );
+                Err(CommandError::ConcurrencyError(max_retries))
+            }
+            PipelineOutcome::Error(error) => {
+                let outcome = match &error {
+                    CommandError::BusinessRuleViolation(_) => "refused",
+                    CommandError::ValidationError(_) => "validation_error",
+                    CommandError::EventStoreError(_) => "store_error",
+                    CommandError::ConcurrencyError(_) => "concurrency_error",
+                };
+                let _ = self.span.record("outcome", outcome);
+                Err(error)
+            }
+        }
+    }
+
     /// Resume the pipeline after an effect has been dispatched.
     pub(crate) fn resume(&mut self, result: StoreEffectResult<C::Event>) -> PipelineStep {
         match std::mem::replace(&mut self.phase, Phase::Done) {
             Phase::AwaitingStreamRead {
                 current_stream,
-                mut queue,
-                visited,
-                mut scheduled,
+                mut streams,
                 mut stream_ids,
                 mut expected_versions,
                 mut state,
@@ -244,9 +294,7 @@ impl<C: CommandLogic> ExecutePipeline<C> {
                         event_count += 1;
                         self.phase = Phase::AwaitingStreamRead {
                             current_stream,
-                            queue,
-                            visited,
-                            scheduled,
+                            streams,
                             stream_ids,
                             expected_versions,
                             state,
@@ -262,19 +310,12 @@ impl<C: CommandLogic> ExecutePipeline<C> {
                         let _ = expected_versions.insert(current_stream.clone(), expected_version);
                         stream_ids.push(current_stream);
 
-                        // Dynamic stream discovery
-                        if let Some(resolver) = self.command.stream_resolver() {
-                            for related_stream in resolver.discover_related_streams(&state) {
-                                if scheduled.insert(related_stream.clone()) {
-                                    queue.push_back(related_stream);
-                                }
-                            }
+                        if let Err(error) = streams.discover(&self.command, &state) {
+                            return PipelineStep::Done(PipelineOutcome::Error(error));
                         }
 
                         self.phase = Phase::ReadingStreams {
-                            queue,
-                            visited,
-                            scheduled,
+                            streams,
                             stream_ids,
                             expected_versions,
                             state,
@@ -290,7 +331,10 @@ impl<C: CommandLogic> ExecutePipeline<C> {
                 }
             }
 
-            Phase::AwaitingAppend { stream_ids } => {
+            Phase::AwaitingAppend {
+                stream_ids,
+                refusal,
+            } => {
                 let append_result = match result {
                     StoreEffectResult::EventsAppended(r) => r,
                     _ => panic!("expected EventsAppended result"),
@@ -298,18 +342,16 @@ impl<C: CommandLogic> ExecutePipeline<C> {
 
                 match append_result {
                     Ok(_) => {
-                        tracing::info!("command execution succeeded");
-                        PipelineStep::Done(PipelineOutcome::Success(ExecutionResponse::new(
-                            std::num::NonZeroU32::new(self.attempt + 1)
-                                .expect("attempts are 1-based"),
-                        )))
+                        if let Some(error) = refusal {
+                            return PipelineStep::Done(PipelineOutcome::Error(error));
+                        }
+                        PipelineStep::Done(PipelineOutcome::Success(
+                            ExecutionResponse::after_retries(self.attempt),
+                        ))
                     }
                     Err(EventStoreError::VersionConflict { .. }) => {
                         if self.attempt < self.policy.max_retries.into() {
-                            let delay_ms = crate::compute_retry_delay_ms(
-                                &self.policy.backoff_strategy,
-                                self.attempt,
-                            );
+                            let delay_ms = self.policy.retry_delay(self.attempt);
                             let attempt_number = self.attempt + 1;
                             let attempt_number_domain = eventcore_types::AttemptNumber::new(
                                 std::num::NonZeroU32::new(attempt_number)
@@ -337,13 +379,7 @@ impl<C: CommandLogic> ExecutePipeline<C> {
                             self.phase = Phase::AwaitingRetrySleep;
                             PipelineStep::Yield(StoreEffect::Sleep { duration })
                         } else {
-                            tracing::error!(
-                                max_retries = self.policy.max_retries.into_inner(),
-                                streams = ?stream_ids.as_slice()
-                            );
-                            PipelineStep::Done(PipelineOutcome::Error(
-                                CommandError::ConcurrencyError(self.policy.max_retries.into()),
-                            ))
+                            PipelineStep::Done(PipelineOutcome::Exhausted(stream_ids))
                         }
                     }
                     Err(other) => PipelineStep::Done(PipelineOutcome::Error(

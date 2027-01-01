@@ -16,7 +16,9 @@ use eventcore::postgres::projections::{
     DeliverySourceId, PostgresProjectionConfig, PostgresProjectionSource, PostgresProjectionStore,
     ProjectionRunOutcome, reset_and_replay_transactional_projection,
 };
-use eventcore::postgres::{MaxConnections, PostgresConfig, PostgresEventStore};
+use eventcore::postgres::{
+    MaxConnections, PostgresCheckpointStore, PostgresConfig, PostgresEventStore,
+};
 use eventcore::{
     CommandError, ProjectionConfig, ProjectionError, RetryPolicy, execute, run_projection,
 };
@@ -27,7 +29,7 @@ use eventcore_types::{
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
-use crate::differences::append_nothing_after_a_stale_read;
+use crate::differences::{append_nothing_after_a_stale_read, is_version_conflict};
 use crate::domain::{
     AcquireCopy, Availability, Catalog, CatalogProjector, JoinLibrary, LendCopy, availability,
     copy_stream, due_day, lending_day, member_stream,
@@ -232,21 +234,22 @@ async fn configure_the_pool(database_url: String) -> Result<(), Box<dyn Error>> 
     let delete = sqlx::query("DELETE FROM eventcore_events")
         .execute(&pool)
         .await;
-    assert!(update.is_err());
-    assert!(delete.is_err());
+    assert_eq!(sqlstate(update).as_deref(), Some("P0002"));
+    assert_eq!(sqlstate(delete).as_deref(), Some("P0002"));
     let events: i64 = sqlx::query_scalar("SELECT count(*) FROM eventcore_events")
         .fetch_one(&pool)
         .await?;
     assert_eq!(events, 4);
 
-    // TRUNCATE fires no row trigger, so only privileges stand in its way.
-    let _ = sqlx::query("TRUNCATE eventcore_events")
+    // Even the owner gets an explicit error from the statement trigger.
+    let truncate = sqlx::query("TRUNCATE eventcore_events")
         .execute(&pool)
-        .await?;
+        .await;
+    assert_eq!(sqlstate(truncate).as_deref(), Some("P0002"));
     let events: i64 = sqlx::query_scalar("SELECT count(*) FROM eventcore_events")
         .fetch_one(&pool)
         .await?;
-    assert_eq!(events, 0);
+    assert_eq!(events, 4);
     Ok(())
 }
 
@@ -280,17 +283,19 @@ async fn contend_for_leadership(database_url: String) -> Result<(), Box<dyn Erro
     )
     .await;
 
-    if let Err(ProjectionError::LeadershipError(reason)) = &outcome {
-        eprintln!("another instance is projecting the catalog: {reason}");
+    if let Err(ProjectionError::LeadershipBusy { projector }) = &outcome {
+        eprintln!("another instance is projecting {projector}");
     }
     // ANCHOR_END: leadership
 
     // Then: it is refused at once and applies nothing
-    assert!(matches!(outcome, Err(ProjectionError::LeadershipError(_))));
+    assert!(
+        matches!(outcome, Err(ProjectionError::LeadershipBusy { projector }) if projector == "catalog")
+    );
     assert_eq!(*applied.lock().expect("counter lock"), 0);
 
     // And: once the leader lets go, the projector runs here
-    drop(leadership);
+    leadership.release().await?;
     run_projection(
         CatalogProjector::new(&catalog, &applied),
         &store,
@@ -298,10 +303,12 @@ async fn contend_for_leadership(database_url: String) -> Result<(), Box<dyn Erro
     )
     .await?;
     assert_eq!(*applied.lock().expect("counter lock"), 4);
+    // A separate session can take over as soon as the batch returns.
+    let _successor = other_process.try_acquire("catalog").await?;
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn one_process_at_a_time_leads_a_projector() {
     let Some(database) = TestDatabase::create().await else {
         return;
@@ -318,39 +325,74 @@ async fn share_the_migration_ledger(database_url: String) -> Result<(), Box<dyn 
         .await?;
     let store = PostgresEventStore::from_pool(pool.clone());
 
-    // Given: EventCore's migrations applied, and a second, idempotent call
-    store.try_migrate().await?;
-    store.try_migrate().await?;
+    // Given: an application owns SQLx's ledger, including a version numbered 1.
+    let _ = sqlx::raw_sql(
+        "CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, description TEXT NOT NULL, \
+         installed_on TIMESTAMPTZ DEFAULT NOW(), success BOOLEAN NOT NULL, checksum BYTEA NOT NULL, execution_time BIGINT NOT NULL); \
+         INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+         VALUES (1, 'create catalog', TRUE, '\\x00', 0)",
+    ).execute(&pool).await?;
 
-    // When: an application migration is recorded in the same SQLx ledger
+    // When: the two migration sets alternate in the same schema.
+    store.try_migrate().await?;
     let _ = sqlx::query(
         "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
-         VALUES (20260101000000, 'create catalog', TRUE, '\\x00', 0)",
+         VALUES (20260101000000, 'extend catalog', TRUE, '\\x01', 0)",
     )
     .execute(&pool)
     .await?;
+    store.try_migrate().await?;
 
-    // Then: EventCore's migrator no longer recognises the history
-    let error = store
-        .try_migrate()
-        .await
-        .expect_err("a foreign version in the ledger is rejected");
-    assert!(error.to_string().contains("20260101000000"));
+    // Then: the application sees only its own rows, with the original checksums.
+    let rows: Vec<(i64, Vec<u8>)> =
+        sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(rows, [(1, vec![0]), (20260101000000, vec![1])]);
+    acquire_dune(&store).await?;
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_migrator_rejects_a_ledger_it_shares_with_other_migrations() {
+async fn the_migrator_leaves_application_versions_alone() {
     let Some(database) = TestDatabase::create().await else {
         return;
     };
     let outcome = share_the_migration_ledger(database.url()).await;
     database.drop_database().await;
-    outcome.expect("a shared migration ledger is rejected");
+    outcome.expect("the migration ledgers are independent");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn postgres_accepts_a_stale_read_that_records_nothing() {
+async fn constructing_a_checkpoint_store_does_not_migrate() {
+    let Some(database) = TestDatabase::create().await else {
+        return;
+    };
+    // Given: a completely empty database.
+    let pool = PgPoolOptions::new()
+        .connect(&database.url())
+        .await
+        .expect("connect");
+    // When: constructing checkpoint stores through both connection constructors.
+    let defaults = PostgresCheckpointStore::new(database.url()).await;
+    let configured =
+        PostgresCheckpointStore::with_config(database.url(), PostgresConfig::default()).await;
+    // Then: no tables or migration ledgers have appeared.
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT tablename::text FROM pg_tables WHERE schemaname = current_schema()",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("tables");
+    pool.close().await;
+    database.drop_database().await;
+    let _ = defaults.expect("default");
+    let _ = configured.expect("configured");
+    assert_eq!(tables, Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn postgres_rejects_a_stale_read_that_records_nothing() {
     let Some(database) = TestDatabase::create().await else {
         return;
     };
@@ -361,7 +403,7 @@ async fn postgres_accepts_a_stale_read_that_records_nothing() {
     }
     .await;
     database.drop_database().await;
-    outcome.expect("an append without events skips the version check");
+    assert!(is_version_conflict(&outcome));
 }
 
 /// The grants the two PostgreSQL chapters show, for a role named
@@ -379,15 +421,6 @@ async fn acquire_dune(store: &PostgresEventStore) -> Result<(), CommandError> {
     )
     .await
     .map(|_| ())
-}
-
-fn is_store_failure(result: &Result<(), CommandError>) -> bool {
-    matches!(
-        result,
-        Err(CommandError::EventStoreError(
-            EventStoreError::StoreFailure { .. }
-        ))
-    )
 }
 
 fn sqlstate(result: Result<sqlx::postgres::PgQueryResult, sqlx::Error>) -> Option<String> {
@@ -416,25 +449,15 @@ async fn run_as_an_application_role(
         .await?;
     let _ = sqlx::query(CATALOG_TABLE).execute(&owner).await?;
 
-    // And: an application role that may read and insert events, as an
-    // append-only table seems to ask for
+    // And: an application role that starts without table privileges
     let _ = sqlx::query(&format!("CREATE ROLE {role} LOGIN PASSWORD 'app'"))
         .execute(&owner)
         .await?;
-    let _ = sqlx::query(&format!(
-        "GRANT SELECT, INSERT ON eventcore_events TO {role}"
-    ))
-    .execute(&owner)
-    .await?;
     let pool = PgPoolOptions::new()
         .max_connections(5)
         .connect(&database.url_as(role, "app"))
         .await?;
     let store = PostgresEventStore::from_pool(pool.clone());
-
-    // Then: every append fails, because the version trigger locks the
-    // stream's last row with FOR UPDATE as the inserting role
-    assert!(is_store_failure(&acquire_dune(&store).await));
 
     // When: the role receives the event-store grants the guide lists
     let grants = GRANTS.replace("library_app", role);
@@ -445,9 +468,20 @@ async fn run_as_an_application_role(
 
     // Then: appends still fail, because the source migration's trigger
     // assigns delivery positions as the inserting role too
-    assert!(is_store_failure(&acquire_dune(&store).await));
+    let failure = acquire_dune(&store).await.unwrap_err();
+    let cause = failure
+        .source()
+        .and_then(|error| error.downcast_ref::<EventStoreError>())
+        .and_then(Error::source)
+        .and_then(|error| error.downcast_ref::<sqlx::Error>())
+        .and_then(sqlx::Error::as_database_error)
+        .ok_or("command should preserve the database error")?;
+    assert_eq!(cause.code().as_deref(), Some("42501"));
 
     // When: it receives the projection grants as well
+    let (projection_grants, startup_grants) = projection_grants
+        .split_once("-- ANCHOR: event_store_startup")
+        .ok_or("grants.sql has optional ledger grants")?;
     let _ = sqlx::raw_sql(projection_grants).execute(&owner).await?;
 
     // Then: commands, a projection with its checkpoint and leadership lock,
@@ -496,8 +530,7 @@ async fn run_as_an_application_role(
         ProjectionRunOutcome::CaughtUp { processed: 2, .. }
     ));
 
-    // And: the role cannot change history. The trigger refuses the UPDATE
-    // that the privilege allows, and the missing privileges refuse the rest.
+    // And: the role has no privileges to rewrite or remove events.
     let update = sqlx::query("UPDATE eventcore_events SET event_type = 'Forged'")
         .execute(&pool)
         .await;
@@ -507,13 +540,23 @@ async fn run_as_an_application_role(
     let truncate = sqlx::query("TRUNCATE eventcore_events CASCADE")
         .execute(&pool)
         .await;
-    assert_eq!(sqlstate(update).as_deref(), Some("P0002"));
+    assert_eq!(sqlstate(update).as_deref(), Some("42501"));
     assert_eq!(sqlstate(delete).as_deref(), Some("42501"));
     assert_eq!(sqlstate(truncate).as_deref(), Some("42501"));
 
-    // And: it cannot migrate, so migrations run under the owning role
-    let migrate = store.try_migrate().await;
-    assert!(migrate.is_err());
+    // Without ledger grants the constructor still connects and migration
+    // errors identify the destination and retain the permission failure.
+    let checkpoints = PostgresCheckpointStore::new(database.url_as(role, "app")).await?;
+    assert!(matches!(destination.migrate().await,
+        Err(eventcore::postgres::projections::TransactionalProjectionError::MigrationFailed { source })
+            if source.as_database_error().and_then(|error| error.code()).as_deref() == Some("42501")));
+    // And: with read-only access to the ledgers the role can check startup
+    // without CREATE, including on a connection built by the checkpoint store.
+    let _ = sqlx::raw_sql(startup_grants).execute(&owner).await?;
+    store.try_migrate().await?;
+    source.migrate().await?;
+    destination.migrate().await?;
+    checkpoints.try_migrate().await?;
     pool.close().await;
     owner.close().await;
     Ok(())

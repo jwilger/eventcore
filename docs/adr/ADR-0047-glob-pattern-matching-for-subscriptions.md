@@ -75,7 +75,13 @@ Supported syntax:
 - `*` — any sequence of characters (including `/`)
 - `?` — exactly one character
 - `[...]` / `[!...]` — one character from a set or range (e.g. `[0-9]`, `[a-z]`),
-  with `[!` meaning negation
+  with `[!` meaning negation. A leading `^` is literal; `\d` in a class is
+  two members, not a regex escape. A first `]` is a member, not the terminator.
+- `**` — recursive wildcard as a whole component; `**/x` includes `x` itself.
+
+The `glob` crate, not a database dialect, defines these rules. In particular,
+Windows treats `/` and `\` as equivalent separators. Retain the accepted
+patterns rather than rejecting working filters to accommodate a SQL dialect.
 
 ### 3. `EventFilter` gains a mutually-exclusive pattern field
 
@@ -90,24 +96,23 @@ because each constructor sets only one), optionally narrowed by `event_type`.
 Each backend applies the pattern filter at the query level, exactly where it already
 applies the prefix and event-type filters:
 
-- **PostgreSQL** — pushdown via the POSIX-regex match operator `stream_id ~ $n`. The
-  glob is translated to an **anchored** POSIX regex (`^...$`): `*` → `.*`, `?` →
-  `.`, `[...]` kept as a regex character class (`[!` normalized to `[^`), and every
-  other character treated as a literal with all regex metacharacters escaped. The
-  escaping prevents regex injection: a literal `.` in a stream pattern matches a
-  literal `.`, not "any character". The four-branch hand-written query is replaced
-  by a dynamic `sqlx::QueryBuilder` so prefix XOR pattern + cursor + event_type
-  compose without combinatorial query strings.
-- **SQLite** — pushdown via the native `GLOB` operator (`stream_id GLOB ?`), which
-  implements POSIX glob semantics directly, so no translation is needed. The
-  match-based SQL builder is refactored into a dynamic WHERE-clause builder for the
-  same compositional reason.
+- **PostgreSQL** — both `PostgresEventStore` and `PostgresProjectionSource`
+  use the same anchored regex bound to `stream_id COLLATE "C" ~ $n`. C collation
+  keeps ranges in code point order. Parse classes as glob members and ranges,
+  encode members as character escapes, and treat descending ranges as empty.
+  Escape regex metacharacters in literal text. Translate `**/` before a suffix
+  to an optional group including its separator, not a mandatory slash.
+- **SQLite** — register `eventcore_stream_matches(stream_id)` on the locked
+  connection with a glob compiled once per pattern read. This corrects the
+  original decision: native `GLOB` negates classes with `^` rather than `!`
+  and requires the slash in `**/x` ([#144](https://github.com/jwilger/eventcore/issues/144)).
 - **In-memory** (`eventcore-memory`) and **file store** (`eventcore-fs`) — in-process
   filtering via `StreamPattern::matches`, placed in the filter chain before
   `.take(limit)` so non-matching streams never consume batch slots.
 
 Cross-backend behavior is verified by new contract tests in `eventcore-testing`
-(`*` wildcard, `?` single-char, `[0-9]` character class), wired into
+(including negation, punctuation, Unicode, ranges and recursive components
+compared directly with `StreamPattern::matches`), wired into
 `backend_contract_tests!` so every backend runs them. The `*`-wildcard test
 deliberately appends more non-matching events than the page limit before the
 matching events, proving the filter runs before `LIMIT`.
@@ -126,7 +131,8 @@ matching events, proving the filter runs before `LIMIT`.
 
 ### Negative
 
-- `eventcore-types` gains a dependency on the `glob` crate.
+- `eventcore-types` and `eventcore-sqlite` depend on `glob`. SQLite calls
+  into Rust for each candidate row and reserves a connection-local function.
 - The Postgres glob→regex translation is hand-written and must stay faithful to glob
   semantics; it is covered by unit tests (translation output) and the cross-backend
   contract tests (observable behavior against a real database).

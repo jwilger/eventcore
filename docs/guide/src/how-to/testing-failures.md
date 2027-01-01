@@ -13,16 +13,15 @@ against stores you assemble.
 
 ## Set up
 
-The fault-injecting stores are in `eventcore-testing`. Store errors, the
-store trait and a projector's retry limit are in `eventcore-types`, which the
-`eventcore` crate does not re-export
-([#64](https://github.com/jwilger/eventcore/issues/64)):
+The fault-injecting stores are in `eventcore-testing`. Use the same Git
+revision for all EventCore crates as in the [tutorial](../tutorial/01-first-command.md#set-up-the-project).
+After 3.1.0 you can import `EventStore`, `EventStoreError`, `Operation` and
+the projector's `MaxRetryAttempts` directly from `eventcore`.
 
 ```toml
 [dev-dependencies]
-eventcore-testing = "3.1"
-eventcore-memory = "3.1"
-eventcore-types = "3.1"
+eventcore-testing = { git = "https://github.com/jwilger/eventcore", branch = "main" }
+eventcore-memory = { git = "https://github.com/jwilger/eventcore", branch = "main" }
 ```
 
 Give tests a retry policy with a short fixed delay. The default backs off
@@ -33,35 +32,61 @@ and its timing variable:
 {{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:fast_policy}}
 ```
 
-Each wrapper below wraps a reference to a store. Run the command through the
-wrapper and inspect the store you kept. The tests read back what was written
-with `recorded`, a helper that runs a one-off projector under a name you
-choose and returns the events it received.
+Run the command through `DeterministicConflictStore` or `ChaosEventStore`
+and inspect the underlying store. **After 3.1.0**, both wrappers expose
+`inner() -> &S`, even when you moved the backend into the wrapper. Use
+`store.inner()` to seed history or check a snapshot without triggering the
+wrapper's faults.
 
-> **Warning:** Do not use `EventCollector` from `eventcore-testing` for that
-> when a test reads a store twice. Every collector is named
-> `event-collector`, so a second one resumes from the first one's checkpoint
-> and sees only what was written in between
-> ([#65](https://github.com/jwilger/eventcore/issues/65)). And any batch run,
-> `recorded` included, returns `Ok` after one page of 1,000 events
-> ([#56](https://github.com/jwilger/eventcore/issues/56)), so a test that
-> writes more gets a truncated list.
+The tests read back what was written with `recorded`, a helper that runs a
+one-off projector under a name you choose and returns the events it received.
+Batch mode drains pages of up to 1,000 events until it reads an empty page.
+Finish the writes before calling `recorded` if you want to assert an exact
+count: a batch is not a snapshot.
+
+**After 3.1.0**, you can also use a fresh
+[`EventCollector::new`](../tutorial/07-testing.md#collect-events-with-eventcollector)
+for each independent read. Check `run_projection` succeeded before inspecting the vector:
+a failed run may have collected only part of the history. Reusing a name with
+`EventCollector::named` (also new after 3.1.0) resumes from that name's
+checkpoint instead.
+
+Both wrappers forward each projection trait the wrapped type implements,
+without injecting faults. When it implements all three, pass the wrapper
+itself by reference to `run_projection`:
+
+- `EventReader` preserves both page reads and per-row decode results, as
+  well as the backend's deprecation warning.
+- `CheckpointStore` loads and saves the same checkpoints as the backend.
+- `ProjectorCoordinator` forwards `try_acquire`, `is_contention`,
+  `check_leadership`, `save_checkpoint_on_session` and `release`.
+
+To test a failure in those steps,
+[wrap the relevant operation yourself](#test-decoding-and-checkpoint-writes-separately).
 
 ## Force a version conflict
 
 [`DeterministicConflictStore`](https://docs.rs/eventcore-testing/latest/eventcore_testing/deterministic/struct.DeterministicConflictStore.html)
-fails the next N appends with a version conflict and passes later ones
-through. That exercises the retry loop of `execute` without any concurrency:
+rejects the first *n* appends that register at least one stream, then passes
+later appends through. That exercises the retry loop of `execute` without
+any concurrency:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:forced_conflicts}}
 ```
 
 `attempts()` counts every attempt, so two conflicts give three. The wrapper
-counts appends across all commands and ignores streams, so build one per
-command, and the conflict it reports names a placeholder stream,
-`deterministic-conflict`. Set the count above the retry limit to test
-exhaustion:
+shares its conflict budget across commands, so build one per command under test.
+A validation-only append counts: it registers expected versions even though
+it writes no events. An empty `StreamWrites::new()` with no registrations
+uses up no conflicts.
+
+Both test stores report `VersionConflict` for the **first registered stream**,
+even if all the events go to another stream. `expected` is the version you
+registered. Only `actual` is invented: it is `expected + 1`, wrapping to
+zero at `usize::MAX`. Neither wrapper consults the backend to produce it.
+
+Set the count above the retry limit to test exhaustion:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:exhaustion}}
@@ -70,15 +95,15 @@ exhaustion:
 The number inside `ConcurrencyError` is the policy's retry limit. A test of
 the calling code, such as a handler that must answer 503, needs no more.
 
-An injected conflict changes nothing in the store. The retry reads the state
-it read before and makes the same decision, so these tests cannot show that a
-command decides correctly after another command changed its streams.
+An injected conflict leaves the streams unchanged. Without another writer,
+the retry sees the same history and makes the same decision. This tests the
+retry loop, not how the command responds to a change in its streams.
 
 ## Interleave a rival write
 
 To test that decision, let a second command commit between the first one's
 read and its append. No library type does this; build it on
-[`EventStore`](https://docs.rs/eventcore-types/latest/eventcore_types/trait.EventStore.html):
+[`eventcore::EventStore`](custom-backend.md#implement-eventstore):
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:racing_store}}
@@ -98,34 +123,50 @@ conflict when only the retry loop or the caller is under test, and
 [concurrent tasks](#race-real-commands) when you want to know that a rule
 holds under whatever interleavings a real runtime produces.
 
-`RacingStore` forwards all five `EventStore` methods. The two library
-wrappers implement only `read_stream` and `append_events`, so a command with
-[command-state snapshots](../concepts/snapshots.md) run through them silently
-loses its snapshots and replays its streams in full
-([#92](https://github.com/jwilger/eventcore/issues/92)).
+Like `RacingStore`, both library wrappers now forward all five `EventStore`
+methods unless they inject a fault. In a wrapper of your own, forward
+`read_stream_after`, `load_command_state_snapshot` and
+`save_command_state_snapshot` as well as `read_stream` and `append_events`.
+Otherwise the defaults can silently turn a test of
+[command-state snapshots](../concepts/snapshots.md#which-backends-store-snapshots)
+into a test of full replay.
 
 ## Inject store failures
 
 [`ChaosEventStore`](https://docs.rs/eventcore-testing/latest/eventcore_testing/chaos/struct.ChaosEventStore.html)
 fails operations at random, according to a
 [`ChaosConfig`](https://docs.rs/eventcore-testing/latest/eventcore_testing/chaos/struct.ChaosConfig.html).
-`with_failure_probability` applies to every stream read and append and
-produces `EventStoreError::StoreFailure`; `with_version_conflict_probability`
-applies to every append. Both default to zero, and values outside 0.0 to 1.0
-are clamped. A NaN is accepted and panics on the first store call, a known
-defect ([#115](https://github.com/jwilger/eventcore/issues/115)), so guard a
-probability you compute. `ChaosConfig::deterministic()` uses a fixed seed, so
-the same calls see the same faults on every run.
+`with_failure_probability` can produce `EventStoreError::StoreFailure` on
+any of the five `EventStore` methods, including a tail read, a snapshot load
+or save, or an append with no registrations. `with_version_conflict_probability`
+applies only to [appends with registered streams](#force-a-version-conflict).
+If both faults are chosen, the conflict wins. Both probabilities default to zero.
 
-A probability of 1.0 gives a store that always fails:
+`ChaosConfig::deterministic()` fixes the seed, not the order in which
+concurrent calls arrive. To reproduce a failure, use the same build and
+make the calls in the same order.
+
+Both setters clamp values to 0.0 through 1.0, including infinities, and turn
+`NaN` into zero. That can silently disable the fault you meant to test. To
+catch a bad calculation, check the result with `FailureProbability::try_new`
+or `VersionConflictProbability::try_new` first. Both reject nonfinite values
+and numbers outside the inclusive range.
+
+Set the failure probability to 1.0 to fail every command-store call:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:store_failure}}
 ```
 
+Here the first stream read fails before the real store runs, so the injected
+failure has `source: None`. Match `StoreFailure { operation: Operation::ReadStream, .. }`
+to check the step. A command with a snapshot ID would fail earlier, at
+`Operation::LoadCommandStateSnapshot`. To test that a backend preserved a
+cause, inspect `Error::source` separately: equality ignores the source.
+
 `execute` retries version conflicts and nothing else. A store failure ends
-the command whatever the retry policy says; a loop that retries across an
-outage is yours to write around `execute`.
+the command whatever the retry policy says. Only retry a command yourself
+when it is [safe to repeat](../concepts/concurrency.md#idempotency).
 
 Between zero and one, the wrapper supports a soak test: run many commands and
 assert a property that must hold whatever faults occurred. Here, a command
@@ -159,14 +200,19 @@ on the schedule: which three loans commit differs from run to run. A loser
 here is refused by the rule and does not run out of retries, because each
 retry reads the loans that beat it.
 
-The in-memory store is enough for this, because every backend checks stream
-versions atomically when an append carries events. An append with no events
-is checked only by the in-memory store, a known defect
-([#58](https://github.com/jwilger/eventcore/issues/58)), so a command that
-decides to record nothing is guarded in this test and not on a durable
-backend. For a backend's own locking, run the test against that backend; on
-SQLite, expect a race lost between two connections to surface as
-`StoreFailure` ([#88](https://github.com/jwilger/eventcore/issues/88)).
+The in-memory store is enough to test the rule. All four backends check
+every expected version even on an empty append. To test a decision that
+records nothing, use `RacingStore` to change a stream just before that
+check. For a no-op or a refusal after reading multiple distinct streams,
+assert that the retry decides from the new state. A single-stream refusal
+makes no append, so it will not trigger the rival write.
+
+To test the backend's locking, [race real appends](custom-backend.md#what-passing-does-not-prove)
+through separate connections. On SQLite, open the same file twice and
+append one event per writer at the same expected version. Expect one
+success, one `VersionConflict` with the new version and one new event.
+Test a [lock timeout](sqlite.md#how-writers-share-a-file) separately: it
+must return `StoreFailure`, not a conflict.
 
 ## Test a projector's failure strategy
 
@@ -203,9 +249,10 @@ name shows the last: it could not succeed if the event were delivered to it.
 
 For a fatal stop, assert that nothing after the poison event was applied and
 that a second run fails the same way, which is what a restart does in
-production. The error carries a fixed message and not the projector's own
-error ([#59](https://github.com/jwilger/eventcore/issues/59)), so the message
-is all there is to match on.
+production. Match `ProjectionError::Failed` and check the diagnostic for the
+projector and the cause rather than comparing it with a fixed string. It
+includes the position and the `Debug` form of the projector's error, here
+`UnknownCopy` with the missing copy's ID.
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:fatal_test}}
@@ -225,6 +272,47 @@ to five seconds:
 
 `event_retry_max_attempts` counts retries and not attempts: a limit of two
 allows three calls to `apply`. Exhausted retries have a message of their own.
+
+### Test decoding and checkpoint writes separately
+
+An incompatible payload never reaches `apply`. Store a good event, one with
+an unknown variant under the same type name, then another good event. With
+the default `on_decode_error`, assert that the run fails, the checkpoint
+stays at the first event and a restart fails at the same position. If you
+opt into `DecodeFailureStrategy::Skip`, assert that the last event is
+applied and a restart does not revisit the skipped row.
+
+For a checkpoint failure, wrap `ProjectorCoordinator::save_checkpoint_on_session`
+to return `Some(Err(error))` on its first call and record each position it
+receives. `None` would ask the runner to save normally. Pass the guard
+on later calls and [forward the other coordinator hooks](custom-backend.md#implement-projectorcoordinator).
+Wrapping only `CheckpointStore::save` misses backends that write directly
+through the guard.
+
+Assert that the runner tries to save the same position twice but calls
+`apply` only once. Then fail every save: with
+the defaults, the initial attempt and five retries must end in
+`ProjectionError::Failed` before the next event is applied. Restart against
+the working store to check that redelivery leaves the read model correct.
+
+Test leadership loss separately. Have `check_leadership` fail after a retry
+sleep. Expect `ProjectionError::LeadershipLost` with the original source
+and no further attempt, even with retries left.
+
+### Test a PostgreSQL commit rejection
+
+For a [transactional projection](postgres-transactional-projections.md#decide-what-happens-when-an-event-fails),
+test a failure that occurs **after** `apply` succeeds. Give the read-model
+table a `UNIQUE` constraint declared `DEFERRABLE INITIALLY DEFERRED` and
+project three events that insert keys 1, 1 and 2. PostgreSQL rejects the
+second event at `COMMIT`, not at `INSERT`.
+
+Have `on_commit_error` choose `Skip` for that constraint. Assert that the run
+reports two processed events and one skip, the table contains keys 1 and 2,
+and only the first and third events ran their after-commit actions. A second
+run should have nothing left to process. This tests a definite rejection;
+dropping the connection during `COMMIT` can leave the outcome unknown and
+must not trigger a skip.
 
 ## Test an automation's crash windows
 

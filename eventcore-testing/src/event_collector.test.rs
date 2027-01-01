@@ -63,14 +63,15 @@ fn events_accessible_after_collector_moved() {
 }
 
 #[test]
-fn projector_name_is_event_collector() {
+fn default_names_are_stable_and_independent_even_with_shared_storage() {
     use eventcore_types::Projector;
     use std::sync::{Arc, Mutex};
 
-    // Given: An EventCollector
-    let storage: Arc<Mutex<Vec<TestEvent>>> = Arc::new(Mutex::new(Vec::new()));
-    let collector = EventCollector::new(storage);
-
-    // When/Then: The projector name is "event-collector"
-    assert_eq!(collector.name(), "event-collector");
+    let storage = Arc::new(Mutex::new(Vec::<TestEvent>::new()));
+    let first = EventCollector::new(storage.clone());
+    let second = EventCollector::new(storage);
+    let name = first.name().to_owned();
+    assert!(!name.is_empty());
+    assert_ne!(name, second.name());
+    assert_eq!(name, first.name());
 }

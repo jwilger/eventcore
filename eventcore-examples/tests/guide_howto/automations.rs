@@ -412,7 +412,7 @@ async fn a_second_instance_on_the_same_store_stops_with_a_leadership_error() {
     // Then: its projection is turned away, which ends its acting loop too
     assert!(matches!(
         second,
-        AutomationError::Projection(ProjectionError::LeadershipError(_))
+        AutomationError::Projection(ProjectionError::LeadershipBusy { .. })
     ));
 
     leader.abort();

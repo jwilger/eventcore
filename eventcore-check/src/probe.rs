@@ -167,8 +167,8 @@ impl EventStore for ObservedStore<'_> {
     async fn read_stream<E: Event>(&self, id: StreamId) -> Result<EventStream<E>, EventStoreError> {
         self.reads
             .lock()
-            .map_err(|_| EventStoreError::StoreFailure {
-                operation: Operation::ReadStream,
+            .map_err(|_| {
+                EventStoreError::store_failure(Operation::ReadStream, "read trace mutex poisoned")
             })?
             .push(id.clone());
         self.store.read_stream(id).await
@@ -217,7 +217,7 @@ async fn log<E: Event>(
         )
         .await
         .map_err(|_| "global event log read failed")?;
-    // The memory reader filters out records that fail JSON decoding.
+    // Even a successful page must contain the complete expected history.
     if events.len() != expected {
         return Err(format!(
             "expected {expected} events, reader returned {}",
@@ -380,12 +380,10 @@ pub async fn command<C: CommandLogic>(
     }
     let history = given.len();
     let mut records = logical_events(&given)?;
-    let decoded = replay(given, &records).await?;
-    // Memory stream reads clone typed values. Seed those reads with the same
-    // representation a projector receives, never the original fixture.
-    let store = seed(decoded.into_iter().map(|(event, _)| event).collect())
-        .await
-        .map_err(|_| "history seeding failed")?;
+    let store = seed(given).await.map_err(|_| "history seeding failed")?;
+    // Verify the entire history before execution. Command reads now decode
+    // the very same bytes, so there is no need to reseed a second store.
+    let _ = log::<C::Event>(&store, &records).await?;
     let observed = ObservedStore {
         store: &store,
         reads: Mutex::default(),
@@ -427,8 +425,9 @@ pub async fn command<C: CommandLogic>(
 /// [`Trace::applied`] lists every index in order.
 ///
 /// The projector is called directly. `run_projection` is not involved, so
-/// checkpoints, leadership, `on_error` and retries play no part, and the
-/// first error from `apply` ends the run.
+/// checkpoints, leadership, `on_error`, `on_decode_error` and retries play
+/// no part. An unreadable page fails before the first call to `apply`, and
+/// the first error from `apply` ends the run.
 ///
 /// # Errors
 ///

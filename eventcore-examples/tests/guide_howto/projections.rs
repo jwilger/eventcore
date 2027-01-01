@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use eventcore::{
-    Event, FailureContext, FailureStrategy, ProjectionConfig, ProjectionError, Projector,
-    StreamPosition, run_projection,
+    DecodeFailureStrategy, Event, EventDecodeError, FailureContext, FailureStrategy,
+    ProjectionConfig, ProjectionError, Projector, StreamPosition, run_projection,
 };
 use eventcore_memory::InMemoryEventStore;
 use eventcore_types::{
@@ -25,7 +25,7 @@ use crate::support::{acquire, date, join, lend, wait_for};
 fn catalog_config() -> ProjectionConfig {
     ProjectionConfig::default()
         .continuous()
-        // Pause after a poll that returned events.
+        // Pause after a short, nonempty page.
         .poll_interval(Duration::from_millis(10))
         // Pause after a poll that returned none.
         .empty_poll_backoff(Duration::from_millis(10))
@@ -51,7 +51,7 @@ where
 {
     tokio::spawn(async move {
         tokio::select! {
-            finished = run_projection(projector, store.as_ref(), catalog_config()) => finished,
+            finished = run_projection(projector, &store, catalog_config()) => finished,
             () = stop_requested(stop) => Ok(()),
         }
     })
@@ -68,7 +68,7 @@ pub(crate) async fn run_catalog_when_leader(
     loop {
         let projector = CatalogProjector::new("catalog", Arc::clone(&catalog));
         match run_projection(projector, store, catalog_config()).await {
-            Err(ProjectionError::LeadershipError(_)) => tokio::time::sleep(retry_every).await,
+            Err(ProjectionError::LeadershipBusy { .. }) => tokio::time::sleep(retry_every).await,
             finished => return finished,
         }
     }
@@ -159,6 +159,10 @@ impl<P: Projector> Projector for Counted<P> {
 
     fn on_error(&mut self, failure: FailureContext<'_, Self::Error>) -> FailureStrategy {
         self.inner.on_error(failure)
+    }
+
+    fn on_decode_error(&mut self, error: &EventDecodeError) -> DecodeFailureStrategy {
+        self.inner.on_decode_error(error)
     }
 }
 // ANCHOR_END: counted
@@ -276,7 +280,7 @@ async fn a_continuous_projection_follows_new_events_until_told_to_stop() {
     );
     let rerun = run_projection(
         CatalogProjector::new("catalog", Arc::clone(&catalog)),
-        store.as_ref(),
+        &store,
         ProjectionConfig::default(),
     )
     .await;
@@ -296,13 +300,16 @@ async fn a_second_instance_is_turned_away_while_the_first_leads() {
     // When: another projector with the same name starts on the same store
     let second = run_projection(
         CatalogProjector::new("catalog", empty_catalog()),
-        store.as_ref(),
+        &store,
         ProjectionConfig::default(),
     )
     .await;
 
     // Then: it returns at once with a leadership error and processes nothing
-    assert!(matches!(second, Err(ProjectionError::LeadershipError(_))));
+    assert!(matches!(
+        second,
+        Err(ProjectionError::LeadershipBusy { .. })
+    ));
 
     stop.send(true).expect("leader is listening");
     assert!(leader.await.expect("leader joins").is_ok());
@@ -403,6 +410,30 @@ async fn the_catalog_projector_gives_the_same_result_when_events_repeat() {
     assert_eq!(*catalog.read().expect("catalog lock"), before);
 }
 
+#[tokio::test]
+async fn replay_rebuilds_a_lost_catalog_under_the_same_name() -> Result<(), ProjectionError> {
+    // Given a saved checkpoint and a lost catalog
+    let store = InMemoryEventStore::new();
+    let dune = acquire(&store, "7", "Dune").await;
+    run_once(CatalogProjector::new("catalog", empty_catalog()), &store).await;
+
+    // When rebuilding into an empty model
+    let rebuilt = empty_catalog();
+    let catalog = CatalogProjector::new("catalog", Arc::clone(&rebuilt));
+    // ANCHOR: replay_from_beginning
+    run_projection(
+        catalog,
+        &store,
+        ProjectionConfig::default().from_beginning(),
+    )
+    .await?;
+    // ANCHOR_END: replay_from_beginning
+
+    // Then the original copy is visible again
+    assert!(rebuilt.read().expect("catalog lock").contains_key(&dune));
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_projector_under_a_new_name_rebuilds_from_the_first_event() {
     // Given: a catalog that is up to date under the name "catalog"
@@ -476,21 +507,22 @@ async fn a_rebuild_that_was_never_given_an_event_is_not_reported_complete() {
 
     // When: a counted projector rebuilds from the first event
     let progress = Arc::new(Mutex::new(Progress::default()));
-    run_once(
+    let error = run_projection(
         Counted {
             inner: CatalogProjector::new("catalog-v2", empty_catalog()),
             progress: Arc::clone(&progress),
         },
         &store,
+        ProjectionConfig::default(),
     )
-    .await;
+    .await
+    .expect_err("rebuild stops at the incompatible event");
 
-    // Then: its checkpoint has reached the newest event, so its lag is zero
+    // Then: both the incompatible event and the following one remain pending
+    assert!(error.to_string().contains("CopyWithdrawn"));
     let lag = events_behind(&store, "catalog-v2", LibraryEvent::event_type_name(), 1000).await;
-    assert_eq!(lag, Ok(0));
-
-    // And: the counts show that one stored event never reached it
+    assert_eq!(lag, Ok(2));
     assert_eq!(stored_events(&store, "LibraryEvent").await, Ok(3));
-    assert_eq!(progress.lock().expect("progress lock").applied, 2);
+    assert_eq!(progress.lock().expect("progress lock").applied, 1);
     assert_eq!(applied_everything(&store, &progress).await, Ok(false));
 }

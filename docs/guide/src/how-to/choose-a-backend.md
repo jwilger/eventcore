@@ -10,36 +10,51 @@ All four implement [`EventStore`][event-store] and
 any of them. They differ in where the events live, how many processes may
 write at once, and how much of the projection machinery comes with the store.
 
+After 3.1.0, import `eventcore::EventStore` to read a single stream. For
+direct reads across streams, add `eventcore-types` from the same revision
+and import `eventcore_types::EventReader`.
+
 ## The four backends at a glance
+
+On `main`, you can select any combination of stores with
+[features of `eventcore`](../reference/crates.md#which-crates-to-depend-on).
+None is enabled by default. The `memory` and `fs` features are new after
+3.1.0. Direct dependencies on the backend crates still work.
 
 | | In-memory | SQLite | PostgreSQL | File store |
 | --- | --- | --- | --- | --- |
 | Crate | `eventcore-memory` | `eventcore-sqlite` | `eventcore-postgres` | `eventcore-fs` |
-| Reached through `eventcore` | no, add the crate | feature `sqlite`, as `eventcore::sqlite` | feature `postgres`, as `eventcore::postgres` | no, add the crate |
-| Events survive a restart | no | yes, in one database file | yes, in a database server | yes, one file per command |
-| Writers | one process | one process | many processes | one process per directory; clones merge through git |
-| How writes are ordered | one mutex | one connection behind a mutex | a transaction holding one advisory lock per stream | one append lock, plus an exclusive lock on the directory |
+| `eventcore` feature | `memory` | `sqlite` | `postgres` | `fs` |
+| Module | `eventcore::memory` | `eventcore::sqlite` | `eventcore::postgres` | `eventcore::fs` |
+| Events survive a restart | no | yes, in one database file | yes, in a database server | yes, one file per transaction |
+| Writers | one process | multiple connections or processes on one machine | many processes | one process per directory; clones merge through git |
+| How writes are ordered | one mutex | `BEGIN IMMEDIATE` takes the database write lock before version checks | a transaction holding one advisory lock per stream | one append lock, plus an exclusive lock on the directory |
 | Checkpoints and projector leadership | on the store | on the store | on the store | separate types |
-| One projector leader across processes | no | no | yes | yes, on one machine |
+| One projector leader across processes | no | yes, for one database path on one machine | yes, in one database with dedicated sessions | yes, on one machine |
 | Command-state snapshots | yes, lost at exit | yes | yes | yes, local to one clone |
 | Schema setup | none | `migrate()` | `try_migrate()` | none |
-| Stored events protected from edits | not applicable | no ([#89]) | triggers refuse `UPDATE` and `DELETE`, not `TRUNCATE` ([#79]) | content hash checked on read |
+| Stored events protected from edits | not applicable | triggers reject `UPDATE`, `DELETE` and conflicting `INSERT OR REPLACE` | triggers reject `UPDATE`, `DELETE` and `TRUNCATE` | content hash checked on read |
 | Transactional projections | no | no | yes | no |
 | Operational needs | none | a writable path | a PostgreSQL server | a directory, usually in a git repository |
 
-The leadership row decides whether you may start the same projector in two
-processes. PostgreSQL and the file store turn the second one away. The
-in-memory and SQLite stores keep the lock inside the store value, so two
-processes that open one SQLite file both become leader, a known defect
-([#68]). [Projections](../concepts/projections.md#leadership) gives the scope
-of each lock.
+The leadership row tells you when a second process starting the same
+projector is turned away. For [SQLite](sqlite.md#projector-leadership),
+both processes must use the same canonical database path on a shared local
+filesystem. [Projections](../concepts/projections.md#leadership) gives the
+scope of each lock.
 
 The row above it decides what you pass to
 [`run_projection`][run-projection], which takes one value that reads events,
 stores checkpoints and grants leadership. The in-memory, SQLite and
-PostgreSQL stores are such a value. For the file store you
+PostgreSQL stores are such a value, but `run_projection` is deprecated on
+PostgreSQL because its UUID checkpoint can miss events. For the file store you
 [combine three types](file-store.md#run-a-projection) in a struct of your
 own.
+
+The SQL protections shown here require the migrations **after 3.1.0**.
+[Run the SQLite migration again](sqlite.md#protect-stored-events) or
+[upgrade PostgreSQL](postgres.md#upgrade-a-310-database) before relying on
+them. Triggers cannot protect against someone who controls the schema.
 
 ## In-memory
 
@@ -47,11 +62,13 @@ own.
 mutex and forgets everything when the process exits. It needs no setup, which
 makes it the store for unit tests, the tutorial and prototypes.
 
-A test suite that runs only on it does not prove that your events survive
-storage: its `read_stream` hands commands the typed values it was given and
-never deserializes them ([#101]), as
-[Events](../concepts/events.md#how-commands-read-events) explains. Run the
-tests that matter against the backend you deploy as well.
+Command reads decode stored JSON here too, so you can test an old event
+against a new command without a database. Test migrations, restarts and
+concurrent writers on the backend you deploy.
+
+**Upgrading from 3.1.0:** [Rerun in-memory tests](schema-evolution.md#upgrading-in-memory-tests-from-310).
+Events that do not round-trip through JSON may now fail to read, and a
+compatible payload may now read successfully as a different Rust type.
 
 ## SQLite
 
@@ -60,20 +77,19 @@ connection. There is no server to run, and optional SQLCipher encryption
 protects the file at rest.
 
 Choose it for a desktop or command-line application, an embedded device, or a
-single-instance service. Every operation takes the same connection mutex, so
-commands on unrelated streams still commit one at a time: rarely the limit
-for a single-user application, always the limit for a busy server. Use one
-process and one store value per file;
-[Run on SQLite](sqlite.md#concurrency-one-process-one-store-value) explains
-what goes wrong otherwise.
+single-instance service. SQLite [serializes writes across connections](sqlite.md#how-writers-share-a-file)
+even on unrelated streams. Share one store between tasks to avoid competing
+for that lock. [Stream reads](sqlite.md#read-a-stream-without-holding-the-connection)
+release the connection before yielding each page's events.
 
 ## PostgreSQL
 
 [`PostgresEventStore`][postgres-store] is the backend for a service that runs
 as more than one process. Commands on different streams commit concurrently,
-commands on the same stream queue on an advisory lock, and projector
-leadership holds across every process connected to the database. It is also
-the only backend with
+commands on the same stream queue on an advisory lock, and
+[projector leadership](postgres.md#projector-leadership) spans processes
+using the same database over direct or session-pooled connections. It is
+also the only backend with
 [transactional projections](postgres-transactional-projections.md), which
 commit a read-model change and the projector's progress in one transaction.
 
@@ -85,69 +101,65 @@ operate, a connection pool to size and migrations to run, each covered in
 ## File store
 
 [`FileEventStore`][file-store] writes each command's events as one JSON Lines
-file in a directory. The files are meant to be committed to git, and the
-store can detect where two clones changed the same stream while they were
-apart. No other backend accepts writes made out of contact with the rest.
+file in a directory. Two clones can work offline and combine their files
+through git. If they wrote to the same stream from the same version, both
+writes survive. Your application must decide what to do about that fork.
 
 Choose it for a tool whose data belongs next to the work it describes, such
 as an issue tracker inside a repository or a local-first application that
 synchronizes through `git push` and `git pull`. Within one directory it is a
 single-writer store that reads every transaction file when it opens, so it
-suits histories of thousands of commands better than millions. Its merge
-checks slow sharply as one clone's history grows, and in 3.1.0 take over a
-minute once a clone has written 2,000 commands
-([#140](https://github.com/jwilger/eventcore/issues/140)).
+suits histories of thousands of commands better than millions. Routine
+merge checks use the index built at open. `reconcile` must decode the
+branches of every open fork before calling your resolver.
 
-> **Warning:** Merging is the reason to choose this store, and in 3.1.0 it
-> has known defects, one of which leaves a store permanently unable to report
-> divergence. Read
-> [Store events in files and merge with git](file-store.md#merge-two-clones)
-> before you build on it.
+The [default durability policy](file-store.md#open-a-store) requires a Unix
+filesystem that supports directory sync. On Windows, choose another backend
+if writes must survive a power loss.
+
+Choose it only if your domain can tolerate conflicting decisions until you
+[reconcile them](file-store.md#merge-two-clones). A local version check
+covers read-only streams, but a merge detects competing writes, not stale
+reads on another clone. An ordinary append never settles a fork. On the
+same complete history, [matching resolutions](file-store.md#when-two-clones-resolve-the-same-fork)
+with byte-identical events in the same order produce identical files. If
+inputs or versions differ, have one clone settle the forks and share the
+files. Always run compensating commands just once. If you need to prevent
+a double loan rather than settle one later, use a shared store.
+
+**Upgrading from 3.1.0:** [Review existing forks](file-store.md#upgrading-an-existing-store)
+before resolving them automatically. Earlier settlements have no marker,
+and same-replica warnings no longer block reconciliation.
 
 ## Where the backends disagree
 
 All four stores pass the same
-[contract suite](custom-backend.md#prove-it-with-the-contract-suite). The
-differences below lie outside it, and each is a known defect.
+[contract suite](custom-backend.md#prove-it-with-the-contract-suite). All
+four check every expected version even when a command
+[emits nothing](../concepts/command-execution.md#commands-that-emit-nothing),
+so a stale read triggers the same retry on each.
 
-| Situation | In-memory | SQLite, PostgreSQL, file store |
-| --- | --- | --- |
-| A command emits no events after another command changed a stream it read ([#58]) | version conflict, so `execute` retries | success, with no version check |
-| `read_stream` asks for an event type other than the stored one, and the stored JSON happens to fit it ([#62]) | error | the events are returned as the other type |
+All four [stream events to the command](../concepts/command-execution.md#the-lifecycle-of-one-attempt)
+without making a second copy of the stream. The in-memory and file stores
+still keep the history or its index in the process, so their memory use
+grows with the total history even when no commands are running.
 
-By the first row, a test of a "nothing to do" decision that passes on the
-in-memory store describes a retry your durable store does not perform;
-[Commands that emit nothing](../concepts/command-execution.md#commands-that-emit-nothing)
-has the full account.
+**Upgrading from 3.1.0:** SQL readers now match prefixes literally and
+case-sensitively. If a model built by a direct `EventReader` caller could
+include unwanted streams because `_` or `%` acted as wildcards, or SQLite
+ignored ASCII case, rebuild it. `run_projection` never filters by prefix.
 
-Two more defects divide the stores differently. The in-memory and file
-stores build a whole stream in memory before `read_stream` returns, where
-SQLite and PostgreSQL yield events as the command folds them ([#107]), so on
-those two a command's memory grows with the length of the streams it reads.
-And SQLite and PostgreSQL treat a stream-prefix filter given to
-`EventReader::read_events` as a SQL `LIKE` pattern, in which `_` and `%` are
-wildcards and SQLite ignores ASCII case ([#104]). `run_projection` never
-filters by prefix, so that one concerns only code that calls `read_events`
-itself.
-
-The suite also does not test durability across a restart or leadership across
-processes; the table at the top of this guide records those differences.
+The suite races appends on one shared store. It does not test independent
+connections to the same database, durability across a restart or leadership
+across processes; the table above records those differences.
 
 If none of the four fits, [Write an event store backend](custom-backend.md)
 shows how to build your own and hold it to the same suite.
 
-[event-store]: https://docs.rs/eventcore-types/latest/eventcore_types/trait.EventStore.html
+[event-store]: custom-backend.md#implement-eventstore
 [event-reader]: https://docs.rs/eventcore-types/latest/eventcore_types/trait.EventReader.html
 [run-projection]: https://docs.rs/eventcore/latest/eventcore/fn.run_projection.html
 [memory-store]: https://docs.rs/eventcore-memory/latest/eventcore_memory/struct.InMemoryEventStore.html
 [sqlite-store]: https://docs.rs/eventcore-sqlite/latest/eventcore_sqlite/struct.SqliteEventStore.html
 [postgres-store]: https://docs.rs/eventcore-postgres/latest/eventcore_postgres/struct.PostgresEventStore.html
 [file-store]: https://docs.rs/eventcore-fs/latest/eventcore_fs/struct.FileEventStore.html
-[#58]: https://github.com/jwilger/eventcore/issues/58
-[#62]: https://github.com/jwilger/eventcore/issues/62
-[#68]: https://github.com/jwilger/eventcore/issues/68
-[#79]: https://github.com/jwilger/eventcore/issues/79
-[#89]: https://github.com/jwilger/eventcore/issues/89
-[#101]: https://github.com/jwilger/eventcore/issues/101
-[#104]: https://github.com/jwilger/eventcore/issues/104
-[#107]: https://github.com/jwilger/eventcore/issues/107

@@ -456,6 +456,21 @@ impl ConflictNTimesStore {
 }
 
 impl EventStore for ConflictNTimesStore {
+    async fn load_command_state_snapshot(
+        &self,
+        id: CommandStateSnapshotId,
+    ) -> Result<Option<CommandStateSnapshot>, EventStoreError> {
+        self.inner.load_command_state_snapshot(id).await
+    }
+
+    async fn save_command_state_snapshot(
+        &self,
+        id: CommandStateSnapshotId,
+        snapshot: CommandStateSnapshot,
+    ) -> Result<(), EventStoreError> {
+        self.inner.save_command_state_snapshot(id, snapshot).await
+    }
+
     async fn read_stream<E: Event>(
         &self,
         stream_id: StreamId,
@@ -608,18 +623,15 @@ async fn test_execute_emits_tracing_spans_and_events() {
         result
     );
 
-    // And: Execution span created
-    assert!(
-        logs_contain(":execute:"),
-        "should create execution span named 'execute'"
-    );
-
-    // And: Success event logged after retries succeed
-    // This WILL FAIL until we add tracing::info! for success
-    assert!(
-        logs_contain("command execution succeeded") || logs_contain("execution complete"),
-        "should log success event when command completes"
-    )
+    // And: The terminal event carries the completed span's context.
+    assert!(logs_contain(":execute{"));
+    assert!(logs_contain("command_type="));
+    assert!(logs_contain(std::any::type_name::<MockCommand>()));
+    assert!(logs_contain("declared_streams="));
+    assert!(logs_contain("account-123"));
+    assert!(logs_contain("attempts=3"));
+    assert!(logs_contain("outcome=\"success\""));
+    assert!(logs_contain("command execution succeeded"));
 }
 
 /// Integration test: Verify retry warnings include structured fields.
@@ -695,6 +707,9 @@ async fn test_error_event_when_retries_exhausted() {
     );
 
     // And: Error event was logged with structured fields
+    assert!(logs_contain("command failed after exhausting retries"));
+    assert!(logs_contain("outcome=\"exhausted\""));
+    assert!(logs_contain("attempts=3"));
     assert!(
         logs_contain("ERROR"),
         "should log error event when retries exhausted"
@@ -707,6 +722,167 @@ async fn test_error_event_when_retries_exhausted() {
         logs_contain("streams="),
         "error event should include streams field"
     );
+}
+
+struct SnapshotCommand {
+    declared: StreamId,
+    related: StreamId,
+}
+
+impl CommandStreams for SnapshotCommand {
+    fn stream_declarations(&self) -> StreamDeclarations {
+        StreamDeclarations::single(self.declared.clone())
+    }
+}
+
+impl StreamResolver<()> for SnapshotCommand {
+    fn discover_related_streams(&self, (): &()) -> Vec<StreamId> {
+        vec![self.related.clone()]
+    }
+}
+
+impl CommandLogic for SnapshotCommand {
+    type State = ();
+    type Event = TestEvent;
+
+    fn stream_resolver(&self) -> Option<&(dyn StreamResolver<()> + Sync)> {
+        Some(self)
+    }
+
+    fn command_state_snapshot_id(&self) -> Option<CommandStateSnapshotId> {
+        tracing::debug!("checking snapshot identity");
+        Some(CommandStateSnapshotId::try_new("retry-test").unwrap())
+    }
+
+    fn serialize_command_state_snapshot(&self, (): &()) -> Result<serde_json::Value, CommandError> {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn deserialize_command_state_snapshot(&self, _: serde_json::Value) -> Result<(), CommandError> {
+        Ok(())
+    }
+
+    fn apply(&self, (): (), _: &TestEvent) {}
+
+    fn handle(&self, (): ()) -> Result<NewEvents<TestEvent>, CommandError> {
+        Ok(NewEvents::default())
+    }
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn snapshot_retries_report_every_stream_in_read_order() {
+    // Given a conflict on a cold replay and a second on the saved snapshot
+    struct Recorder(Arc<std::sync::Mutex<Vec<RetryContext>>>);
+    impl MetricsHook for Recorder {
+        fn on_retry_attempt(&self, ctx: &RetryContext) {
+            self.0.lock().unwrap().push(ctx.clone());
+        }
+    }
+    let store = ConflictNTimesStore::new(2);
+    let declared = StreamId::try_new("z-declared").unwrap();
+    let related = StreamId::try_new("a-discovered").unwrap();
+    let mut writes = StreamWrites::new()
+        .register_stream(declared.clone(), StreamVersion::new(0))
+        .unwrap();
+    for _ in 0..COMMAND_STATE_SNAPSHOT_REFRESH_THRESHOLD {
+        writes = writes
+            .append(TestEvent {
+                stream_id: declared.clone(),
+            })
+            .unwrap();
+    }
+    let _ = store.inner.append_events(writes).await.unwrap();
+    let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let policy = RetryPolicy::new()
+        .max_retries(2)
+        .with_metrics_hook(Recorder(records.clone()))
+        .backoff_strategy(BackoffStrategy::Fixed {
+            delay_ms: DelayMilliseconds::new(3),
+        });
+    let command = SnapshotCommand {
+        declared: declared.clone(),
+        related: related.clone(),
+    };
+    let id = CommandStateSnapshotId::try_new("retry-test").unwrap();
+
+    // When the command finally commits
+    let response = execute(&store, command, policy).await.unwrap();
+
+    // Then both retries include the dynamic read, not just the declaration.
+    assert_eq!(response.attempts(), 3);
+    assert!(
+        store
+            .inner
+            .load_command_state_snapshot(id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let records = records.lock().unwrap();
+    assert_eq!(records.len(), 2);
+    for (index, context) in records.iter().enumerate() {
+        assert_eq!(context.streams, [declared.clone(), related.clone()]);
+        assert_eq!(context.attempt.into_inner().get(), index as u32 + 1);
+        assert_eq!(context.delay_ms.into_inner(), 3);
+    }
+    logs_assert(|lines| {
+        let identities: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("checking snapshot identity"))
+            .collect();
+        if identities.len() != 1 || !identities[0].contains(":execute{") {
+            return Err(format!(
+                "expected one snapshot lookup in the execution span: {identities:?}"
+            ));
+        }
+        let warnings: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("retrying command after concurrency conflict"))
+            .collect();
+        if warnings.len() == 2
+            && warnings
+                .iter()
+                .all(|line| line.contains("a-discovered") && line.contains("delay_ms=3"))
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "expected both retries with discovered streams: {warnings:?}"
+            ))
+        }
+    });
+    assert!(logs_contain("command execution succeeded"));
+    assert!(logs_contain("outcome=\"success\""));
+    assert!(logs_contain("attempts=3"));
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn snapshot_conflicts_log_exhaustion_without_a_spurious_success() {
+    // Given a snapshot command with no retries left
+    let command = SnapshotCommand {
+        declared: StreamId::try_new("first").unwrap(),
+        related: StreamId::try_new("discovered-on-failure").unwrap(),
+    };
+    // When the append conflicts, then only the terminal error is reported.
+    let result = execute(
+        AlwaysConflictStore::new(),
+        command,
+        RetryPolicy::new().max_retries(0),
+    )
+    .await;
+    assert!(matches!(result, Err(CommandError::ConcurrencyError(0))));
+    assert!(logs_contain("command failed after exhausting retries"));
+    assert!(logs_contain("outcome=\"exhausted\""));
+    assert!(logs_contain("attempts=1"));
+    assert!(logs_contain(
+        "declared_streams=StreamDeclarations { streams: [StreamId(\"first\")] }"
+    ));
+    assert!(logs_contain("max_retries=0"));
+    assert!(logs_contain("discovered-on-failure"));
+    assert!(!logs_contain("retrying command"));
+    assert!(!logs_contain("command execution succeeded"));
 }
 
 /// Integration test: Verify metrics hook receives retry lifecycle events.

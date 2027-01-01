@@ -66,7 +66,27 @@ EventCore defines a ProjectorCoordinator trait as a fundamental part of the proj
 - No partition assignment or work distribution within a projector
 - No automatic failover orchestration (applications handle restarting projectors)
 - No monitoring or metrics (those are application concerns)
-- No leader handoff protocol (guard drop is sufficient)
+- No election protocol beyond acquiring the lock.
+
+**Release and handoff clarification (#91, #147).** Guard drop is crash and
+cancellation fallback, not confirmation of a remote unlock. `run_projection`
+awaits `ProjectorCoordinator::release` on both success and failure; cleanup
+errors warn without replacing the run result. The default drops a synchronous
+guard. PostgreSQL explicitly unlocks and closes the owning session; fallback
+discards the session without returning it to the pool. Both PostgreSQL
+runners and reset now use the transactional runner's namespaced key in the
+destination database. This excludes simultaneous lock holders, not sequential processing
+from independent checkpoints. Stop pre-change legacy processes before
+upgrading; see [migration guidance](../guide/src/how-to/postgres-transactional-projections.md#move-from-run_projection).
+
+**Session validity and contention (#94, #204).** Only confirmed contention
+means a standby should wait. Other acquisition errors retain their source.
+After each read, checkpoint operation or sleep the polling runner checks the
+guard before applying another event or retrying. A check alone would leave a
+race between checking and saving. PostgreSQL therefore writes the checkpoint
+on the advisory-lock session itself, never on a replacement connection. A
+failed check stops the run, but cannot revoke a callback already in progress.
+For atomic read-model writes and progress use ADR-0050 instead.
 
 ## Rationale
 
@@ -83,7 +103,20 @@ Different backends have different primitives available:
 | PostgreSQL | Advisory locks | Released on disconnect |
 | In-Memory | Tokio mutex | Released on drop |
 | MySQL | GET_LOCK() | Released on disconnect |
-| SQLite | File locks | Released on close |
+| SQLite file | OS advisory lock per projector | Released on guard drop or process exit |
+
+**Historical clarification (#68).** See the [current SQLite guide](../guide/src/how-to/sqlite.md#projector-leadership)
+for the active protocol. Unlike 3.1.0, `SqliteEventStore` uses
+`fs4` for a nonblocking exclusive lock on an empty sidecar under
+`<canonical database path>.eventcore-locks/`. Its name is the lowercase
+hex SHA-256 of the UTF-8 projector name plus `.lock`. Separate opens,
+including supplied connections, agree on the lock without reserving SQLite's
+writer. The lock directory must be writable and stable; deleting lock files
+while in use could let a second process lock a different file. All runners
+must use the same canonical local path and the new protocol. Setup errors
+fail acquisition rather than falling back to a process-local lock. In-memory
+and temporary stores use a set per store, and the standalone coordinator
+shares its set only with its clones.
 
 Mandating external coordination (ZooKeeper, etcd) when the database already provides sufficient primitives adds operational complexity disproportionate to the problem.
 

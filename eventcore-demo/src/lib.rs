@@ -26,10 +26,10 @@
 //! balances and the transaction log from the read model.
 //!
 //! Each run opens two new accounts, and earlier runs' events stay in the
-//! database. The projector's checkpoint is stored in the database too, while
-//! the read model lives in the program's memory, so a second run prints only
-//! the accounts of that run although the store holds more
-//! ([#125](https://github.com/jwilger/eventcore/issues/125)).
+//! database. Since the read model lives only in memory, each run uses
+//! [`eventcore::ProjectionConfig::from_beginning`] to replay the whole bank
+//! history. Two runs against a fresh database report four accounts and
+//! 2,500 cents in total on the second run.
 //!
 //! The tests need no database except the last:
 //!
@@ -83,7 +83,7 @@
 //! run_projection(
 //!     TransactionHistoryProjector::new(history.clone()),
 //!     &store,
-//!     ProjectionConfig::default(),
+//!     ProjectionConfig::default().from_beginning(),
 //! )
 //! .await?;
 //!

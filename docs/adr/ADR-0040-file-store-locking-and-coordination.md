@@ -34,8 +34,8 @@ demands its own mechanism:
    file and mutates the index. If two appends interleave between the version
    check and the index mutation, both could observe the same head and both could
    write "version 6" for the same stream — a lost-update / duplicate-version bug
-   that the contract suite's `concurrent_version_conflicts` and
-   `conflict_preserves_atomicity` tests are designed to catch. The check and the
+   covered by the contract suite's single-stream and overlapping multi-stream
+   races (added in #108; the old conflict tests used sequential calls). The check and the
    write must be one indivisible critical section, and conflict detection must be
    **deterministic**: of two racing appends with the same `expected_version`,
    exactly one succeeds and the other receives `VersionConflict`.
@@ -101,8 +101,8 @@ the same `expected_version`, the first to acquire the mutex reads the head,
 validates, writes its file, and advances the in-memory head before releasing;
 the second then reads the now-advanced head, finds `expected != actual`, and
 returns `VersionConflict { stream_id, expected, actual }` **before writing any
-file**. This satisfies `concurrent_version_conflicts` (exactly one writer wins)
-and `conflict_preserves_atomicity` (the loser writes nothing). A
+file**. This satisfies both race contracts: exactly one writer wins and
+no losing batch leaves a partial write. A
 `tokio::sync::Mutex` (not `std::sync::Mutex`) is used because the critical
 section performs `.await` points (filesystem I/O via `spawn_blocking` or async
 file ops), and holding a std mutex across an await is unsound.
@@ -219,8 +219,12 @@ checkpoint store and the coordinator so the two never disagree.
 - **Store lock does not protect against external file tampering.** The
   `<root>/.lock` guards against concurrent _EventCore_ writers; it does not stop
   a user editing `events/` by hand or a `git merge` rewriting files out from
-  under a running store. Those are addressed separately by merge mode's
-  read-time fsck and dangling-transaction handling (ADR-0046), not by this lock.
+  under a running store. Quiesce commands and projectors before merging, then
+  reopen or await `FileEventStore::refresh` and inspect `status` before resuming.
+  Refresh holds the append mutex and directory lock through the blocking rescan
+  (including integrity and dangling checks, ADR-0046) and index replacement.
+  This orders it with writes even if the caller stops waiting. It does not make
+  Git operations atomic or automatically notice changes between scans.
 - **Advisory-lock portability caveats.** OS advisory locks behave differently
   across platforms and especially over network filesystems (NFS `flock`
   semantics are notoriously unreliable). `fs4` abstracts the common cases, but

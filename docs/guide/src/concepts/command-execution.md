@@ -44,7 +44,10 @@ grows. [Events](events.md#designing-event-types) discusses the choice.
 `execute(store, command, policy)` takes an event store (by value or by
 reference), the command by value, and a
 [`RetryPolicy`](https://docs.rs/eventcore/latest/eventcore/struct.RetryPolicy.html),
-and returns `Result<ExecutionResponse, CommandError>`.
+and returns `Result<ExecutionResponse, CommandError>`. After 3.1.0, an
+`Arc<T>` around a `Send + Sync` event store is itself an event store.
+Pass the handle directly to `execute`, or pass `Arc::clone(&store)` to
+keep using the same store after the call.
 
 ## The lifecycle of one attempt
 
@@ -66,8 +69,9 @@ further attempts as the policy allows. Each attempt runs these steps:
    queue.
 4. **Repeat** steps 2 and 3 until the queue is empty.
 5. **Decide.** EventCore calls `handle` with the final state. If `handle`
-   returns an error, `execute` returns that error immediately. Nothing is
-   written, and nothing is retried.
+   returns an error, the next step depends on how many distinct streams the
+   attempt read. For one stream, `execute` returns the error immediately.
+   For two or more, it keeps the error and proceeds with no events.
 6. **Build the write.** Every stream read in this attempt is registered with
    its expected version, whether or not the command wrote to it. Each returned
    event is then [routed to its stream](streams.md#how-events-reach-streams).
@@ -75,16 +79,21 @@ further attempts as the policy allows. Each attempt runs these steps:
    outside the boundary, ends execution with an error here.
 7. **Append.** The whole write goes to the store in one call. The store
    compares every registered stream's current version with the expected one.
-   If all match, it stores all the events and the attempt has committed. If
-   any differ, it stores nothing and rejects the append with a version
-   conflict. A write that carries no events is the exception: only the
-   in-memory store checks it, as
-   [Commands that emit nothing](#commands-that-emit-nothing) describes.
-8. **Retry or finish.** On success `execute` returns. On a version conflict it
-   waits for the backoff delay and starts again at step 1, unless the policy's
-   retries are used up, in which case it returns
-   `CommandError::ConcurrencyError`. Any other store failure is returned as
-   `CommandError::EventStoreError` without a retry.
+   If all match, it stores all the events. If any differ, it stores nothing
+   and rejects the append with a version conflict. Every backend makes this
+   check even when there are no events to store.
+8. **Retry or finish.** If the append succeeds, `execute` returns the original
+   error from step 5, if any, or a successful `ExecutionResponse`. On a version
+   conflict it discards the decision, waits for the backoff delay and starts
+   again at step 1. If the policy's retries are used up, it returns
+   `CommandError::ConcurrencyError` instead. Any other store failure is
+   returned as `CommandError::EventStoreError` without a retry.
+
+Steps 1 and 3 share a [limit of 1,024 distinct streams](streams.md#discovering-streams-at-run-time)
+per attempt by default. If a declaration or discovery would exceed
+`RetryPolicy::max_streams`, `execute` returns `CommandError::ValidationError`
+without calling `handle`, writing or retrying. It never truncates the queue
+to make a decision on incomplete state.
 
 A retry repeats everything. The queue is rebuilt from the declarations, state
 starts again from `State::default()`, every stream is read again in full, and
@@ -94,18 +103,29 @@ policy.
 
 A command that reads five streams makes five reads one after another, and
 every event in those streams passes through `apply`, on every attempt.
-EventCore sets no limit on the number of streams a command reads or on their
-length. How much memory a read takes depends on the backend. SQLite and
-PostgreSQL stream rows to the fold, so a long stream costs time and little
-memory. The in-memory store and the file store build the whole stream as a
-list before the fold sees its first event, a known defect ([#107]), so on
-those two a stream of a million events is a million events in memory.
+The stream limit does not bound the length of any stream. A long stream
+costs time, but none of the four stores buffers a second copy of the stream
+for the fold. The state itself can still grow with the history if `apply`
+keeps every event.
+
+PostgreSQL streams rows to the fold. On [SQLite](../how-to/sqlite.md#read-a-stream-without-holding-the-connection),
+`read_stream` and `read_stream_after` fix the last version in the first
+query, fetch at most 64 rows per page on demand and release the connection
+before yielding events. Later appends cannot extend the read.
+
+The in-memory store keeps the history in memory and the file store keeps
+an in-process index. On these two backends, `read_stream` and
+`read_stream_after` capture the end of the stream when the read opens.
+As you poll, the store decodes one event at a time outside the lock.
+An append after the read opens is not part of that read, even if it
+happens before the first poll.
 
 A command that opts into [command-state snapshots](snapshots.md) replaces
-steps 1 to 4 with a shorter reconstruction that arrives at the same state and
-the same expected versions. To an operator that path differs from this one:
-it can fail on a snapshot read or write before `handle` runs, and it reports
-retries less completely ([#63]).
+steps 1 to 4 with a shorter reconstruction when a usable snapshot exists.
+If the snapshot cannot be decoded, EventCore warns and replays from step 1
+within the same attempt. A storage failure loading or saving a snapshot still
+stops execution before `handle` runs. Snapshot recovery and full replay
+share the same [retry loop and reporting](concurrency.md#observing-retries).
 
 ## The order of the fold
 
@@ -132,8 +152,8 @@ through `handle`:
 another event between them.
 
 EventCore folds this way because a per-stream order is the only order every
-backend supplies cheaply and identically. Reading stream by stream needs one
-indexed range scan per stream. A merged order would require every backend to
+backend supplies cheaply and identically. Each stream can be read in version
+order, a page at a time if needed. A merged order would require every backend to
 agree on a total order across streams, and the
 [positions table](streams.md#versions-and-positions) shows that they do not.
 
@@ -172,8 +192,11 @@ field for this reason: the caller reads the clock once, and the due date is
 computed from the value it passes in.
 
 The logic is testable without a store. `handle(apply(apply(State::default(),
-&e1), &e2))` is an ordinary expression. [Testing](../tutorial/07-testing.md)
-shows both that style and the store-backed style.
+&e1), &e2))` is an ordinary expression. To test a refusal, use
+`command.handle(state).expect_err("the loan limit applies")`. This works
+when your event type implements `Debug`: after 3.1.0, `NewEvents<E>` derives
+`Debug` when `E` does. `Event` itself does not require it.
+[Testing](../tutorial/07-testing.md) shows both direct and store-backed tests.
 
 Work with side effects therefore lives outside the command. Gather inputs
 before calling `execute`, and react to recorded events afterwards, from an
@@ -195,41 +218,29 @@ carry that. `LendingState` does it twice: `is_member` is false until a
 
 ## What `handle` can rely on
 
-When `execute` returns `Ok` after writing events, the state `handle` decided
-on was the true state of every stream in the boundary at the moment of the
-append. That is the guarantee of
-[the consistency boundary](streams.md#the-consistency-boundary), and it covers
-accepted decisions only.
-
-A refusal carries no such guarantee, a known defect ([#72]). When `handle`
-returns an error, `execute` returns it at step 5 without going to the store,
-so the state behind the refusal is never verified. Streams are read one after
-another and not at a single instant. If another command changes two of your
-streams together while your attempt is between them, `handle` sees the old
-contents of the first stream and the new contents of the second, a
-combination that never existed. Had `handle` accepted, the append would have
-been rejected and the retry would have decided again. A refusal is returned as
-it stands.
+`handle` can see a combination of facts that never existed. EventCore reads
+streams one after another, not at a single instant. The version check comes
+*after* `handle` decides, so even a refusal may have to be discarded.
 
 In the library, suppose Ada has two loans open and two desks scan Dune for her
 at the same moment. The second desk's `LendCopy` reads `copy-7` and finds Dune
 on the shelf. The first desk's command then commits, writing `CopyLent` to
 `copy-7` and `LoanOpened` to `member-12`. The second command now reads
-`member-12`, finds three open loans, and refuses with `LoanLimitReached`. No
-moment existed at which Dune was on the shelf and Ada had three loans. Against
-the real history the command would have been refused with `CopyNotOnShelf`.
-Here the caller receives the wrong reason for a refusal that was due anyway.
-In a model where one command improves one stream while worsening another, the
-same interleaving can refuse a command that every real state would have
-accepted.
+`member-12`, finds three open loans, and refuses with `LoanLimitReached`.
+Dune was never on the shelf while Ada had three loans.
 
-The cost is that a refusal is not a fact about the system. Treat it as "not
-possible given a recent reading of the history", let the caller try again if
-it has reason to, and do not record a refusal, alert on it or make a further
-decision from it as though it had been checked. A rule that depends on one
-stream is unaffected, because each stream on its own is always read whole. The
-torn reading needs a rule that compares two streams which another command
-writes together.
+Before returning that error, `execute` asks the store to append no events
+with the expected versions of **both** streams. The version of `copy-7` is
+out of date, so the empty append conflicts. On retry `handle` sees Dune is
+out and returns `CopyNotOnShelf`. If both versions now match, the caller
+gets that typed error, not `LoanLimitReached`.
+
+This check applies to any error from `handle` after the attempt read more
+than one distinct stream, including streams discovered at run time. It also
+applies with [snapshots](snapshots.md#conflicts-and-correctness). With just
+one stream there is no risk of combining two reads, so `execute` returns the
+error without an append. In neither case does the refusal prevent another
+writer from changing the history before the caller receives it.
 
 ## Commands that emit nothing
 
@@ -242,11 +253,9 @@ and when the copy is not on the shelf or nobody is waiting it records nothing:
 {{#include ../../../../eventcore-examples/tests/guide_concepts/command_execution.rs:reserve_copy}}
 ```
 
-Such a command succeeds and leaves the store unchanged. Whether its expected
-versions are still checked depends on the backend, a known defect ([#58]). The
-in-memory store checks them, so a concurrent change to a stream the command
-read causes a retry. The SQLite, PostgreSQL and file stores return success for
-an empty write before they look at any version.
+Unlike a single-stream refusal, an empty success always goes through the
+append, even for one stream. If every expected version matches, the command
+succeeds without recording an event. Otherwise the usual retry policy applies.
 
 The two tests below run one scenario against two backends. Dune is out with
 Grace waiting for it, and the desk takes it back after `ReserveCopy` has read
@@ -256,27 +265,20 @@ the copy's stream and before its empty append:
 {{#include ../../../../eventcore-examples/tests/guide_concepts/command_execution.rs:empty_command}}
 ```
 
-Nothing is written in either case, so no stored data is wrong. What differs is
-what `Ok` tells you. On the in-memory store it means the decision to do
-nothing was made against current history. On the other three it means the
-decision was made against the history as read, which another writer may
-already have extended. In the second test the call returns `Ok`, Dune is on
-the shelf, Grace is waiting, and nothing has reserved the copy for her.
-
-The tutorial's automation is not harmed by this, because it runs `ReserveCopy`
-once for every `CopyReturned` it observes, and the run triggered by this
-return finds the copy on the shelf. A caller that runs the command once and
-takes `Ok` to mean "every waiting member who could be served has been" has no
-such cover. Your tests see the difference too: `attempts()` and retry counts
-for empty commands are higher on the in-memory store than they will be in
-production.
+Both tests get `(2, true)`. The empty append conflicts, the second attempt
+sees Dune back on the shelf, and `ReserveCopy` records `CopyReserved` for
+Grace. Had the return landed *after* the version check, the first attempt
+would have succeeded without recording anything. The
+[automation](../tutorial/06-automations.md) still needs to respond to that
+later return.
 
 ## What `execute` returns
 
 On success you get an
 [`ExecutionResponse`](https://docs.rs/eventcore/latest/eventcore/struct.ExecutionResponse.html).
 It has one accessor, `attempts()`, which is 1 when the first attempt committed
-and higher when conflicts forced retries. It does not carry the events that
+and higher when conflicts forced retries. The count saturates at `u32::MAX`
+if a command succeeds on retry number `u32::MAX`. It does not carry the events that
 were written, their versions, or their positions. If the caller needs to report what was decided (the due date of a
 loan, for instance), compute it from the command's inputs, or read it from a
 read model. Because no position is returned, a caller also cannot wait for a
@@ -286,8 +288,3 @@ shows how to design around that.
 
 On failure you get a [`CommandError`](errors.md), which says whether the cause
 was your rule, a lost race, or the store.
-
-[#58]: https://github.com/jwilger/eventcore/issues/58
-[#63]: https://github.com/jwilger/eventcore/issues/63
-[#72]: https://github.com/jwilger/eventcore/issues/72
-[#107]: https://github.com/jwilger/eventcore/issues/107

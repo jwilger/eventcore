@@ -14,8 +14,7 @@ use eventcore::{
     execute, mapping,
     model::{
         InMemoryProjectionSink, ModelCommandLogic, ModelEffectApplication, ModelProjection,
-        ModelView, Modeled, ModeledEvents, ModeledIgnore, ProjectionAction,
-        StreamIdentity as StreamIdentityTrait, checked_projection,
+        ModelView, Modeled, ModeledEvents, ModeledIgnore, ProjectionAction, checked_projection,
     },
     run_projection,
 };

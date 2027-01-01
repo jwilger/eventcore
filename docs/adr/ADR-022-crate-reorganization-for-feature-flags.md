@@ -2,7 +2,15 @@
 
 ## Status
 
-accepted (2025-12-20)
+Accepted (2025-12-20). Updated for [#240](https://github.com/jwilger/eventcore/issues/240).
+
+The adapter pattern below now applies to all four stores. `memory`, `fs`,
+`postgres` and `sqlite` each re-export the corresponding adapter crate as
+an `eventcore` module of the same name. None is enabled by default. The
+adapters depend on `eventcore-types`, not the facade, and direct dependencies
+remain supported. This supersedes [ADR-011](ADR-011-in-memory-event-store-crate-location.md)
+and the original placement of `InMemoryEventStore` in the sketches below.
+The `memory` and `fs` re-exports are new after 3.1.0.
 
 ## Context
 

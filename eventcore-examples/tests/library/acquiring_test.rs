@@ -1,7 +1,7 @@
 // ANCHOR: imports
 //! Chapter 2: state and business rules.
 
-use eventcore::CommandError;
+use eventcore::{BusinessRuleMessage, CommandError};
 use eventcore_memory::InMemoryEventStore;
 
 use crate::acquire_copy::AcquireCopy;
@@ -45,7 +45,7 @@ async fn acquiring_the_same_copy_twice_is_refused() {
 
 // ANCHOR: message_rule
 #[tokio::test]
-async fn a_rule_written_as_a_message_has_no_type_to_match() {
+async fn a_rule_written_as_a_message_has_text_but_no_domain_error() {
     // Given an empty store
     let store = InMemoryEventStore::new();
 
@@ -61,8 +61,13 @@ async fn a_rule_written_as_a_message_has_no_type_to_match() {
     .expect_err("a blank name is refused");
 
     // Then the error is a business rule violation carrying the message
-    assert!(matches!(error, CommandError::BusinessRuleViolation(_)));
-    assert_eq!(error.to_string(), "a member needs a name");
+    let CommandError::BusinessRuleViolation(source) = &error else {
+        panic!("expected a business refusal");
+    };
+    let message = source
+        .downcast_ref::<BusinessRuleMessage>()
+        .expect("text refusal");
+    assert_eq!(message.as_str(), "a member needs a name");
 
     // And there is no `LibraryError` inside it to match on
     assert_eq!(refusal(&error), None);

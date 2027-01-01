@@ -1,4 +1,4 @@
-error: EventCore: #[derive(Command)] requires at least one #[stream] StreamId field; add #[stream] to your StreamId member
+error: EventCore: #[derive(Command)] requires at least one #[stream] field; mark a field implementing StreamIdentity
  --> tests/ui/missing_stream_attribute.rs:6:8
   |
 6 | struct MissingStreamAttribute {

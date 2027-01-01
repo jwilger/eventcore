@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use chrono::NaiveDate;
 use eventcore::{
-    FailureContext, FailureStrategy, ProjectionConfig, ProjectionError, Projector, StreamId,
-    StreamPosition, run_projection,
+    FailureContext, FailureStrategy, ProjectionConfig, ProjectionError, Projector, RetryCount,
+    StreamId, StreamPosition, run_projection,
 };
 use eventcore_memory::InMemoryEventStore;
 
@@ -101,11 +101,13 @@ impl Projector for CatalogProjector {
     }
 
     fn on_error(&mut self, ctx: FailureContext<'_, Self::Error>) -> FailureStrategy {
-        // The runner does not report this error to anyone else (see "When
-        // `apply` fails"), so a real projector logs it here.
+        // Record individual retries or skips here. The runner reports fatal
+        // failures and exhausted retries to its caller.
         match ctx.error {
             // An outage passes: try the same event again, a few times.
-            CatalogError::Unavailable if ctx.retry_count.into_inner() < 3 => FailureStrategy::Retry,
+            CatalogError::Unavailable if ctx.retry_count < RetryCount::new(3) => {
+                FailureStrategy::Retry
+            }
             CatalogError::Unavailable => FailureStrategy::Fatal,
             // A bad event stays bad: the choice is to stop or to move past it.
             CatalogError::Untitled(_) => self.on_untitled,
@@ -278,7 +280,7 @@ async fn a_second_runner_with_the_same_name_is_refused() {
     let leader = tokio::spawn({
         let store = Arc::clone(&store);
         let projector = catalog_projector(&Catalog::default(), FailureStrategy::Fatal);
-        async move { run_projection(projector, &*store, ProjectionConfig::default().continuous()).await }
+        async move { run_projection(projector, &store, ProjectionConfig::default().continuous()).await }
     });
 
     tokio::task::yield_now().await; // let it start and take the lock
@@ -286,13 +288,16 @@ async fn a_second_runner_with_the_same_name_is_refused() {
     // When a second projector with the same name starts
     let result = run_projection(
         catalog_projector(&Catalog::default(), FailureStrategy::Fatal),
-        &*store,
+        &store,
         ProjectionConfig::default(),
     )
     .await;
 
-    // Then it returns at once with a leadership error and applies nothing
-    assert!(matches!(result, Err(ProjectionError::LeadershipError(_))));
+    // Then it reports contention at once and applies nothing
+    assert!(matches!(
+        result,
+        Err(ProjectionError::LeadershipBusy { .. })
+    ));
 
     // And the only way to stop the continuous runner is to drop its future
     leader.abort();

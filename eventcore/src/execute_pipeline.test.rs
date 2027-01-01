@@ -95,6 +95,25 @@ fn pipeline_yields_read_stream_then_append_then_success() {
 }
 
 #[test]
+fn final_permitted_retry_reports_success_even_at_the_counter_limit() {
+    for (attempt, expected) in [(u32::MAX, u32::MAX), (u32::MAX - 2, u32::MAX - 1)] {
+        let command = SuccessCommand {
+            stream_id: test_stream_id(),
+        };
+        let mut pipeline = ExecutePipeline::new(command, RetryPolicy::new().max_retries(attempt));
+        pipeline.attempt = attempt;
+        let _read = pipeline.step();
+        let _append = resume_empty_stream(&mut pipeline);
+        let step = pipeline.resume(StoreEffectResult::EventsAppended(Ok(
+            eventcore_types::EventStreamSlice,
+        )));
+        assert!(
+            matches!(step, PipelineStep::Done(PipelineOutcome::Success(response)) if response.attempts() == expected)
+        );
+    }
+}
+
+#[test]
 fn pipeline_retries_on_version_conflict() {
     let stream_id = test_stream_id();
     let command = SuccessCommand {
@@ -135,6 +154,41 @@ fn pipeline_retries_on_version_conflict() {
         step,
         PipelineStep::Done(PipelineOutcome::Success(_))
     ));
+}
+
+#[test]
+fn errors_without_a_terminal_event_record_attempts_and_outcome_on_the_span() {
+    use tracing_mock::{expect, subscriber};
+
+    for (error, expected) in [
+        (CommandError::from("not allowed"), "refused"),
+        (
+            CommandError::ValidationError("invalid".into()),
+            "validation_error",
+        ),
+        (
+            CommandError::EventStoreError(EventStoreError::UndeclaredStream {
+                stream_id: test_stream_id(),
+            }),
+            "store_error",
+        ),
+        (CommandError::ConcurrencyError(0), "concurrency_error"),
+    ] {
+        let span = expect::span().named("execute");
+        let (subscriber, handle) = subscriber::mock()
+            .record(&span, expect::field("attempts").with_value(&1_u64))
+            .record(&span, expect::field("outcome").with_value(&expected))
+            .only()
+            .run_with_handle();
+        tracing::subscriber::with_default(subscriber, || {
+            let command = SuccessCommand {
+                stream_id: test_stream_id(),
+            };
+            let pipeline = ExecutePipeline::new(command, RetryPolicy::default());
+            assert!(pipeline.finish(PipelineOutcome::Error(error)).is_err());
+        });
+        handle.assert_finished();
+    }
 }
 
 #[test]

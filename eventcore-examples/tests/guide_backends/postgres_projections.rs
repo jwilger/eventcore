@@ -7,7 +7,6 @@ use std::convert::Infallible;
 use std::error::Error;
 use std::time::Duration;
 
-use eventcore::postgres::PostgresEventStore;
 use eventcore::postgres::projections::{
     AfterCommit, DeliveryPosition, DeliverySourceId, EventTypeName, Postgres,
     PostgresProjectionConfig, PostgresProjectionReset, PostgresProjectionSource,
@@ -18,9 +17,8 @@ use eventcore::postgres::projections::{
     reset_and_replay_transactional_projection, reset_transactional_projection,
     run_transactional_projection,
 };
-use eventcore::{Event, RetryPolicy, StreamId, execute};
-use eventcore_types::StreamPrefix;
-use sqlx::PgPool;
+use eventcore::postgres::{PgPool, PostgresEventStore};
+use eventcore::{Event, RetryPolicy, StreamId, StreamPrefix, execute};
 use sqlx::postgres::PgPoolOptions;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -290,7 +288,7 @@ async fn project_the_catalog(database_url: String) -> Result<(), Box<dyn Error>>
     let announced = tokio::time::timeout(Duration::from_secs(10), announcements.recv()).await?;
     assert_eq!(announced, Some(copy_stream("8")));
 
-    // Then: cancelling the token ends the run between polls
+    // Then: shutdown keeps the committed effect without requiring another poll
     // ANCHOR: shutdown
     shutdown.cancel();
     let outcome = runner.await??;
@@ -359,10 +357,13 @@ async fn project_the_catalog(database_url: String) -> Result<(), Box<dyn Error>>
         PostgresProjectionConfig::new(every_stream.clone()),
     )
     .await;
-    assert!(matches!(
-        run,
-        Err(TransactionalProjectionError::SelectionIdentityMismatch { .. })
-    ));
+    assert!(
+        matches!(
+            run,
+            Err(TransactionalProjectionError::SelectionIdentityMismatch { .. })
+        ),
+        "unexpected run result: {run:?}"
+    );
     let replay = reset_and_replay_transactional_projection(
         catalog_projector(&desks)?,
         &mut EmptyCatalog,
@@ -371,12 +372,15 @@ async fn project_the_catalog(database_url: String) -> Result<(), Box<dyn Error>>
         PostgresProjectionConfig::new(every_stream.clone()),
     )
     .await;
-    assert!(matches!(
-        replay,
-        Err(ProjectionResetAndReplayError::Reset(
-            ProjectionResetError::SelectionIdentityMismatch { .. }
-        ))
-    ));
+    assert!(
+        matches!(
+            replay,
+            Err(ProjectionResetAndReplayError::Reset(
+                ProjectionResetError::SelectionIdentityMismatch { .. }
+            ))
+        ),
+        "unexpected replay result: {replay:?}"
+    );
     assert_eq!(
         due_date(&read_models, "7").await?.as_deref(),
         Some("2026-03-23")

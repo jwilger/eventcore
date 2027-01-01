@@ -17,11 +17,12 @@ has four variants, and they sort failures by who has to act next.
 | `BusinessRuleViolation` | Your `handle` | No | The command was refused. Tell the user why. |
 | `ConcurrencyError` | The executor | Yes, until the policy ran out | Others kept changing the same streams. Nothing was written. Try later or report busy. |
 | `EventStoreError` | The store, or the executor while building the write | No | Infrastructure failed or the code has a defect. Log it and do not show it to the user. |
-| `ValidationError` | Your code, and two default methods | No | A command or snapshot was malformed. |
+| `ValidationError` | The executor, your code or the default snapshot serializer | No | The command exceeded the stream limit, was malformed or could not serialize its state. |
 
-In every case where `execute` returns an error and the append did not run,
-nothing was written. The one ambiguous case is a store failure during the
-append itself, discussed under [`EventStoreError`](#eventstoreerror).
+`execute` never retries an error just because `handle` returned it. It can
+retry a **version conflict** while checking that decision, though. A store
+failure during an append that carries events can leave the outcome unknown,
+as discussed under [`EventStoreError`](#eventstoreerror).
 
 ## `BusinessRuleViolation`
 
@@ -61,24 +62,33 @@ A string error is the short form. `CommandError` implements `From<String>` and
 `From<&str>`, so `require!(condition, "message")`, the formatting form
 `require!(condition, "have {}, need {}", have, need)`, and
 `Err("message".into())` all produce a `BusinessRuleViolation` that carries
-only text. `JoinLibrary` refuses a blank name this way:
+only text. `require!` formats a string literal like `format!`, including
+inline captures (`"have {have}"`) and named arguments (`"need {n}", n = need`).
+When upgrading from 3.1.0, double any literal braces (`{{` and `}}`) even
+in messages with no trailing arguments. A variable holding a `String` or
+`&str` is passed through unchanged. Formatting runs only on refusal.
+
+`JoinLibrary` refuses a blank name this way:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_concepts/errors.rs:string_error}}
 ```
 
-Use a typed error for any rule a caller might treat differently from another:
-to choose an HTTP status, to translate a message, to offer a specific next
-step. Keep strings for rules that can only ever be shown or logged. Matching
-on message text is fragile, and the type that wraps the string is an
-implementation detail.
+To borrow that text without formatting the error, downcast the boxed source
+to `eventcore::BusinessRuleMessage` and call `as_str()`. Keep strings for
+rules whose messages you only show or log. If a caller needs to choose an
+HTTP status, translate the message or offer a specific next step, use a
+typed domain error rather than matching on text.
 
-A refusal is returned as soon as `handle` produces it, without a version
-check, a known defect ([#72]). It reflects the history as the command read it,
-which may be a moment old and, for a rule that spans streams, may be a
-combination that never existed.
+If the command read just one stream, `execute` returns the refusal without
+checking the version again. After reading more than one distinct stream,
+`execute` checks every expected version with an empty append. This applies
+to **any** error from `handle`. If the check succeeds, the original error
+reaches the caller with its type intact. A version conflict triggers the
+usual retry or `ConcurrencyError` if retries have run out. Any other store
+error reaches the caller as `EventStoreError` instead of the refusal.
 [What `handle` can rely on](command-execution.md#what-handle-can-rely-on)
-explains the consequence.
+shows why the check matters.
 
 ## `ConcurrencyError`
 
@@ -92,20 +102,19 @@ Nothing was written. The command is safe to execute again, and whether to do
 so is a policy decision for the caller: an interactive request usually reports
 that the system is busy, and a background job usually waits and repeats.
 
-On PostgreSQL this error can hide a failure that is not a conflict, a known
-defect ([#105]): the backend reports every unique-constraint violation and
-every `RAISE EXCEPTION`, such as one from an index or trigger of your own on
-`eventcore_events`, as a version conflict, which `execute` retries until the
-policy runs out. The backend's `postgres.version_conflict` warning carries the
-database error in that case.
+On PostgreSQL a unique index or trigger of your own can reject a write
+without a concurrent writer. That is a `StoreFailure`, not a reason to
+retry. Only a verified version mismatch counts as a conflict.
+Neither a missing privilege (`42501`) nor an [append-only trigger](../how-to/postgres.md#failure-modes)
+refusal (`P0002`) is a version conflict.
 
 ## `EventStoreError`
 
 This variant wraps the backend-level error type,
-[`eventcore_types::EventStoreError`](https://docs.rs/eventcore-types/latest/eventcore_types/enum.EventStoreError.html).
+[`eventcore::EventStoreError`](../reference/errors.md#eventstoreerror).
 `execute` does not retry any of its causes. Through `execute` you can meet:
 
-- `StoreFailure { operation }`: the store could not complete a read, an
+- `StoreFailure { operation, .. }`: the store could not complete a read, an
   append, or a snapshot load or save. This is the only cause that may be
   transient.
 - `DeserializationFailed`: an event in a stream the command read could not be
@@ -122,42 +131,48 @@ The last three are defects in the application and need a code change.
 here: the executor turns version conflicts into retries and finally into
 `ConcurrencyError`.
 
-`StoreFailure` names the operation and drops the underlying error, a known
-defect ([#95]). A disk that is full, a refused connection and a permission
-error all arrive as the same value, so the caller cannot choose between
-retrying and giving up, and the error you log says only `append_events
-operation failed`. The PostgreSQL and SQLite backends log the database error
-through `tracing` at the point of failure, and the file store records the I/O
-error nowhere. Collect the backends' `tracing` output and correlate by time;
-[Observe execution](../how-to/observability.md) shows the setup.
+A full disk and a missing database grant can both display as `append_events
+operation failed`. To find out why, follow `std::error::Error::source` from
+`CommandError::EventStoreError` to the `EventStoreError`, then from
+`StoreFailure` to the backend error if there is one. The shipped backends
+preserve that cause for
+[private diagnostics](../how-to/observability.md#diagnose-a-store-failure).
+EventCore does not classify the failure as temporary or permanent, and
+`execute` does not retry it.
 
-One `StoreFailure` is a lost race in disguise. When two connections write to
-one SQLite file, the writer that loses SQLite's lock race gets `StoreFailure`
-where a version conflict would be accurate, so `execute` does not retry it, a
-known defect ([#88]). Write to a SQLite file through one store value, or retry
-`StoreFailure` on append in your own code if your commands are idempotent.
+On [SQLite](../how-to/sqlite.md#how-writers-share-a-file), waiting too long
+for the write lock is a `StoreFailure`. Getting the lock and finding that
+another connection advanced a stream is a `VersionConflict`. Retry a store
+failure yourself only when the cause indicates a temporary problem and the
+command is safe to repeat. A missing table or grant needs repair.
 
-`EventStoreError` is not re-exported by the `eventcore` crate ([#64]). With
-`eventcore` alone you can match `CommandError::EventStoreError(_)` and print
-or log the value; to match on the inner variants, add `eventcore-types` as a
-dependency. Most applications do not need to, because the useful response to
-all of them is to log the error with its message and return a generic failure.
+Import `CommandError`, `EventStoreError` and `Operation` from `eventcore`
+to match the inner variant and the step that failed. For example,
+`Operation::ReadStream` identifies a stream read, while
+`Operation::CommitTransaction` identifies the commit. Keep those details
+in your logs and return a generic failure to the user.
 
-A `StoreFailure` during the append leaves the outcome unknown when the failure
-hit the commit itself, because the store may have committed before the
-connection was lost. If you retry the command in that situation, it may be
-applied a second time. An [idempotent](concurrency.md#idempotency) command
-makes that retry safe.
+A `StoreFailure` while committing events can leave the outcome unknown,
+because the store may have committed before the connection was lost. If you
+retry the command in that situation, it may be applied a second time. An
+[idempotent](concurrency.md#idempotency) command makes that retry safe.
 
 ## `ValidationError`
 
-`ValidationError(String)` is for input that is malformed rather than refused.
-EventCore itself produces it in one situation: a command returns a snapshot ID
-from `command_state_snapshot_id` without overriding the methods that serialize
-and deserialize its state, whose default implementations return this error.
-Beyond that the variant is yours. The snapshot methods should return it when
-stored state cannot be read (see [Command-state snapshots](snapshots.md)), and
-`handle` may return it for a command that should never have been constructed.
+`execute` returns `ValidationError(String)` if an attempt exceeds the
+[distinct stream limit](streams.md#discovering-streams-at-run-time). The
+message names the limit and the first excess stream. No decision is made on
+partial state: `handle` does not run, nothing is written and there is no
+retry. Check the declarations and resolver before raising `max_streams`.
+
+`handle` may also return this error for a malformed command that should never
+have been constructed.
+
+Both default snapshot conversion methods return `ValidationError`, but only
+an error from `serialize_command_state_snapshot` reaches the caller. If
+`deserialize_command_state_snapshot` returns this or any other error for
+saved state or a replay checkpoint, `execute` warns and
+[replays from scratch](snapshots.md#when-a-snapshot-cannot-be-decoded).
 
 Prefer to make invalid commands unrepresentable instead. A `StreamId` cannot
 be built from an empty string, and `AcquireCopies::new` in
@@ -168,29 +183,41 @@ error type that describes the input, and keeps `handle` about business rules.
 ## `ProjectionError`
 
 `run_projection` returns
-[`ProjectionError`](https://docs.rs/eventcore/latest/eventcore/enum.ProjectionError.html),
-which has two variants, each carrying a message.
+[`ProjectionError`](../reference/errors.md#projectionerror). Three variants
+concern [leadership](projections.md#leadership):
 
-`LeadershipError` means leadership was not acquired, and nothing was read or
-applied. Usually another runner holds the lock for this projector's name,
-which is the normal result for a standby instance. A failed lock request, such
-as a database error, is reported as the same variant, a known defect ([#94]),
-so do not treat it as proof that a leader exists. See
-[Leadership](projections.md#leadership).
+- `LeadershipBusy { projector }` means another holder has the named lock.
+  This is the normal result for a standby. Try again later.
+- `CoordinationFailed(source)` means acquisition failed for a reason the
+  coordinator did not identify as contention. As with `LeadershipBusy`,
+  the runner has not read or applied any events.
+- `LeadershipLost(source)` means a leadership check failed during the run.
+  The runner stops. Work already done may be repeated on restart.
 
-`Failed` covers everything that ends a run: the projector answered `Fatal`,
-retries of an event ran out, the checkpoint could not be loaded, or reads
-failed too many times in a row. The message tells these apart for a human.
-When `apply` was the cause, the projector's own error value is not included, a
-known defect ([#59]), so log it in `on_error`, which receives it. After a `Failed` caused
-by an event, the checkpoint is still before that event, and restarting the
-projector without a fix fails again at the same place.
-[When `apply` fails](projections.md#when-apply-fails) describes the options.
+The last two preserve the coordinator error through `std::error::Error::source`.
+Report it rather than treating an outage as a reason to stand by.
 
-[#59]: https://github.com/jwilger/eventcore/issues/59
-[#64]: https://github.com/jwilger/eventcore/issues/64
-[#72]: https://github.com/jwilger/eventcore/issues/72
-[#88]: https://github.com/jwilger/eventcore/issues/88
-[#94]: https://github.com/jwilger/eventcore/issues/94
-[#95]: https://github.com/jwilger/eventcore/issues/95
-[#105]: https://github.com/jwilger/eventcore/issues/105
+A failure to *release* leadership is different. `run_projection` awaits
+release and [logs a warning](../how-to/observability.md#projections) on
+error, but returns the original success or failure.
+
+`Failed` covers failures while processing the projection. The message tells
+a human which operation failed:
+
+- A [decode failure](projections.md#when-an-event-cannot-be-decoded) stops the
+  run by default, before `apply`. The message identifies the projector, row
+  position, stream and stored type and includes the decoder diagnostic.
+- If [`apply` fails](projections.md#when-apply-fails) and the projector answers
+  `Fatal` or runs out of retries, the runner logs at error level. Both the log
+  and the message include the projector name, position and `Debug` output of
+  the last error. Treat these diagnostics as application data, not text to
+  show a client.
+- A failed checkpoint load ends the run immediately. A page read or a
+  checkpoint save has its own retries while leadership holds. If a
+  save failed after the read model changed, a restart can repeat the update.
+  See [Checkpoints](projections.md#checkpoints-and-the-delivery-guarantee).
+
+A terminal decode or `apply` failure does not checkpoint that row. Fix the
+cause before restarting. During a [rebuild](projections.md#rebuilding-a-read-model)
+with `from_beginning()`, failure before the first save leaves the **old**
+checkpoint intact. A default restart could skip the failed row.

@@ -4,33 +4,30 @@
 //! [`InMemoryEventStore`] implements the four storage traits of
 //! `eventcore-types` ([`EventStore`], [`EventReader`], [`CheckpointStore`] and
 //! [`ProjectorCoordinator`]), so commands and projectors written for a durable
-//! backend run on it unchanged. It needs no setup and no external service. The
-//! `eventcore` crate does not re-export it: add `eventcore-memory` to your
-//! `[dev-dependencies]`, or to `[dependencies]` for an example or prototype.
+//! backend run on it unchanged. It needs no setup and no external service.
+//! Enable `eventcore`'s `memory` feature to import
+//! `eventcore::memory::InMemoryEventStore`. You can also depend on
+//! `eventcore-memory` directly, for example in `[dev-dependencies]` for tests.
+//! The direct dependency is required on 3.1.0.
 //!
 //! # What it guarantees
 //!
 //! Events, projector checkpoints and command-state snapshots live in one map
-//! behind one mutex and are gone when the store value is dropped. Nothing is
+//! behind one mutex. Open streams can outlive the store. Nothing is
 //! written to disk and nothing is shared with another process. Within one store
 //! value an append is atomic and version-checked, exactly as the [`EventStore`]
-//! contract requires, and every operation takes the same mutex, so nothing runs
-//! in parallel.
+//! contract requires. Command reads take the mutex briefly per event and
+//! decode after releasing it.
 //!
 //! Projector leadership is scoped to the store value: a second
 //! [`try_acquire`](ProjectorCoordinator::try_acquire) for the same name fails
 //! while the first guard is alive, and a different store value knows nothing of
 //! it.
 //!
-//! Do not use it where events must survive a restart, and do not treat a test
-//! suite that passes on it as proof that your events survive storage. Two
-//! behaviors differ from the durable backends and are tracked defects:
-//!
-//! - [`read_stream`](EventStore::read_stream) returns clones of the typed values
-//!   it was given and never deserializes them, so a serde mistake in an event
-//!   type goes unnoticed ([#101](https://github.com/jwilger/eventcore/issues/101)).
-//! - It builds the whole stream in memory before `read_stream` returns
-//!   ([#107](https://github.com/jwilger/eventcore/issues/107)).
+//! Do not use it where events must survive a restart. Unlike 3.1.0, command
+//! reads now deserialize the same JSON as projections. Tests may expose
+//! fields omitted during serialization or accept a different Rust type with
+//! a compatible shape. Use explicit discriminants for incompatible meanings.
 //!
 //! Run the tests that matter against the backend you deploy as well.
 //!
@@ -118,13 +115,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use eventcore_types::{
-    CheckpointStore, CommandStateSnapshot, CommandStateSnapshotId, Event, EventFilter, EventPage,
-    EventReader, EventStore, EventStoreError, EventStream, EventStreamSlice, Operation,
-    ProjectorCoordinator, StreamId, StreamPosition, StreamVersion, StreamWriteEntry, StreamWrites,
+    CheckpointStore, CommandStateSnapshot, CommandStateSnapshotId, Event, EventDecodeError,
+    EventFilter, EventPage, EventRead, EventReader, EventStore, EventStoreError, EventStream,
+    EventStreamSlice, Operation, ProjectorCoordinator, StreamId, StreamPosition, StreamVersion,
+    StreamWrites,
 };
+use serde_json::value::RawValue;
 use uuid::Uuid;
-
-type StreamData = (Vec<Box<dyn std::any::Any + Send>>, StreamVersion);
 
 /// Entry in the global event log with indexed stream_id for efficient filtering.
 ///
@@ -142,12 +139,12 @@ struct GlobalLogEntry {
     /// Event type name, stored at write time for efficient type filtering
     event_type: String,
     /// Event data as serialized JSON (serialized once at append time)
-    event_data: String,
+    event_data: Arc<RawValue>,
 }
 
 /// Internal storage combining per-stream data with global event ordering.
 struct StoreData {
-    streams: HashMap<StreamId, StreamData>,
+    streams: HashMap<StreamId, Vec<Arc<RawValue>>>,
     /// Global log with indexed stream_id for efficient EventReader queries
     global_log: Vec<GlobalLogEntry>,
     /// Checkpoint storage for projection progress tracking
@@ -161,10 +158,9 @@ struct StoreData {
 /// Event store, event reader, checkpoint store and projector coordinator in one
 /// value, held entirely in memory.
 ///
-/// A store starts empty, and everything in it is lost when it is dropped. It is
-/// not `Clone`; share one store between tasks by reference or in an
-/// [`Arc`]. All state sits behind a single mutex, so
-/// operations from several tasks are safe and run one at a time.
+/// A store starts empty. Open reads retain the in-memory indexes until they
+/// are dropped. The store is not `Clone`; share it by reference or in an
+/// [`Arc`]. A mutex serializes changes and protects the event indexes.
 ///
 /// Each trait implementation below documents how this store behaves where the
 /// trait leaves room. The [crate documentation](crate) says when to choose this
@@ -189,7 +185,7 @@ struct StoreData {
 /// # }
 /// ```
 pub struct InMemoryEventStore {
-    data: std::sync::Mutex<StoreData>,
+    data: Arc<std::sync::Mutex<StoreData>>,
 }
 
 impl InMemoryEventStore {
@@ -197,13 +193,13 @@ impl InMemoryEventStore {
     /// projector leaders.
     pub fn new() -> Self {
         Self {
-            data: std::sync::Mutex::new(StoreData {
+            data: Arc::new(std::sync::Mutex::new(StoreData {
                 streams: HashMap::new(),
                 global_log: Vec::new(),
                 checkpoints: HashMap::new(),
                 command_state_snapshots: HashMap::new(),
                 locks: Arc::new(RwLock::new(HashMap::new())),
-            }),
+            })),
         }
     }
 }
@@ -214,7 +210,7 @@ impl Default for InMemoryEventStore {
     }
 }
 
-/// Stores each stream as a list of the typed event values it was given.
+/// Shares one serialized payload between the per-stream and global indexes.
 ///
 /// Every method returns [`EventStoreError::StoreFailure`] if the store's mutex
 /// is poisoned, which happens only after a thread panicked while using the
@@ -222,52 +218,15 @@ impl Default for InMemoryEventStore {
 impl EventStore for InMemoryEventStore {
     /// Returns the events of one stream, oldest first.
     ///
-    /// A stream that was never written yields no events. The events are clones of
-    /// the values passed to [`append_events`](EventStore::append_events), not
-    /// deserialized copies ([#101](https://github.com/jwilger/eventcore/issues/101)), and the whole stream is cloned
-    /// before this method returns ([#107](https://github.com/jwilger/eventcore/issues/107)).
-    ///
-    /// An event appended as a type other than `E` is yielded as an
-    /// [`EventStoreError::DeserializationFailed`] item; the read itself still
-    /// returns `Ok`. The JSON backends instead return such an event as `E`
-    /// whenever its stored JSON fits ([#62](https://github.com/jwilger/eventcore/issues/62)).
+    /// Captures the current length and decodes one JSON payload as `E` per
+    /// poll, regardless of its routing name. A missing stream yields nothing;
+    /// an incompatible payload yields [`EventStoreError::DeserializationFailed`].
     async fn read_stream<E: Event>(
         &self,
         stream_id: StreamId,
     ) -> Result<EventStream<E>, EventStoreError> {
-        // The in-memory store keeps events behind a lock as type-erased
-        // `Box<dyn Any>`. Producing an owned `E` per item requires a downcast
-        // and clone (expected — see #363), so we materialize the per-event
-        // results while holding the lock, then release it and yield the items
-        // one at a time. The stream is still consumed incrementally by the
-        // executor; only this local, in-process backend buffers the owned
-        // clones (which already existed in memory).
-        let items: Vec<Result<E, EventStoreError>> = {
-            let data = self
-                .data
-                .lock()
-                .map_err(|_| EventStoreError::StoreFailure {
-                    operation: Operation::ReadStream,
-                })?;
-            match data.streams.get(&stream_id) {
-                None => Vec::new(),
-                Some((boxed_events, _version)) => boxed_events
-                    .iter()
-                    .map(|boxed| match boxed.downcast_ref::<E>() {
-                        Some(event) => Ok(event.clone()),
-                        None => Err(EventStoreError::DeserializationFailed {
-                            stream_id: stream_id.clone(),
-                            detail: format!(
-                                "event could not be downcast to {}",
-                                std::any::type_name::<E>()
-                            ),
-                        }),
-                    })
-                    .collect(),
-            }
-        };
-
-        Ok(EventStream::new(futures::stream::iter(items)))
+        self.read_stream_after(stream_id, StreamVersion::new(0))
+            .await
     }
 
     /// Returns the events of one stream after the first `exclusive_version`
@@ -280,33 +239,37 @@ impl EventStore for InMemoryEventStore {
         stream_id: StreamId,
         exclusive_version: StreamVersion,
     ) -> Result<EventStream<E>, EventStoreError> {
-        let count: usize = exclusive_version.into();
-        let items: Vec<Result<E, EventStoreError>> = {
-            let data = self
-                .data
+        let data = Arc::clone(&self.data);
+        let failed =
+            || EventStoreError::store_failure(Operation::ReadStream, "store mutex poisoned");
+        let start: usize = exclusive_version.into();
+        let end = data
+            .lock()
+            .map_err(|_| failed())?
+            .streams
+            .get(&stream_id)
+            .map_or(0, Vec::len);
+        let items = (start..end).map(move |offset| {
+            let payload = data
                 .lock()
-                .map_err(|_| EventStoreError::StoreFailure {
-                    operation: Operation::ReadStream,
+                .map_err(|_| failed())?
+                .streams
+                .get(&stream_id)
+                .and_then(|events| events.get(offset))
+                .cloned()
+                .ok_or_else(|| {
+                    EventStoreError::store_failure(
+                        Operation::ReadStream,
+                        "event missing from stream index",
+                    )
                 })?;
-            match data.streams.get(&stream_id) {
-                None => Vec::new(),
-                Some((boxed_events, _version)) => boxed_events
-                    .iter()
-                    .skip(count)
-                    .map(|boxed| match boxed.downcast_ref::<E>() {
-                        Some(event) => Ok(event.clone()),
-                        None => Err(EventStoreError::DeserializationFailed {
-                            stream_id: stream_id.clone(),
-                            detail: format!(
-                                "event could not be downcast to {}",
-                                std::any::type_name::<E>()
-                            ),
-                        }),
-                    })
-                    .collect(),
-            }
-        };
-
+            serde_json::from_str(payload.get()).map_err(|error| {
+                EventStoreError::DeserializationFailed {
+                    stream_id: stream_id.clone(),
+                    detail: error.to_string(),
+                }
+            })
+        });
         Ok(EventStream::new(futures::stream::iter(items)))
     }
 
@@ -318,9 +281,8 @@ impl EventStore for InMemoryEventStore {
     /// check and the write happen under one lock, so no other append can come
     /// between them.
     ///
-    /// The check also runs when `writes` contains no events. The SQLite,
-    /// PostgreSQL and file backends skip it in that case ([#58](https://github.com/jwilger/eventcore/issues/58)), so a
-    /// command that emits nothing can be retried here and succeed there.
+    /// The check also runs when `writes` contains no events, as on the
+    /// durable backends.
     ///
     /// Each event receives a UUIDv7 as its position in the global order that
     /// [`read_events`](EventReader::read_events) follows.
@@ -334,21 +296,28 @@ impl EventStore for InMemoryEventStore {
         &self,
         writes: StreamWrites,
     ) -> Result<EventStreamSlice, EventStoreError> {
-        let mut data = self
-            .data
-            .lock()
-            .map_err(|_| EventStoreError::StoreFailure {
-                operation: Operation::AppendEvents,
-            })?;
+        // Discard caller-owned Rust values before locking: their Drop can run
+        // arbitrary code. The serialized payload is authoritative.
         let expected_versions = writes.expected_versions().clone();
+        let entries: Vec<_> = writes
+            .into_entries()
+            .into_iter()
+            .map(|entry| {
+                (
+                    entry.stream_id,
+                    entry.event_type,
+                    Arc::<RawValue>::from(entry.event_data),
+                )
+            })
+            .collect();
+        let mut data = self.data.lock().map_err(|_| {
+            EventStoreError::store_failure(Operation::AppendEvents, "store mutex poisoned")
+        })?;
 
         // Check all version constraints before writing any events
         for (stream_id, expected_version) in &expected_versions {
-            let current_version = data
-                .streams
-                .get(stream_id)
-                .map(|(_events, version)| *version)
-                .unwrap_or_else(|| StreamVersion::new(0));
+            let current_version =
+                StreamVersion::new(data.streams.get(stream_id).map_or(0, Vec::len));
 
             if current_version != *expected_version {
                 return Err(EventStoreError::VersionConflict {
@@ -360,14 +329,7 @@ impl EventStore for InMemoryEventStore {
         }
 
         // All versions match - proceed with writes
-        for entry in writes.into_entries() {
-            let StreamWriteEntry {
-                stream_id,
-                event,
-                event_type,
-                event_data,
-            } = entry;
-
+        for (stream_id, event_type, event_data) in entries {
             // Generate UUID7 for this event (monotonic, timestamp-ordered)
             let event_id = Uuid::now_v7();
 
@@ -377,15 +339,9 @@ impl EventStore for InMemoryEventStore {
                 event_id,
                 stream_id: stream_id.as_ref().to_string(),
                 event_type: event_type.to_string(),
-                event_data: event_data.get().to_owned(),
+                event_data: Arc::clone(&event_data),
             });
-
-            let (events, version) = data
-                .streams
-                .entry(stream_id)
-                .or_insert_with(|| (Vec::new(), StreamVersion::new(0)));
-            events.push(event);
-            *version = version.increment();
+            data.streams.entry(stream_id).or_default().push(event_data);
         }
 
         Ok(EventStreamSlice)
@@ -397,12 +353,12 @@ impl EventStore for InMemoryEventStore {
         &self,
         snapshot_id: CommandStateSnapshotId,
     ) -> Result<Option<CommandStateSnapshot>, EventStoreError> {
-        let data = self
-            .data
-            .lock()
-            .map_err(|_| EventStoreError::StoreFailure {
-                operation: Operation::ReadStream,
-            })?;
+        let data = self.data.lock().map_err(|_| {
+            EventStoreError::store_failure(
+                Operation::LoadCommandStateSnapshot,
+                "store mutex poisoned",
+            )
+        })?;
         Ok(data.command_state_snapshots.get(&snapshot_id).cloned())
     }
 
@@ -418,12 +374,12 @@ impl EventStore for InMemoryEventStore {
         snapshot_id: CommandStateSnapshotId,
         snapshot: CommandStateSnapshot,
     ) -> Result<(), EventStoreError> {
-        let mut data = self
-            .data
-            .lock()
-            .map_err(|_| EventStoreError::StoreFailure {
-                operation: Operation::AppendEvents,
-            })?;
+        let mut data = self.data.lock().map_err(|_| {
+            EventStoreError::store_failure(
+                Operation::SaveCommandStateSnapshot,
+                "store mutex poisoned",
+            )
+        })?;
         match data.command_state_snapshots.get(&snapshot_id) {
             Some(current) if !snapshot.covers(current) => {}
             _ => {
@@ -448,32 +404,39 @@ impl EventReader for InMemoryEventStore {
     ///
     /// Events are selected by stream prefix (a plain, case-sensitive string
     /// prefix), by stream pattern, and by event type name: the one set on the
-    /// filter, or `E::event_type_name()` when the filter sets none. The page
-    /// limit counts selected events. A selected event whose stored JSON does
-    /// not deserialize as `E` is then dropped without an error
-    /// ([#66](https://github.com/jwilger/eventcore/issues/66)), so a page can hold fewer events than the limit while
-    /// more remain.
+    /// filter, or the current and previous names of `E` by default. The page
+    /// limit counts selected events.
     ///
     /// # Errors
     ///
     /// Returns [`EventStoreError::StoreFailure`] if the store's mutex is
-    /// poisoned.
+    /// poisoned or [`EventStoreError::DeserializationFailed`] if a selected
+    /// event does not decode as `E`.
     async fn read_events<E: Event>(
         &self,
         filter: EventFilter,
         page: EventPage,
     ) -> Result<Vec<(E, StreamPosition)>, Self::Error> {
-        let data = self
-            .data
-            .lock()
-            .map_err(|_| EventStoreError::StoreFailure {
-                operation: Operation::ReadStream,
-            })?;
+        self.read_event_results(filter, page)
+            .await?
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .map_err(Into::into)
+    }
+
+    async fn read_event_results<E: Event>(
+        &self,
+        filter: EventFilter,
+        page: EventPage,
+    ) -> Result<Vec<EventRead<E>>, Self::Error> {
+        let data = self.data.lock().map_err(|_| {
+            EventStoreError::store_failure(Operation::ReadEvents, "store mutex poisoned")
+        })?;
 
         let after_event_id = page.after_position().map(|p| p.into_inner());
 
-        let events: Vec<(E, StreamPosition)> = data
-            .global_log
+        let names = filter.event_type_names::<E>();
+        data.global_log
             .iter()
             .filter(|entry| {
                 // Filter by event_id (UUID7 comparison)
@@ -497,22 +460,17 @@ impl EventReader for InMemoryEventStore {
                     Some(pattern) => pattern.matches(&entry.stream_id),
                 }
             })
-            .filter(|entry| {
-                // Filter by event_type BEFORE take() so non-matching types
-                // don't consume batch slots (fixes issue #372).
-                // Use explicit filter if set, otherwise derive from E::event_type_name().
-                let type_filter = filter.event_type().unwrap_or_else(|| E::event_type_name());
-                entry.event_type == type_filter
-            })
+            .filter(|entry| names.contains(&entry.event_type.as_str()))
             .take(page.limit().into_inner())
-            .filter_map(|entry| {
-                serde_json::from_str::<E>(&entry.event_data)
-                    .ok()
-                    .map(|e| (e, StreamPosition::new(entry.event_id)))
+            .map(|entry| {
+                EventDecodeError::at_position(
+                    StreamPosition::new(entry.event_id),
+                    &entry.stream_id,
+                    &entry.event_type,
+                    serde_json::from_str(entry.event_data.get()),
+                )
             })
-            .collect();
-
-        Ok(events)
+            .collect()
     }
 }
 
@@ -552,6 +510,10 @@ impl CheckpointStore for InMemoryEventStore {
 impl ProjectorCoordinator for InMemoryEventStore {
     type Error = InMemoryCoordinationError;
     type Guard = InMemoryCoordinationGuard;
+
+    fn is_contention(error: &Self::Error) -> bool {
+        InMemoryProjectorCoordinator::is_contention(error)
+    }
 
     /// Takes leadership for `subscription_name` if nobody holds it, without
     /// waiting.
@@ -740,6 +702,13 @@ impl InMemoryProjectorCoordinator {
 impl ProjectorCoordinator for InMemoryProjectorCoordinator {
     type Error = InMemoryCoordinationError;
     type Guard = InMemoryCoordinationGuard;
+
+    fn is_contention(error: &Self::Error) -> bool {
+        matches!(
+            error,
+            InMemoryCoordinationError::LeadershipNotAcquired { .. }
+        )
+    }
 
     /// Takes leadership for `subscription_name` if nobody holds it, without
     /// waiting.

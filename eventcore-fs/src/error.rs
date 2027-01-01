@@ -9,14 +9,15 @@ use std::path::PathBuf;
 /// [`EventStoreError`](eventcore_types::EventStoreError) instead.
 #[derive(Debug, thiserror::Error)]
 pub enum FsEventStoreError {
-    /// A directory or file under the root could not be created, read, written
-    /// or locked.
+    /// A directory or file could not be created, read, written, flushed
+    /// or locked. A failed flush after a resolution rename leaves the
+    /// decision visible; inspect the store before trying again.
     ///
     /// `source` is the operating system's error. Check the path and its
     /// permissions, and free disk space if a write failed.
-    #[error("failed to initialize file event store at {path}: {source}")]
+    #[error("file event store I/O failed at {path}: {source}")]
     InitFailed {
-        /// The path that could not be created or read.
+        /// The affected path, including the staging file for a failed write.
         path: PathBuf,
         /// The underlying filesystem error.
         #[source]
@@ -27,27 +28,46 @@ pub enum FsEventStoreError {
     /// A directory has one writer at a time. Share one
     /// [`FileEventStore`](crate::FileEventStore) through its clones, or wait
     /// for the other process to finish. The lock is released when the last
-    /// clone is dropped or its process exits.
+    /// clone is dropped and queued writes finish, or its process exits.
     #[error("event store at {path} is locked by another process or handle")]
     StoreLocked {
         /// The store root whose lock is held.
         path: PathBuf,
     },
+    /// A branch payload could not be decoded as the requested resolver event
+    /// type. Choose a compatible schema. No resolver has run or decision been
+    /// written by this call. This does not indicate file corruption.
+    #[error(
+        "cannot decode branch event for stream {stream_id} in transaction {transaction_id} as the resolver's event type: {source}"
+    )]
+    BranchDecode {
+        /// Stream whose branch could not be presented.
+        stream_id: eventcore_types::StreamId,
+        /// Transaction containing the incompatible event, possibly after the fork root.
+        transaction_id: crate::TransactionId,
+        /// The underlying deserialization error.
+        #[source]
+        source: serde_json::Error,
+    },
     /// A file the store depends on does not have the expected content.
     ///
     /// Raised when a transaction file, the replica identity or the ingestion
-    /// log does not parse. Restore the named file from git history or a
-    /// backup. A line of `index/ingestion.log` cut short by a crash raises
-    /// this too ([#138](https://github.com/jwilger/eventcore/issues/138)). The files under `index/` can be deleted and are
-    /// rebuilt, but the rebuilt order renumbers every position
-    /// ([#137](https://github.com/jwilger/eventcore/issues/137)), so delete `checkpoints/` with them and let every projector
-    /// rebuild. Deleting `.eventcore/` gives the clone a new replica identity
+    /// log does not parse. A cycle or a repeated transaction or event ID names
+    /// the `events/` directory. Restore the intended files from git or a backup.
+    /// Opening or refreshing repairs a torn final line of `index/ingestion.log` but rejects
+    /// malformed records, repeated event IDs and sequences that do not count
+    /// up from one. Restore a matching log or rebuild the index. If that
+    /// changes a checkpoint's history, the reader rejects it; replay into an
+    /// empty model with a fresh checkpoint.
+    /// Deleting `.eventcore/` gives the clone a new replica identity
     /// and discards its command-state snapshots.
     ///
-    /// `reconcile` also reports it when a branch event does not deserialize
-    /// as the fork resolver's event type ([#84](https://github.com/jwilger/eventcore/issues/84)), and the merge
-    /// methods report it for a poisoned internal lock. In those cases no file
-    /// is damaged and `path` names the file being read or the store root.
+    /// `reconcile` rejects histories with missing parents or rejected files
+    /// before calling the resolver. Inspect `status`, restore the files and
+    /// refresh or reopen. An index is unavailable during a refresh or after a failed
+    /// scan. Merge methods also report this for a poisoned internal lock or
+    /// a resolution event that cannot be serialized. In those cases no file
+    /// is damaged.
     #[error("corrupted file at {path}: {detail}")]
     Corrupted {
         /// The file that could not be parsed.
@@ -55,21 +75,10 @@ pub enum FsEventStoreError {
         /// What went wrong.
         detail: String,
     },
-    /// Two transactions carry the same replica identity although neither
-    /// descends from the other, which a single writer cannot produce.
-    ///
-    /// The store takes this as proof that an identity was duplicated and
-    /// refuses to report on the history: `status`, `detect_forks` and
-    /// `reconcile` return this error from then on. Commands keep running, but
-    /// forks can no longer be detected, and no tool repairs the store.
-    ///
-    /// The causes are a directory copied together with its `.eventcore/`
-    /// directory in a way the fingerprint did not catch, two writers given the
-    /// same identity through
-    /// [`FsConfig::with_replica_id`](crate::FsConfig::with_replica_id), and two
-    /// tracked defects: `reconcile` can write resolutions that collide with
-    /// this clone's other transactions ([#102](https://github.com/jwilger/eventcore/issues/102)), and two git branches
-    /// written in one clone collide when merged ([#103](https://github.com/jwilger/eventcore/issues/103)).
+    /// Legacy error retained for source compatibility. Reopen the store and
+    /// inspect [`StoreStatus::replica_conflicts`](crate::StoreStatus::replica_conflicts)
+    /// instead. Concurrent transactions from one replica are advisory: they
+    /// can come from branches of the same working copy. No files need deletion.
     #[error(
         "replica identity conflict: transactions {first} and {second} both \
          carry replica id {replica_id} but are concurrent (not a single linear writer)"
@@ -88,7 +97,8 @@ pub enum FsEventStoreError {
 #[derive(Debug, thiserror::Error)]
 pub enum FsCheckpointError {
     /// The checkpoint directory or a checkpoint file could not be created,
-    /// read or written. Check the path and its permissions.
+    /// read, written or flushed. Check the path and permissions. A directory
+    /// flush failure can leave the new value visible. Retry the same save.
     #[error("checkpoint io error: {0}")]
     Io(#[from] std::io::Error),
     /// A checkpoint file does not contain a UUID.

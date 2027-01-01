@@ -16,7 +16,7 @@ This directory contains Architecture Decision Records (ADRs) for this project.
 | 008 | Command Executor Retry Logic                            | Accepted           |
 | 009 | Stream Resolver Design                                  | Accepted           |
 | 010 | Free Function API Design                                | Accepted           |
-| 011 | In-Memory Event Store Crate Location                    | Accepted           |
+| 011 | In-Memory Event Store Crate Location                    | Superseded by 022  |
 | 012 | Event Trait for Domain-First Design                     | Accepted           |
 | 013 | EventStore Contract Testing                             | Accepted           |
 | 014 | Queue-Based Stream Discovery                            | Accepted           |
@@ -57,6 +57,7 @@ This directory contains Architecture Decision Records (ADRs) for this project.
 | 050 | Transactional PostgreSQL Projections                    | Accepted           |
 | 051 | Lossless Global Projection Delivery                     | Accepted           |
 | 052 | Scenario Model Checking                                 | Proposed           |
+| 053 | Explicit File-Store Fork Decisions                      | Accepted           |
 
 ## Creating an ADR
 

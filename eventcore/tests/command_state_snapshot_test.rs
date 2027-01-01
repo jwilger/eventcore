@@ -4,7 +4,8 @@ use std::sync::{
 };
 
 use eventcore::{
-    Command, CommandError, CommandLogic, Event, NewEvents, RetryPolicy, StreamId, execute,
+    Command, CommandError, CommandLogic, Event, NewEvents, RetryPolicy, StreamId, StreamResolver,
+    execute,
 };
 use eventcore_memory::InMemoryEventStore;
 use eventcore_types::{CommandStateSnapshotId, EventStore, StreamVersion, StreamWrites};
@@ -118,6 +119,49 @@ async fn execute_reuses_a_durable_command_state_snapshot_after_the_refresh_thres
     );
 }
 
+#[tokio::test]
+async fn an_unaccounted_stream_in_the_cached_versions_cannot_expand_the_read_set() {
+    // Given a cached account fold with an extra stream but no checkpoint for it
+    let store = InMemoryEventStore::new();
+    let account_id = StreamId::try_new("account").unwrap();
+    let command = ObserveAccount {
+        account_id: account_id.clone(),
+        applied_events: Default::default(),
+    };
+    let writes = StreamWrites::new()
+        .register_stream(account_id.clone(), StreamVersion::new(0))
+        .unwrap()
+        .append(AccountEvent::Deposited {
+            account_id: account_id.clone(),
+        })
+        .unwrap();
+    let _ = store.append_events(writes).await.unwrap();
+    let versions = std::collections::HashMap::from([(account_id.clone(), StreamVersion::new(1))]);
+    let checkpoint = eventcore::CommandStateReplayCheckpoint {
+        stream_id: account_id,
+        state: serde_json::Value::Null,
+        stream_versions: versions.clone(),
+    };
+    let mut snapshot = eventcore::CommandStateSnapshot::new(serde_json::Value::Null, versions)
+        .with_replay_checkpoints(vec![checkpoint]);
+    let _ = snapshot.stream_versions.insert(
+        StreamId::try_new("unrelated").unwrap(),
+        StreamVersion::new(1),
+    );
+    store
+        .save_command_state_snapshot(command.command_state_snapshot_id().unwrap(), snapshot)
+        .await
+        .unwrap();
+
+    // When the budget would allow either stream count
+    let _ = execute(&store, command.clone(), RetryPolicy::new().max_streams(3))
+        .await
+        .unwrap();
+
+    // Then replay just the declared account; do not validate an unrelated version at append.
+    assert_eq!(command.applied_events.load(Ordering::Relaxed), 1);
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum TransferEvent {
     Recorded { stream_id: StreamId, label: String },
@@ -145,13 +189,30 @@ struct ObserveTransfer {
     observed_state: Arc<Mutex<Vec<String>>>,
 }
 
+impl StreamResolver<Vec<String>> for ObserveTransfer {
+    fn discover_related_streams(&self, state: &Vec<String>) -> Vec<StreamId> {
+        state
+            .iter()
+            .filter_map(|label| label.strip_prefix("related:"))
+            .map(|id| StreamId::try_new(id.to_owned()).unwrap())
+            .collect()
+    }
+}
+
 impl CommandLogic for ObserveTransfer {
     type Event = TransferEvent;
     type State = Vec<String>;
 
+    fn stream_resolver(&self) -> Option<&(dyn StreamResolver<Self::State> + Sync)> {
+        Some(self)
+    }
+
     fn apply(&self, mut state: Self::State, event: &Self::Event) -> Self::State {
         let _ = self.applied_events.fetch_add(1, Ordering::Relaxed);
         let TransferEvent::Recorded { label, .. } = event;
+        if label == "clear-related" {
+            state.retain(|item| !item.starts_with("related:"));
+        }
         state.push(label.clone());
         state
     }
@@ -261,4 +322,222 @@ async fn execute_catches_up_an_early_stream_before_replaying_later_streams() {
         .clone();
     assert_eq!(observed[100], "source-tail");
     assert_eq!(observed[101], "destination-0");
+}
+
+#[tokio::test]
+async fn snapshot_discovery_obeys_the_current_budget_during_replay_and_catch_up() {
+    // Given two declared streams and a saved fold that also discovered a third
+    let store = InMemoryEventStore::new();
+    let command = ObserveTransfer {
+        source_stream: StreamId::try_new("source").unwrap(),
+        destination_stream: StreamId::try_new("destination").unwrap(),
+        applied_events: Default::default(),
+        observed_state: Default::default(),
+    };
+    let id = command.command_state_snapshot_id().unwrap();
+    let mut writes = StreamWrites::new()
+        .register_stream(command.source_stream.clone(), StreamVersion::new(0))
+        .unwrap();
+    for _ in 0..100 {
+        writes = writes
+            .append(TransferEvent::Recorded {
+                stream_id: command.source_stream.clone(),
+                label: "related:old".into(),
+            })
+            .unwrap();
+    }
+    let _ = store.append_events(writes).await.unwrap();
+    let _ = execute(&store, command.clone(), RetryPolicy::new().max_streams(3))
+        .await
+        .unwrap();
+    let saved = store
+        .load_command_state_snapshot(id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.replay_checkpoints.len(), 3);
+    command.applied_events.store(0, Ordering::Relaxed);
+    let _ = execute(&store, command.clone(), RetryPolicy::new().max_streams(3))
+        .await
+        .unwrap();
+    assert_eq!(
+        command.applied_events.load(Ordering::Relaxed),
+        0,
+        "reuse at the exact limit"
+    );
+    command.observed_state.lock().unwrap().clear();
+
+    // When the limit is reduced, neither declarations nor cached discoveries bypass it
+    for (limit, excess) in [(1, "destination"), (2, "old")] {
+        let result = execute(
+            &store,
+            command.clone(),
+            RetryPolicy::new().max_streams(limit),
+        )
+        .await;
+        assert!(matches!(result, Err(CommandError::ValidationError(message))
+            if message.contains(excess) && message.contains(&format!("limit of {limit}"))));
+    }
+    // And a new tail references one more stream than the original budget allows
+    let tail = StreamWrites::new()
+        .register_stream(command.source_stream.clone(), StreamVersion::new(100))
+        .unwrap()
+        .append(TransferEvent::Recorded {
+            stream_id: command.source_stream.clone(),
+            label: "related:new".into(),
+        })
+        .unwrap();
+    let _ = store.append_events(tail).await.unwrap();
+    let result = execute(&store, command.clone(), RetryPolicy::new().max_streams(3)).await;
+
+    // Then no decision or partial cache write is made
+    assert!(matches!(result, Err(CommandError::ValidationError(message))
+        if message.contains("limit of 3") && message.contains("new")));
+    assert!(command.observed_state.lock().unwrap().is_empty());
+    let current = store
+        .load_command_state_snapshot(id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.stream_versions, saved.stream_versions);
+    assert_eq!(current.state, saved.state);
+
+    // When a later event removes both dependencies, the old three-stream
+    // cache alone must not prevent replay under a two-stream budget.
+    let tail = StreamWrites::new()
+        .register_stream(command.source_stream.clone(), StreamVersion::new(101))
+        .unwrap()
+        .append(TransferEvent::Recorded {
+            stream_id: command.source_stream.clone(),
+            label: "clear-related".into(),
+        })
+        .unwrap();
+    let _ = store.append_events(tail).await.unwrap();
+    command.applied_events.store(0, Ordering::Relaxed);
+    let _ = execute(&store, command.clone(), RetryPolicy::new().max_streams(2))
+        .await
+        .unwrap();
+    assert_eq!(command.applied_events.load(Ordering::Relaxed), 102);
+    assert_eq!(*command.observed_state.lock().unwrap(), ["clear-related"]);
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn unreadable_snapshot_state_or_checkpoint_replays_from_scratch_and_repairs_the_cache() {
+    // Given a saved two-stream fold, with a checkpoint or final state from an old schema
+    for case in ["versions", "checkpoint", "final", "tail", "dynamic"] {
+        let dynamic = case == "dynamic";
+        let tail = case == "tail" || dynamic;
+        let store = InMemoryEventStore::new();
+        let command = ObserveTransfer {
+            source_stream: StreamId::try_new(format!("source-{case}")).unwrap(),
+            destination_stream: StreamId::try_new("destination").unwrap(),
+            applied_events: Default::default(),
+            observed_state: Default::default(),
+        };
+        let id = command.command_state_snapshot_id().unwrap();
+        for stream in [&command.source_stream, &command.destination_stream] {
+            let mut writes = StreamWrites::new()
+                .register_stream(stream.clone(), StreamVersion::new(0))
+                .unwrap();
+            for index in 0..50 {
+                writes = writes
+                    .append(TransferEvent::Recorded {
+                        stream_id: stream.clone(),
+                        label: if dynamic && stream == &command.source_stream && index == 49 {
+                            "related:original".into()
+                        } else {
+                            stream.to_string()
+                        },
+                    })
+                    .unwrap();
+            }
+            let _ = store.append_events(writes).await.unwrap();
+        }
+        let _ = execute(&store, command.clone(), RetryPolicy::new())
+            .await
+            .unwrap();
+        let mut stored = store
+            .load_command_state_snapshot(id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let obsolete = serde_json::json!({"secret-state": true});
+        match case {
+            "versions" => {
+                // State already includes the 50th event: trusting 49 would fold it twice.
+                let _ = stored.replay_checkpoints[0]
+                    .stream_versions
+                    .insert(command.source_stream.clone(), StreamVersion::new(49));
+            }
+            "dynamic" => {
+                assert_eq!(stored.replay_checkpoints[2].stream_id.as_ref(), "original");
+                stored.replay_checkpoints[2].state = obsolete;
+            }
+            "checkpoint" => stored.replay_checkpoints[1].state = obsolete,
+            _ => stored.state = obsolete,
+        }
+        store
+            .save_command_state_snapshot(id.clone(), stored)
+            .await
+            .unwrap();
+        if tail {
+            let writes = StreamWrites::new()
+                .register_stream(command.source_stream.clone(), StreamVersion::new(50))
+                .unwrap()
+                .append(TransferEvent::Recorded {
+                    stream_id: command.source_stream.clone(),
+                    label: if dynamic { "related:new" } else { "tail" }.into(),
+                })
+                .unwrap();
+            let _ = store.append_events(writes).await.unwrap();
+        }
+        command.applied_events.store(0, Ordering::Relaxed);
+        command.observed_state.lock().unwrap().clear();
+
+        // When the same command runs without changing the snapshot key
+        let _ = execute(&store, command.clone(), RetryPolicy::new())
+            .await
+            .expect("rebuild from events");
+
+        // Then it folds both streams in order, warns without logging the state, and repairs the cache
+        let count = 100 + usize::from(tail);
+        assert_eq!(command.applied_events.swap(0, Ordering::Relaxed), count);
+        let state = command.observed_state.lock().unwrap().clone();
+        assert_eq!(state.len(), count);
+        assert_eq!(state[0], command.source_stream.to_string());
+        if dynamic {
+            assert_eq!(state[50], "related:new");
+            let repaired = store
+                .load_command_state_snapshot(id.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            let order: Vec<&str> = repaired
+                .replay_checkpoints
+                .iter()
+                .map(|checkpoint| checkpoint.stream_id.as_ref())
+                .collect();
+            assert_eq!(order, ["source-dynamic", "destination", "original", "new"]);
+        } else {
+            assert_eq!(state[50], if tail { "tail" } else { "destination" });
+        }
+        assert_eq!(state[count - 1], "destination");
+        let field = format!("snapshot_id={id}");
+        logs_assert(|lines| {
+            if lines
+                .iter()
+                .any(|line| line.contains("WARN") && line.contains(&field))
+            {
+                Ok(())
+            } else {
+                Err(format!("missing warning for {id}"))
+            }
+        });
+        assert!(!logs_contain("secret-state"));
+        let _ = execute(&store, command.clone(), RetryPolicy::new())
+            .await
+            .unwrap();
+        assert_eq!(command.applied_events.load(Ordering::Relaxed), 0);
+    }
 }

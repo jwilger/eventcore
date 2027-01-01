@@ -17,7 +17,7 @@ By participating in this project, you agree to abide by our [Code of Conduct](CO
 
 ### Prerequisites
 
-- Rust stable toolchain (2024 edition) -- the exact version is pinned via `rust-toolchain.toml`
+- Rust stable (2024 edition) for development. `rust-toolchain.toml` selects the stable channel; the minimum supported version is 1.95.
 - Docker and Docker Compose (for PostgreSQL backend tests only)
 - Nix (recommended) -- run `nix develop` for the correct toolchain and all dev dependencies
 
@@ -47,6 +47,33 @@ docker-compose up -d
 # Run tests to verify setup
 cargo nextest run --workspace
 ```
+
+### PostgreSQL tests fail with `VersionMissing`
+
+The Compose volume persists across checkouts. If a test or commit hook reports
+`postgres migration failed: VersionMissing(8)` after switching branches, the
+local database may contain a migration that this checkout doesn't know about.
+The number is the missing migration's version. Current checkouts validate
+`eventcore_schema_versions`; 3.1.0 used `_sqlx_migrations`. Do not edit
+these tables to suppress a mismatch. For a database you intend to upgrade,
+follow the [PostgreSQL upgrade guide](docs/guide/src/how-to/postgres.md#upgrade-a-310-database).
+
+If you need to keep the data, use the checkout that created it or point
+the tests at a separate instance with `POSTGRES_HOST` and `POSTGRES_PORT`.
+For a **disposable local test database only**, run the following from the
+repository root. **`down -v` deletes the project's database volume and all its
+data.** Never use it to repair a shared database.
+
+```bash
+docker-compose down -v
+docker-compose up -d
+# Wait for postgres to report healthy before rerunning the tests.
+docker-compose ps
+cargo nextest run --workspace
+```
+
+If your installation uses Compose v2, use `docker compose` in place of
+`docker-compose`.
 
 ## Commit Guidelines
 
@@ -167,6 +194,13 @@ git verify-commit <commit-hash>
 7. **Commit your changes** with descriptive messages
 8. **Push to your fork** and create a pull request
 
+CI also builds the workspace on the minimum compiler with
+`cargo +1.95.0 build --locked --workspace --all-features` (rustup syntax).
+Keep the workspace `rust-version` and CI toolchain in sync. Every package
+inherits that minimum, including new members. CI checks for `#[allow]` and
+`#![allow]` in the facade's Rust sources, tests and examples. This is a
+repository rule, not a build step imposed on downstream users.
+
 ## Testing
 
 ### Running Tests
@@ -187,6 +221,45 @@ cargo test --workspace
 
 > **Note:** `cargo nextest` is the primary test runner. Use `cargo test` only
 > as a fallback when nextest is unavailable.
+
+Nextest runs most tests in parallel. `.config/nextest.toml` limits three
+groups that compete for shared resources:
+
+- `macro-ui`: the `eventcore-macros` trybuild cases share a generated Cargo
+  project and run one at a time. Don't run two copies of the suite against
+  the same target directory.
+- `postgres-projection`: run at most two tests in total across the transactional
+  projection contract and projection reset binaries. Each uses its own schema,
+  but migrations and commits share disk bandwidth. Run I/O-heavy jobs such as
+  mutation builds separately from workspace tests: host stalls can exhaust the
+  two-second run or three-second reset deadlines. The group limit does not
+  serialize writers within a test.
+- `postgres-database`: creating and dropping a database forces PostgreSQL
+  checkpoints that can stall even schema-isolated tests. These fixtures
+  reserve all nextest slots and run last. Include new database-level
+  fixtures in this override. Do not run another suite against the same
+  server at the same time; the reservation applies to one nextest run.
+
+Check membership with `cargo nextest show-config test-groups --workspace`.
+The PostgreSQL backend contracts use a separate schema per test, not a new
+physical database. The fixture drops its schema on return or panic. Older
+checkouts left `test_<uuid>` databases behind; the suite never deletes those.
+
+The transactional projection tests simulate a lost commit acknowledgement
+by disconnecting a proxy. Keep `TCP_NODELAY` on both proxy sockets: the
+proxy forwards each message in several small writes, and delayed TCP
+acknowledgements can consume the runner's two-second deadline.
+Closing the socket does not mean PostgreSQL has
+released the session's advisory lock. Before starting recovery, the fixture
+checks `pg_stat_activity` for that backend PID and fails if it does not go
+away within two seconds. Do not retry the projection to hide a busy lock.
+
+For leadership cancellation tests, route the connection through a TCP relay
+on the same current-thread runtime. A direct connection can receive a reply
+during the very first poll; the relay cannot forward the unlock until the
+test yields. This makes dropping a pending release reproducible.
+
+For a disposable Compose volume, use the [reset instructions](#postgresql-tests-fail-with-versionmissing).
 
 ### Writing Tests
 

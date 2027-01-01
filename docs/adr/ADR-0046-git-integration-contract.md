@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted. [ADR-0053](ADR-0053-explicit-file-store-decisions.md) clarifies partial merges: open and diagnostic reads remain available, but restore missing or rejected files and refresh or reopen before appending or reconciling.
 
 ## Date
 
@@ -17,7 +17,7 @@ Git is a textual, line-oriented merge tool. It knows nothing about event sourcin
 **Key forces:**
 
 1. **Merges must never produce textual conflicts.** A conflicting merge halts the user mid-flow, demands manual resolution of a file format they should never have to read, and risks them "resolving" the conflict by hand-editing immutable event data. The format must make conflicts structurally impossible for the additive case.
-2. **The events directory is the single source of truth.** Everything else the store writes — staging files, the rebuildable index, projection checkpoints, coordinator lock files, this clone's replica identity — is derived or machine-local. Committing any of it pollutes history, causes spurious merge churn, and (in the case of replica identity, ADR-0044) actively breaks the merge-mode causality model by sharing a per-clone identity across clones.
+2. **The events directory is the single source of truth.** Everything else the store writes — staging files, the local ingestion log, projection checkpoints, coordinator lock files, this clone's replica identity — is derived or machine-local. Committing any of it pollutes history, causes spurious merge churn, and (in the case of replica identity, ADR-0044) actively breaks the merge-mode causality model by sharing a per-clone identity across clones.
 3. **Git is not a trusted, well-behaved peer.** A user can hand-edit a committed file, a `git merge` can be aborted partway, a `merge=union` driver can silently splice two files together, and a fresh clone arrives with none of the local state the store normally maintains. The store cannot assume the file set on disk is the file set it last wrote. It must treat whatever files are present as authoritative at read time and degrade gracefully — surfacing problems through diagnostics, never through a crash or a silent data loss.
 4. **Safety must be layered.** No single mechanism is sufficient. File immutability prevents conflicts in the common case; a defensive merge driver protects the additive case when git tooling is involved; a read-time integrity check catches edits that a merge driver would otherwise mask; dangling-transaction handling absorbs incomplete merges. Each layer covers a failure mode the others do not.
 
@@ -31,7 +31,7 @@ EventCore's file store defines a git integration contract with four parts. Toget
 
 ### 1. Immutability makes merges conflict-free
 
-Every transaction is written to exactly one file, named by its `transaction_id` (a UUIDv7 minted once per `append_events`, per ADR-0038), and that file is **never edited or deleted** after the atomic rename that publishes it. Two writers — on two clones or two branches — therefore never write to the same path: distinct UUIDv7 transaction IDs guarantee distinct filenames. A `git merge` of `events/` sees only _added_ files on each side and combines them as a pure set union with **zero textual conflicts**. There is no path on which git is ever asked to reconcile two versions of the same file, because no file ever has two versions.
+Every transaction is written to exactly one file, named by its `transaction_id`, and **never edited or deleted** after the atomic rename. Ordinary appends use fresh UUIDv7 IDs. Resolutions use content-derived UUIDv8 IDs (ADR-0053): two clones recording the same serialized decision on the same history add the same path with identical bytes. A `git merge` of `events/` combines distinct additions and retains identical additions once, without a textual conflict.
 
 This is the load-bearing property of the entire feature. Reconciling the _content_ of divergent histories — assigning canonical `StreamVersion`, resolving forks — is the job of read-time linearization (ADR-0039) and merge mode (ADR-0041, ADR-0042), which run over the unioned file set inside the store. Git's only job is to union the files, and the immutable-file-per-transaction format guarantees it can always do exactly that.
 
@@ -49,7 +49,7 @@ locks/
 ```
 
 - `tmp/` — atomic-write staging; never part of history.
-- `index/` — the rebuildable read-model cache; fully reconstructable from `events/` (ADR-0039), so committing it would be redundant and would generate merge churn.
+- `index/` — this clone's ingestion order. Unlike canonical order (ADR-0039), it cannot be recovered exactly from `events/`. Rebuilding it may invalidate local checkpoints (ADR-0055).
 - `checkpoints/` — per-subscription projection progress; local to each clone's projections.
 - `locks/` — projector coordinator advisory lock files (ADR-0040); meaningless outside the running process.
 - `.eventcore/replica_id` — **this clone's identity** (ADR-0044). Committing it would share one identity across every clone, defeating merge-mode causality. It is intentionally per-clone and gitignored.
@@ -65,30 +65,30 @@ The store also writes a `.gitattributes` declaring a union merge driver for even
 events/** merge=union
 ```
 
-In the contract's normal operation this driver should never fire, because §1 guarantees git never merges within a transaction file — the two sides only ever add distinct files. The `merge=union` entry is a deliberate belt-and-suspenders defense: if some tooling or workflow _did_ present git with two versions of one path, union-merging them (taking all lines from both sides) is strictly safer than emitting conflict markers, which would corrupt the JSONL and halt the user.
+In the contract's normal operation this driver should never fire, because §1 guarantees git never merges within a transaction file — the sides add distinct files or identical bytes at the same path. The `merge=union` entry is a deliberate belt-and-suspenders defense: if some tooling or workflow _did_ present git with two versions of one path, union-merging them (taking all lines from both sides) is strictly safer than emitting conflict markers, which would corrupt the JSONL and halt the user.
 
 This protection has an explicit, documented limitation. A union merge is safe only for the **additive** case. If a transaction file were _illegally edited_ on one side, `merge=union` would silently splice the edited and original lines together, producing a semantically corrupt file with no conflict marker to warn anyone. In other words, the merge driver protects the additive case but can _mask_ an illegal edit. It is therefore not sufficient on its own — it must be paired with the read-time integrity check in §4, which catches exactly the case the merge driver cannot.
 
 ### 4. Read-time integrity (`fsck`) and partial-merge robustness
 
-The store treats the set of files present in `events/` as authoritative at read time. It does not assume the file set matches what it last wrote, and it never crashes or silently drops data because of an unexpected file set. Two read-time mechanisms enforce this:
+The store treats the set of files present in `events/` as authoritative at scan time (open or explicit `refresh`, not each read). It does not assume the file set matches what it last wrote, and it never crashes or silently drops data because of an unexpected file set. Two read-time mechanisms enforce this:
 
 **Content-hash fsck against the header anchor.** When loading each transaction file, the store recomputes a content hash over the file's event payload and compares it against the integrity anchor recorded in the transaction header. A mismatch means the file was edited after it was written — exactly the illegal-edit case that `merge=union` (§3) would otherwise mask. Such a file is **rejected**, surfaced through `status()`, and excluded from the linearized history, rather than being parsed as if it were trustworthy. This closes the gap left by the union merge driver: an edit a union would hide becomes a hard, visible integrity failure.
 
 **Dangling-transaction handling for partial/aborted merges.** A `git merge` can be interrupted or aborted, leaving the working tree with some transaction files present and others — including transactions referenced as parents — absent. The store treats the present file set as the source of truth and is robust to missing files. A transaction whose `parent_transaction_ids` reference files that are not present on disk is classified as a **`DanglingTransaction`** and surfaced via `status()`. It is never a crash, never an unhandled error, and never a silent drop. When the rest of the merge completes (the missing files arrive), the dangling reference resolves on the next read and the transaction rejoins the DAG. This makes a half-finished git operation a recoverable, observable state rather than a fatal one.
 
-**Fresh-clone replica identity.** Because `.eventcore/replica_id` is gitignored (§2), a fresh `git clone` arrives with the full `events/` history but **no committed replica identity**. This is correct: the new clone is a distinct replica and must have a distinct identity. It generates its `replica_id` **lazily on its first write**, per ADR-0044. A clone that only reads never needs one; a clone that writes mints its own, ensuring its transactions are correctly attributed in the merge-mode causality model.
+**Fresh-clone replica identity.** Because `.eventcore/replica_id` is gitignored (§2), a fresh `git clone` arrives with the full `events/` history but **no committed replica identity**. This is correct: the new clone is a distinct replica and must have a distinct identity. By default the store generates a local `replica_id` on first open (ADR-0044). Ordinary appends use it; resolutions use synthetic identities (ADR-0053).
 
 ### Summary of the layered contract
 
 | Layer                         | Mechanism                                           | Failure mode it covers                                                |
 | ----------------------------- | --------------------------------------------------- | --------------------------------------------------------------------- |
-| Format (ADR-0038)             | One immutable, UUIDv7-named file per transaction    | Textual merge conflicts (made structurally impossible)                |
+| Format (ADR-0038)             | One immutable, UUID-named file per transaction      | Textual merge conflicts (made structurally impossible)                |
 | `.gitignore`                  | Commit only `events/`                               | History pollution, merge churn, shared/leaked replica identity        |
 | `.gitattributes merge=union`  | Defensive union driver                              | Conflict markers if tooling ever merges within a file (additive case) |
 | Read-time fsck                | Content hash vs. header anchor                      | Illegal edits — including those a union merge would mask              |
 | Dangling-transaction handling | Missing-parent transactions reported via `status()` | Partial/aborted git merges                                            |
-| Lazy replica identity         | Generated on first write in a fresh clone           | A clone inheriting or lacking an identity                             |
+| Local replica identity        | Generated on first open in a fresh clone            | A clone inheriting or lacking an identity                             |
 
 ## Consequences
 
@@ -115,7 +115,7 @@ The store treats the set of files present in `events/` as authoritative at read 
 
 Store each stream as a single growing file and append new events to the end of it.
 
-**Rejected because** two clones appending to the same stream file produce two divergent versions of one path, which is precisely the case git cannot merge without conflict. Even with `merge=union`, concurrent appends to the same file interleave by line and silently corrupt event ordering and framing. The whole conflict-free property of the contract depends on no two writers ever touching the same file — which only the immutable-file-per-transaction format guarantees.
+**Rejected because** two clones appending to the same stream file produce two divergent versions of one path, which is precisely the case git cannot merge without conflict. Even with `merge=union`, concurrent appends to the same file interleave by line and silently corrupt event ordering and framing. The whole conflict-free property of the contract depends on no two writers adding different bytes at the same path — which only the immutable-file-per-transaction format guarantees.
 
 ### Alternative 2: Rely on `merge=union` alone (no read-time fsck)
 
@@ -127,7 +127,7 @@ Trust the union merge driver to keep merges safe and skip the content-hash integ
 
 Commit the rebuildable index and per-clone state so a fresh clone need not rebuild on open.
 
-**Rejected because** every one of those artifacts is either derived (the index and checkpoints, fully reconstructable from `events/`) or machine-local (replica identity, locks). Committing derived state causes constant merge churn and the risk of an index that disagrees with the events it indexes. Committing replica identity is actively harmful: it would share one identity across every clone, breaking the per-clone attribution that merge-mode causality (ADR-0044) depends on. The startup cost of rebuilding from the source of truth is the correct price for keeping history clean and identity per-clone.
+**Rejected because** the canonical index is derived and the ingestion log, checkpoints, replica identity and locks are machine-local. Committing derived state causes constant merge churn and the risk of an index that disagrees with the events it indexes. Committing replica identity is actively harmful: it would share one identity across every clone, breaking the per-clone attribution that merge-mode causality (ADR-0044) depends on. The startup cost of rebuilding from the source of truth is the correct price for keeping history clean and identity per-clone.
 
 ### Alternative 4: Treat a missing-parent transaction as a hard error on open
 
@@ -143,7 +143,7 @@ Ship a domain-aware git merge driver that parses transaction files and reconcile
 
 ## Related Decisions
 
-- ADR-0038: File-Based Event Store Format and Atomicity — defines the immutable, UUIDv7-named one-file-per-transaction format and the header integrity anchor this contract relies on.
+- ADR-0038: File-Based Event Store Format and Atomicity — defines the immutable, UUID-named one-file-per-transaction format and the header integrity anchor this contract relies on.
 - ADR-0039: Read-Time Linearization and StreamVersion as Projection — performs the semantic reconciliation of unioned histories that the git union enables, and owns the rebuildable index that is gitignored here.
 - ADR-0040: File-Store Locking and Projector Coordination — defines the lock files (`.lock`, `locks/`) and checkpoints excluded by `.gitignore`.
 - ADR-0044: Replica Identity for Merge Mode — defines the gitignored, lazily-generated-on-first-write replica identity that a fresh clone produces.

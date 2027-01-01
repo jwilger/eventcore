@@ -54,7 +54,7 @@ impl Desk {
             let projector = TablesProjector::new(tables.clone());
             async move {
                 let config = ProjectionConfig::default().continuous();
-                let stopped = run_projection(projector, store.as_ref(), config).await;
+                let stopped = run_projection(projector, &store, config).await;
                 eprintln!("the read models have stopped updating: {stopped:?}");
             }
         });
@@ -72,6 +72,17 @@ impl Desk {
             tables,
             background: vec![projection, automation],
         })
+    }
+
+    /// A stopped worker cannot make further progress while the tests wait.
+    #[cfg(test)]
+    pub(crate) fn assert_running(&self) {
+        for task in &self.background {
+            assert!(
+                !task.is_finished(),
+                "desk worker stopped; check its error above"
+            );
+        }
     }
 
     /// Stop the background work and wait for it to let go of the store.
@@ -171,7 +182,7 @@ impl Desk {
     }
 
     async fn issue<C: CommandLogic>(&self, command: C) -> String {
-        let outcome = execute(self.store.as_ref(), command, RetryPolicy::new())
+        let outcome = execute(&self.store, command, RetryPolicy::new())
             .await
             .map(|_| ());
         desk_message(&outcome)

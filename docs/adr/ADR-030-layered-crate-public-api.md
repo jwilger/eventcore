@@ -2,7 +2,17 @@
 
 ## Status
 
-Accepted
+Accepted, amended after 3.1.0.
+
+The original lists below record the boundary in 2025. The application layer
+now also covers direct stream reads, matching store errors and configuring
+projections. Re-export `EventStore` and the types in its signatures, validation
+errors, `BusinessRuleMessage`, `RetryCount` and the projection setter arguments
+from `eventcore`. A type used by a public setter or returned to an application
+is not internal just because it was originally defined for a backend. Generic
+projection backend traits and `MaxRetries` remain in `eventcore-types`.
+The PostgreSQL module also re-exports the SQLx 0.8 types in its signatures,
+not the query API. See the [current export list](../guide/src/reference/crates.md).
 
 ## Date
 

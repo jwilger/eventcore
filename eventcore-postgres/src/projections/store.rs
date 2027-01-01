@@ -15,7 +15,6 @@ const PROJECTION_DESTINATION_COMPONENT: &str = "projection-destination";
 const PROJECTION_DESTINATION_VERSION: i64 = 2;
 const PROJECTION_DESTINATION_MIGRATION: &str =
     include_str!("../../projection-migrations/0002_projection_destination.sql");
-const PROJECTION_LEADER_NAMESPACE: &str = "eventcore:transactional-projection:";
 
 /// How far a transactional projector has got, as stored beside its read model.
 ///
@@ -54,8 +53,9 @@ impl ProjectionProgress {
 /// lock on it and running every read-model transaction through it. Size the
 /// pool for one such connection per projector plus your own queries, and
 /// connect directly or through a pooler in session mode. The leadership lock is
-/// a session-scoped advisory lock derived from the projector name; it is not
-/// the lock `eventcore::run_projection` takes for the same name.
+/// a session-scoped advisory lock derived from the projector name. It also
+/// excludes `eventcore::run_projection` for the same name when the legacy
+/// coordinator uses this database. This does not share or convert progress.
 ///
 /// Call [`migrate`](Self::migrate) once before the first run. A clone shares
 /// the pool.
@@ -103,16 +103,14 @@ impl PostgresProjectionStore {
     ///
     /// The migration is recorded in `eventcore_projection_schema_versions`,
     /// apart from the SQLx ledger, and changes nothing when already applied.
-    /// The connecting role must be allowed to create tables even then, because
-    /// the ledger table is created with `CREATE TABLE IF NOT EXISTS` before
-    /// the check ([#143](https://github.com/jwilger/eventcore/issues/143)); calling it on
-    /// every start is safe only under such a role. It does not create your
+    /// Install as the schema owner. On a current schema only `USAGE` on the
+    /// schema and `SELECT` on the ledger are needed. It does not create your
     /// read-model tables. At run time the application's role needs `SELECT`, `INSERT`,
     /// `UPDATE` and `DELETE` on the progress table.
     ///
     /// # Errors
     ///
-    /// Returns [`TransactionalProjectionError::ProgressStore`] if a statement
+    /// Returns [`TransactionalProjectionError::MigrationFailed`] if a statement
     /// fails; the transaction is rolled back.
     pub async fn migrate(&self) -> Result<(), TransactionalProjectionError> {
         run_component_migration(
@@ -122,7 +120,7 @@ impl PostgresProjectionStore {
             PROJECTION_DESTINATION_MIGRATION,
         )
         .await
-        .map_err(progress_error)
+        .map_err(|source| TransactionalProjectionError::MigrationFailed { source })
     }
 
     /// Returns the stored progress of `projector`, or `None` if it has not yet
@@ -262,6 +260,12 @@ impl ProjectionLeader {
         Ok(())
     }
 
+    pub(crate) async fn release_best_effort(self, projector: &ProjectorName) {
+        if let Err(error) = self.release().await {
+            tracing::warn!(projector = %projector, error = ?error, "Failed to release projection leadership");
+        }
+    }
+
     pub(crate) async fn release(mut self) -> Result<(), TransactionalProjectionError> {
         let Some(mut connection) = self.connection.take() else {
             return Ok(());
@@ -333,19 +337,7 @@ fn leadership_error(error: sqlx::Error) -> TransactionalProjectionError {
 }
 
 fn projection_lock_key(projector: &ProjectorName) -> i64 {
-    stable_fnv1a(&format!("{PROJECTION_LEADER_NAMESPACE}{projector}"))
-}
-
-fn stable_fnv1a(value: &str) -> i64 {
-    const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
-    const FNV_PRIME: u64 = 0x00000100000001B3;
-
-    let mut hash = FNV_OFFSET_BASIS;
-    for byte in value.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash as i64
+    crate::advisory_lock_key(projector.as_ref())
 }
 
 #[cfg(test)]

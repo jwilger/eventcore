@@ -1,0 +1,27 @@
+[test-groups]
+# trybuild cases rewrite the same generated Cargo project in separate processes.
+macro-ui = { max-threads = 1 }
+# Keep database-level fixtures identifiable via show-config test-groups.
+postgres-database = { max-threads = 1 }
+# The transactional and reset fixtures share a server and short runner deadlines.
+postgres-projection = { max-threads = 2 }
+
+[[profile.default.overrides]]
+filter = 'package(=eventcore-postgres) & (binary(=transactional_projection_contract_test) | binary(=projection_reset_test))'
+test-group = 'postgres-projection'
+
+[[profile.default.overrides]]
+filter = 'package(=eventcore-macros) & binary(=trybuild)'
+test-group = 'macro-ui'
+
+[[profile.default.overrides]]
+filter = '''
+    (package(=eventcore-examples) & binary(=guide_backends) & test(/^postgres(_projections)?::/))
+  | (package(=eventcore-postgres) & binary(=fallible_startup_test) & test(=fresh_database_migrations_are_usable_and_idempotent))
+  | (package(=eventcore-stress) & binary(=postgres_cli_test) & test(=scenarios_prepare_a_fresh_database_and_keep_credentials_out_of_output))
+'''
+test-group = 'postgres-database'
+# Forced checkpoints also stall unrelated schema-level tests. Run database
+# DDL alone at the end without serializing the schema tests with each other.
+threads-required = 'num-test-threads'
+priority = -100

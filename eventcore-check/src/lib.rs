@@ -32,14 +32,17 @@
 //!
 //! | Feature | Also enables | Adds |
 //! | --- | --- | --- |
-//! | `experimental-check` | | [`Application`](struct.Application.html), [`Binding`](struct.Binding.html), [`Scope`](struct.Scope.html), the example and result types in the crate root, and [`probe`](probe/index.html) |
-//! | `experimental-teml` | `experimental-check` | The [`teml`](teml/index.html) module, which reads TEML documents, and the `eventcore-check` command-line program |
-//!
+//! | `experimental-check` | | `Application`, `Binding`, `Scope`, the example and result types in the crate root, and `probe` |
+//! | `experimental-teml` | `experimental-check` | The `teml` module, which reads TEML documents, and the `eventcore-check` command-line program |
+
+// Keep the feature overview visible even when the rest of the crate is disabled.
+#![cfg(feature = "experimental-check")]
+
 //! # Example
 //!
 //! A binding ties a command type and its refusal type to the name of the slice
-//! they implement, within a [`Scope`](struct.Scope.html) that says what the command is allowed to
-//! read and commit. [`Application::run`](struct.Application.html#method.run) then executes one [`Example`](struct.Example.html) against
+//! they implement, within a [`Scope`] that says what the command is allowed to
+//! read and commit. [`Application::run`] then executes one [`Example`] against
 //! the real command. The command here acquires a copy of a book for a library
 //! and refuses to acquire the same copy twice.
 //!
@@ -175,15 +178,18 @@
 //!
 //! | Item | Role |
 //! | --- | --- |
-//! | [`Binding`](struct.Binding.html) | One command, view or automation made inspectable and runnable. Its constructors state what the bound Rust types must provide. |
-//! | [`Scope`](struct.Scope.html) | What a binding may read, produce and be triggered by. |
-//! | [`Application`](struct.Application.html) | The set of bindings under check. [`Application::inspect`](struct.Application.html#method.inspect) audits how they connect and [`Application::run`](struct.Application.html#method.run) executes one example. |
-//! | [`Example`](struct.Example.html), [`Fact`](struct.Fact.html), [`Outcome`](enum.Outcome.html) | The Given and When of an example, one named record, and a result. |
-//! | [`Contract`](struct.Contract.html) | What the checker extracted from a binding's types and scope. |
-//! | [`Execution`](struct.Execution.html), [`probe::Trace`](probe/struct.Trace.html) | A result together with the streams read and the Given events applied. |
-//! | [`Finding`](struct.Finding.html) | One thing to review, with its location. Every check reports a list of these. |
-//! | [`probe`](probe/index.html) | The functions underneath [`Application::run`](struct.Application.html#method.run), for typed commands and projectors that cannot be bound. |
-//! | [`teml::Workflow`](teml/struct.Workflow.html) | A TEML document: design check, comparison with an [`Application`](struct.Application.html), and scenario run. |
+//! | [`Binding`] | One command, view or automation made inspectable and runnable. Its constructors state what the bound Rust types must provide. |
+//! | [`Scope`] | What a binding may read, produce and be triggered by. |
+//! | [`Application`] | The set of bindings under check. [`Application::inspect`] audits how they connect and [`Application::run`] executes one example. |
+//! | [`Example`], [`Fact`], [`Outcome`] | The Given and When of an example, one named record, and a result. |
+//! | [`Contract`] | What the checker extracted from a binding's types and scope. |
+//! | [`Execution`], [`probe::Trace`] | A result together with the streams read and the Given events applied. |
+//! | [`Finding`] | One thing to review, with its location. Every check reports a list of these. |
+//! | [`probe`] | The functions underneath [`Application::run`], for typed commands and projectors that cannot be bound. |
+#![cfg_attr(
+    feature = "experimental-teml",
+    doc = "| [`teml::Workflow`] | A TEML document: design check, comparison with an [`Application`], and scenario run. |"
+)]
 //!
 //! # What a result establishes
 //!
@@ -191,38 +197,29 @@
 //! result, once, on a fresh in-memory store, with a single attempt. It says
 //! nothing about other inputs, a production backend, concurrent writers and
 //! retries, command-state snapshots, or how a projection is persisted. An
-//! [`Application`](struct.Application.html) holds only the bindings registered with it, so a route that
-//! was not registered is not checked. [`teml`](teml/index.html) documents what the TEML checks
-//! add and what they leave open.
+//! [`Application`] holds only the bindings registered with it, so a route that
+//! was not registered is not checked.
+#![cfg_attr(
+    feature = "experimental-teml",
+    doc = "See [`teml`] for what the TEML checks add and what they leave open."
+)]
 //!
 //! Bindings run the real constructors, command logic, projectors and
 //! selectors. Nothing is sandboxed: if that code opens a connection or calls a
 //! service, it does so during the check.
 //!
-//! # Tracked limits
+//! # Declaring scope
 //!
-//! - A finding cannot be acknowledged, so a model with one legitimately
-//!   computed value reports it on every run
-//!   ([#110](https://github.com/jwilger/eventcore/issues/110)).
-//! - Every variant of a bound refusal type counts as a refusal of that command
-//!   and needs a scenario, so an error enum shared between commands cannot be
-//!   bound without findings
-//!   ([#111](https://github.com/jwilger/eventcore/issues/111)).
-//! - The design check always reports a finding for a command with properties
-//!   that is triggered by a screen
-//!   ([#98](https://github.com/jwilger/eventcore/issues/98)).
-//! - The design check never grounds an event that an automation slice lists,
-//!   so a model with such a slice always reports a finding for it
-//!   ([#134](https://github.com/jwilger/eventcore/issues/134)).
-//! - The command-line program treats `--help` and `--version` as a file name
-//!   ([#97](https://github.com/jwilger/eventcore/issues/97)).
+//! Commands that share a refusal enum can use [`Binding::with_rejections`]
+//! to name the variants each may return. A run still fails on an undeclared
+//! refusal. In TEML, declare screen origins and computed properties explicitly
+//! and give an automated handler its own decision examples. A selection alone
+//! never establishes that a command committed events.
 //!
 //! # Guide
 //!
 //! - [What experimental means](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/experimental/overview.md)
 //! - [Checking scenarios with eventcore-check](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/experimental/eventcore-check.md)
-
-#![cfg(feature = "experimental-check")]
 
 mod application;
 pub mod probe;

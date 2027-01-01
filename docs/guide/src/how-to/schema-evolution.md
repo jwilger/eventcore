@@ -29,29 +29,40 @@ The variant name is the outer key and the fields are its object. The
 document carries no version number, and the type name belongs to the enum,
 not the variant.
 
-The two read paths fail differently when that JSON no longer fits the Rust
-type. A command deserializes every event in the streams it reads, whatever
+Commands and projections fail differently when that JSON no longer fits the
+Rust type. A command deserializes every event in the streams it reads, whatever
 type name they were stored under; one that fails ends the command with
 `EventStoreError::DeserializationFailed`, and every later command on that
-stream fails the same way until the code is fixed. A projection receives
-only events stored under its type name and never sees the ones that fail to
-deserialize: the reader drops them without an error or a log line, a known
-defect ([#66](https://github.com/jwilger/eventcore/issues/66)), and once the
-checkpoint has passed a dropped event it is not delivered again
-([Which events a projector receives](../concepts/projections.md#which-events-a-projector-receives)).
+stream fails the same way until the code is fixed.
 
-A change is therefore safe when every JSON document already in the store
-still deserializes into the new type and still means what it meant.
+`run_projection` selects events stored under the current or declared previous
+names of the projector's event type.
+If one fails to decode, the default `Projector::on_decode_error` stops the
+run with `ProjectionError::Failed` before saving that position. A projector
+can [skip the event](projections-in-production.md#when-the-event-cannot-be-decoded),
+but once that position is saved, fixing the decoder will not bring it back.
+
+For the file store, also check the [fork resolver](file-store.md#settle-forks-with-a-resolver).
+`reconcile::<E, _>` needs one `E` that can decode every open fork's branch
+events. One incompatible payload returns `FsEventStoreError::BranchDecode`
+before any callback or write. A change that preserves readability but
+changes serialized key order can still cause two versions of a resolver to
+[write different decisions](file-store.md#when-two-clones-resolve-the-same-fork).
+
+A safe change preserves the stored type name, keeps every old document
+readable and preserves its meaning. The table assumes the default decode
+policy.
 
 | Change | Commands | Projections |
 | --- | --- | --- |
 | Add a variant | Read old events as before | Read old events as before |
 | Add a field with `#[serde(default)]` | Old events get the default | Old events get the default |
-| Add a required field (no default, and not an `Option`) | Fail on old events | Never receive old events |
-| Rename or remove a variant or field | Fail on old events | Never receive old events |
-| Change a field's type | Fail on old events, unless the old JSON happens to fit | Never receive them, with the same exception |
+| Add a required field (no default, and not an `Option`) | Fail on old events | Stop at the first incompatible event |
+| Rename or remove a variant, or rename a required field without an alias | Fail on affected events | Stop at the first affected event |
+| Remove a field | Ignore the old key unless unknown fields are denied | Same as commands |
+| Change a field's type | Fail unless the old JSON still fits | Stop unless the old JSON still fits |
 | Change what a field means | Read old events with the new meaning | Read old events with the new meaning |
-| Change `event_type_name` | Read old events as before | Receive none of the old events |
+| Change `event_type_name` without declaring previous names | Read old events as before | Silently miss events under the previous names |
 
 ## Make an additive change
 
@@ -74,6 +85,10 @@ the second release then folds a stream written by the first:
 {{#include ../../../../eventcore-examples/tests/guide_howto/schema_evolution.rs:additive_read}}
 ```
 
+This works on `InMemoryEventStore` too. The two releases use different Rust
+types, but the second can read the first's JSON: `shelf_mark` comes back as
+`None`, and `WithdrawCopy` sees that the library owns the copy.
+
 An additive change is safe for old data and not necessarily for old code.
 While two releases run side by side, in a rolling deployment or after a
 rollback, the older one meets JSON it has never seen. An unknown field is
@@ -84,13 +99,16 @@ harmless, because serde ignores unknown keys unless the type says
 {{#include ../../../../eventcore-examples/tests/guide_howto/schema_evolution.rs:unknown_variant_command}}
 ```
 
-> **Warning:** A projection running old code never receives the new variant.
-> Upgrading it later does not bring those events back; its read model stays
-> wrong until you
-> [rebuild it](projections-in-production.md#rebuild-a-read-model). If a whole
-> page of 1,000 consecutive events is dropped, the projection stalls behind
-> it without reporting an error
-> ([#57](https://github.com/jwilger/eventcore/issues/57)).
+A projector built against the first release stops at `CopyWithdrawn` by
+default, even if the next event is a `CopyAcquired` it could read. Deploy a
+decoder that understands both variants and restart under the same name. The
+checkpoint still precedes `CopyWithdrawn`, so the projector resumes there.
+
+> **Upgrading EventCore:** Earlier readers could silently drop incompatible
+> events. If a checkpoint may already have passed one, upgrading alone will
+> not repair the gap.
+> [Rebuild the read model](projections-in-production.md#rebuild-a-read-model)
+> with a decoder that understands the full history.
 
 To introduce a variant without either problem, ship it in two steps. First
 release code that knows the variant, in every `apply` that needs it and in
@@ -112,12 +130,32 @@ writing. `#[serde(alias = "...")]` on a field accepts the old key when reading
 while new events are written under the new one. After an alias the store
 holds both keys, so the alias stays for as long as the old events do.
 
-`event_type_name` needs the same care. Projections select events by it, so
-changing the string cuts every projection over that type off from the events
-stored before the change, with no error, a known defect
-([#73](https://github.com/jwilger/eventcore/issues/73)). Choose the name
-once, keep it when the type moves or is renamed, and never give two event
-types the same name.
+`event_type_name` is a routing key, separate from the JSON. Choose it once,
+never change it after writing events, and never reuse it for another type.
+Renaming the Rust type or moving it to another module is safe if you keep
+returning the same string.
+
+## Recover history written under an earlier name
+
+Suppose a release already changed `LibraryEvent` to `CatalogEvent`. Commands
+still read the old events, but a rebuilt projector misses them without an
+error. Declare the old name in the current `impl Event`:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/schema_evolution.rs:previous_names}}
+```
+
+New events use only `CatalogEvent`. `run_projection` reads both names in
+one ordered history. Keep the old name and a decoder for its JSON as long as
+those events exist. A direct read with `with_event_type` selects exactly the
+specified name instead, which is useful for checking the old records.
+
+[Rebuild the read model](projections-in-production.md#rebuild-a-read-model)
+if a checkpoint could have passed a missed event. Adding a name does not
+rewind it. For [transactional PostgreSQL projections](postgres-transactional-projections.md),
+list both names explicitly in the selection and use a new selection identity
+when rebuilding. Custom backends must [match all the names](custom-backend.md)
+before limiting a page.
 
 ## Make an incompatible change
 
@@ -153,12 +191,12 @@ projectors, and mark it in a doc comment as read-only history.
 
 Removing it from the enum has the effect of an
 [unknown variant](#make-an-additive-change): commands over any stream that
-contains it fail, and projections never receive it. You could drop it only
-if no stored event used it, and EventCore has no tool that rewrites or
-deletes stored events. The gaps in the backends' protection of stored events
-([#79](https://github.com/jwilger/eventcore/issues/79) on PostgreSQL,
-[#89](https://github.com/jwilger/eventcore/issues/89) on SQLite) are not a
-supported way to remove them.
+contains it fail, and projections stop when they reach it by default. You
+can drop it only if no stored event uses it. EventCore has no tool that
+rewrites or deletes stored events. The [PostgreSQL](postgres.md#what-the-migrations-create)
+and [SQLite](sqlite.md#protect-stored-events) migrations after 3.1.0 install
+triggers to prevent direct SQL edits. Keep the old variant readable rather
+than disabling those protections.
 
 ## What EventCore does not provide
 
@@ -169,8 +207,10 @@ that serde attributes and new variants cannot express, write a custom
 `Deserialize` implementation for the field or variant; it runs on both read
 paths, because both go through serde.
 
-Command-state snapshots are a second stored schema with their own versioning
-rule; see [Command-state snapshots](../concepts/snapshots.md).
+Unlike an event, a [command-state snapshot](../concepts/snapshots.md) can
+be rebuilt if it fails to decode. Still bump the shape version in the
+[snapshot ID](../concepts/snapshots.md#choosing-the-snapshot-id) when old
+state could decode successfully but mean something different.
 
 ## Test a schema change before you ship it
 
@@ -185,10 +225,24 @@ deserializes it:
 A test that builds the event from today's Rust type and round-trips it says
 nothing about yesterday's events, so the fixture must be text.
 
-> **Warning:** `InMemoryEventStore` cannot stand in for a real store here.
-> Its stream reads return the Rust value they were given and never parse
-> JSON ([#101](https://github.com/jwilger/eventcore/issues/101);
-> [Events](../concepts/events.md) explains), so a compatible change can fail
-> and an incompatible one can pass. For an end-to-end test of a schema change
-> use a backend that stores JSON: `SqliteEventStore::in_memory()` needs no
-> files and no server ([Run on SQLite](sqlite.md)).
+Also test the command end to end: write an event with the old type, then
+run the new command against the same `InMemoryEventStore`, as in the
+[additive change](#make-an-additive-change). Check the decision, not just
+that decoding succeeded.
+
+## Upgrading in-memory tests from 3.1.0
+
+`InMemoryEventStore` used to return the original Rust values on command
+reads. Rerun tests that append events and then read them back. Two results
+may change:
+
+- A read of the **same type** may now fail with `DeserializationFailed` or
+  return a different value. Check that `Serialize` writes everything
+  `Deserialize` needs. For example, if `#[serde(skip_serializing)]` omits a
+  required field, store the field or supply a default that preserves the
+  meaning of the event.
+- A read of a **different type** may now succeed. Neither the writer's Rust
+  type nor `event_type_name` protects against a mix-up. If a test needs to
+  distinguish two facts, give them distinct tags in the JSON, for example
+  by making them variants of one enum. To test a decode failure, use a
+  payload the reader actually rejects.

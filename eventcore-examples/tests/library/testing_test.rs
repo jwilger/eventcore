@@ -54,7 +54,7 @@ fn a_fourth_loan_is_refused() {
     let outcome = command.handle(state);
 
     // Then it is refused for the loan limit
-    let error = outcome.err().expect("the loan is refused");
+    let error = outcome.expect_err("the loan is refused");
     assert_eq!(refusal(&error), Some(&LibraryError::LoanLimitReached));
 }
 // ANCHOR_END: pure_refused

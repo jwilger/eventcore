@@ -2,6 +2,7 @@
 name = "eventcore-examples"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Integration tests and example applications for EventCore"
 license.workspace = true
 repository.workspace = true
@@ -28,6 +29,6 @@ serde_json = "1.0"
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio-rustls", "postgres"] }
 tempfile = "3"
 thiserror = "2.0.18"
-tokio = { version = "1.52.1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tokio = { version = "1.52.1", features = ["rt-multi-thread", "macros", "time", "sync", "test-util"] }
 tokio-util = "0.7"
 uuid = { version = "1.23.1", features = ["v7"] }

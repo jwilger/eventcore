@@ -33,15 +33,23 @@ The command-line program runs the design check on a TEML document (version
 beta-001). It reads the model and never your application code.
 
 ```sh
-cargo install eventcore-check --version 3.1.0 --features experimental-teml --locked
+# From the root of this checkout:
+cargo install --path eventcore-check --features experimental-teml --locked
+eventcore-check --help
+eventcore-check --version
 ```
 
 ```text
-eventcore-check [--exact-givens] [--grouped] [--sources] ROOT.teml.yaml
+eventcore-check [--exact-givens] [--grouped] [--sources] [--] ROOT.teml.yaml
 ```
 
-The program takes exactly one file, and the flags must come before it. It
-prints the document's revision, a SHA-256 fingerprint of the root file and
+Use `-h`/`--help` for usage or `-V`/`--version` for the installed version.
+Both print to standard output without reading a file. These options are new
+since 3.1.0. To check a model, pass exactly one file, with flags before or
+after it. Use `--` before a file name starting with `-`, for example
+`eventcore-check --grouped -- -draft.yaml`. Unknown flags are usage errors.
+
+The program prints the document's revision, a SHA-256 fingerprint of the root file and
 every included file, with the number of scenarios, and ends with a summary
 line. Both go to standard output. Findings go to standard error, one per
 line. Each finding is a question, because the tool cannot tell a mistake from
@@ -52,23 +60,28 @@ the command.
 | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--exact-givens` | Adds a stricter pass, which can add findings: each Given event must match, property for property, an event that some successful scenario asserts in its Then                                                                                       |
 | `--grouped`      | Prints each distinct message once, with its number of occurrences and every location. Changes neither the findings nor the exit code                                                                                                               |
-| `--sources`      | Lists on standard output each direct source the tool found, up to 500. A source is a coincidence of name, type and value in one example and does not show that the implementation copies the value. Changes neither the findings nor the exit code |
+| `--sources`      | Lists up to 500 source candidates, including declared origins and derivations. They do not prove actual use. Changes neither the findings nor the exit code                                                                                        |
 
 | Exit code | Meaning                                                     |
 | --------- | ----------------------------------------------------------- |
-| `0`       | The file loaded and there are no findings                   |
+| `0`       | No findings, or help or version printed                     |
 | `1`       | The file loaded and there is at least one finding to review |
 | `2`       | Wrong usage, or the input could not be read or was rejected |
 
-There is no `--help` or `--version`; run the program with no arguments to
-print the usage line
-([#97](https://github.com/jwilger/eventcore/issues/97)). The tool has no way
-to record that a finding was reviewed and accepted
-([#110](https://github.com/jwilger/eventcore/issues/110)), so a model with one
-computed value exits `1` on every run. So does a model with an automation
-slice, because the design check reports a finding for every event such a slice
-lists ([#134](https://github.com/jwilger/eventcore/issues/134)). Gate CI on the list
-of findings staying the same, not on its being empty.
+The checkout adds three experimental extensions not in 3.1.0:
+
+- Declare each screen input on its trigger with `x-eventcore-origins: {title: entered}`
+  (`entered`, `observed` or `displayed`).
+- Declare computed fields on a decision with `x-eventcore-derived: {LoanOpened: {due: [today]}}`.
+  The check requires the named When inputs but does not verify the calculation.
+- Add `x-eventcore-handler` with a unique binding `name` and its own change
+  `specs` to an automation slice. Both the selection of the command and the
+  handler's successful decision need grounded histories to establish an event.
+
+All remaining findings affect the exit status, including separate warnings
+for exceeding 500 findings and for incomplete analysis. Truncating the list
+of source candidates does not. See the [guide](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/experimental/eventcore-check.md)
+for examples. Use a matching checkout for these extensions.
 
 ## Check real behavior in a test
 
@@ -85,7 +98,9 @@ An `Application` is the set of bindings you choose to check, each registered
 under the name of the slice it implements. A binding names a command type, its
 refusal type, and a `Scope` that states which events may reach the command,
 which it may commit, and who may trigger it. Nothing is discovered
-automatically.
+automatically. On main, use `Binding::with_rejections` to limit a shared
+refusal enum to the variants a command may return. By default every variant
+needs coverage. A refusal outside the selected set fails the run.
 
 ```rust
 use eventcore_check::teml::Workflow;

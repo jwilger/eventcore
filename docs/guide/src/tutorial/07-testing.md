@@ -36,7 +36,10 @@ first test:
 
 The Given is a list of events, folded with the command's own `apply` from
 `State::default()`, and the When is `handle`. No store, no runtime and no
-`async` are involved, so this is an ordinary `#[test]`.
+`async` are involved, so this is an ordinary `#[test]`. You can call
+`expect_err` or `unwrap_err` directly on the result of `handle`: after
+3.1.0, `NewEvents<E>` implements `Debug` whenever `E` does. `LibraryEvent`
+derives it, so a failed assertion can print the unexpected events.
 
 The three loans in the Given name copies 1, 2 and 3 without acquiring those
 copies or recording their `CopyLent` events. A specification lists the facts
@@ -49,11 +52,6 @@ For a specification that succeeds, convert the returned `NewEvents` into a
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/library/testing_test.rs:pure_allowed}}
 ```
-
-`NewEvents` does not implement `Debug`
-([#76](https://github.com/jwilger/eventcore/issues/76)), which is why the
-refused test takes the error with `.err()` before unwrapping it: `expect_err`
-on the result of `handle` does not compile.
 
 A read model can be tested the same way, because its fold is a plain method
 too. The Given is a list of events and the Then is what the read model
@@ -78,15 +76,15 @@ Add the testing crate as a development dependency. The dependency sections of
 ```toml
 [dependencies]
 chrono = { version = "0.4", features = ["serde"] }
-eventcore = "3.1"
-eventcore-types = "3.1"
+eventcore = { git = "https://github.com/jwilger/eventcore", branch = "main" }
+eventcore-types = { git = "https://github.com/jwilger/eventcore", branch = "main" }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
-eventcore-memory = "3.1"
-eventcore-testing = "3.1"
+eventcore-memory = { git = "https://github.com/jwilger/eventcore", branch = "main" }
+eventcore-testing = { git = "https://github.com/jwilger/eventcore", branch = "main" }
 ```
 
 [`TestScenario`](https://docs.rs/eventcore-testing/latest/eventcore_testing/struct.TestScenario.html)
@@ -103,14 +101,18 @@ policy, and collects the store's events for the assertions. Add both tests to
 {{#include ../../../../eventcore-examples/tests/library/testing_test.rs:scenario_refused}}
 ```
 
-`TestScenario` suits a specification of one command, and two of its habits
-shape how you write one. `then_events` compares against every event in the
-store, the Given events included, in the order they were stored, so the
-expected list starts with the Givens. It gathers them with one batch-mode
-projection and so sees at most the first 1,000. `failed_with` compares the
-two errors' `Display` text and not their types, so it passes for any error
-whose message matches. A scenario also ends with its command: for a sequence
-of commands, or to assert on a read model, use a store directly.
+`TestScenario` suits a specification of one command. `then_events` compares
+against the collected events of the command's event type in storage order,
+so the expected list starts with the Givens. `failed_with` compares the two
+errors' `Display` text and not their types, so it passes for any error whose
+message matches. For a sequence of commands, or to assert on a read model,
+use a store directly.
+
+The collector reads in batch mode until a page comes back empty. **After
+3.1.0**, if the projection fails, `when` panics with the error rather than letting
+an assertion pass on partial history. This is distinct from a command refusal:
+`failed_with` cannot match it. To test a decoding or delivery error itself,
+run the collector directly and check the result of `run_projection`.
 
 ## Collect events with `EventCollector`
 
@@ -123,11 +125,20 @@ events of all streams in delivery order.
 {{#include ../../../../eventcore-examples/tests/library/testing_test.rs:collector}}
 ```
 
-Like any projector it has a name, and the name is always `event-collector`,
-so every collector on one store shares one checkpoint and one leadership lock
-([#65](https://github.com/jwilger/eventcore/issues/65)): a second collector
-run on the same store receives only the events recorded after the first run.
-One run in batch mode also delivers at most 1,000 events.
+**After 3.1.0**, `EventCollector::new` gives each collector a fresh name and
+`named` lets you choose one. Two collectors with different names can
+read the same history independently, even at the same time. Use a fresh vector
+for each assertion: a collector appends to the vector you give it.
+
+To collect only new events, use `EventCollector::named("loans", collected.clone())`
+for both runs. By default the second run resumes from the first run's
+checkpoint, even with an empty vector. To reread the whole history under
+that name, use a fresh vector and `ProjectionConfig::default().from_beginning()`.
+The two runs share a leadership lock, so run them in sequence.
+
+Version 3.1.0 used `"event-collector"` for every collector. Specify
+that name only to resume a compatible checkpoint. For the file store,
+[rebuild instead](../how-to/file-store.md#recover-a-file-projection).
 
 ## Force conflicts with `DeterministicConflictStore`
 
@@ -136,9 +147,10 @@ The `RacingStore` of
 real conflict by changing a stream. When a test only needs a command to be
 retried a known number of times,
 [`DeterministicConflictStore`](https://docs.rs/eventcore-testing/latest/eventcore_testing/struct.DeterministicConflictStore.html)
-is simpler. It wraps a store and answers the first *n* appends with a version
-conflict, whatever they contain, then passes reads and appends through. The
-last test in `src/testing_test.rs` uses it:
+is simpler. It reports a version conflict on the first *n* appends that
+register a stream. Checking a version without writing any events counts;
+an append with no streams registered does not. Reads and later appends go
+through to the store. The last test in `src/testing_test.rs` uses it:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/library/testing_test.rs:injected_conflicts}}
@@ -150,12 +162,12 @@ suitable for testing retry limits and whatever your application does with
 `ConcurrencyError`, and unsuitable for testing that a rule holds under
 concurrency, where something has to change between the read and the write.
 
-The wrapper forwards only `read_stream` and `append_events`. It does not
-forward the methods behind
-[command-state snapshots](../concepts/snapshots.md), so a command that uses
-them runs without them when wrapped, with no error
-([#92](https://github.com/jwilger/eventcore/issues/92)). It also implements
-only `EventStore`, so you cannot run a projection through it.
+**After 3.1.0**, the wrapper preserves
+[command-state snapshots](../concepts/snapshots.md). To check what committed,
+pass `&store` to `run_projection` with an `EventCollector` as above. With a
+backend such as `InMemoryEventStore` that supports projections, the wrapper
+passes the whole run through without injecting faults. To inspect the
+backend directly, call `store.inner()`.
 
 ## Which test for which question
 

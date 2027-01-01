@@ -42,35 +42,17 @@ To address these forces we are adopting a single-pass queue protocol that still 
 
 3. **Queue-Based Executor Flow**
 
-   Instead of a re-execution loop, `execute()` maintains three collections for the duration of a single attempt:
-   - `VecDeque<StreamId>` queue seeded with statically declared streams
-   - `HashSet<StreamId>` named `scheduled` to deduplicate enqueued IDs
-   - `HashSet<StreamId>` named `visited` to guarantee each stream is read once per attempt
+   `execute()` maintains a `StreamQueue` per attempt. A `VecDeque<StreamId>` holds pending IDs in FIFO order. A `HashSet<StreamId>` tracks every scheduled ID, including those already read. Declarations and discoveries use the same insertion rule: ignore duplicates and reject the first distinct ID over `RetryPolicy::max_streams` (default 1,024).
 
    Pseudocode:
 
    ```rust
-   let resolver = command.stream_resolver();
-   let mut queue = VecDeque::from(static_streams);
-   let mut scheduled = HashSet::from(static_streams);
-   let mut visited = HashSet::new();
-
-   while let Some(stream_id) = queue.pop_front() {
-       if !visited.insert(stream_id.clone()) {
-           continue;
-       }
-
-       let reader = store.read_stream(stream_id.clone()).await?;
-       fold_events_into_state(&mut state, reader);
-       expected_versions.insert(stream_id.clone(), reader.current_version());
-
-       if let Some(resolver) = resolver {
-           for related in resolver.discover_related_streams(&state) {
-               if scheduled.insert(related.clone()) {
-                   queue.push_back(related);
-               }
-           }
-       }
+   let mut streams = StreamQueue::new(&command.stream_declarations(), policy.max_streams)?;
+   while let Some(id) = streams.pending.pop_front() {
+       let reader = store.read_stream(id.clone()).await?;
+       let count = fold_events_into_state(&mut state, reader).await?;
+       expected_versions.insert(id, StreamVersion::new(count));
+       streams.discover(&command, &state)?;
    }
    ```
 
@@ -89,7 +71,7 @@ To address these forces we are adopting a single-pass queue protocol that still 
 - **Type-First**: StreamResolver stays generic over `State`, so commands operate on rich domain types rather than infrastructure primitives.
 - **Readability**: A single queue loop is easier to reason about than explicitly rewinding to “Phase 2” multiple times.
 - **Performance**: Avoiding redundant reads dramatically reduces I/O for large streams while still providing complete history for newly discovered streams.
-- **Determinism**: FIFO ordering coupled with a visited set produces predictable logs and simplifies testing (see `tests/I-007-dynamic_stream_discovery_test.rs`).
+- **Determinism**: FIFO ordering with a scheduled set gives predictable read order (see `eventcore/tests/dynamic_stream_discovery_test.rs`).
 - **Retry Safety**: Because retries reconstruct the queue from scratch, discovery uses the latest state and avoids stale stream sets.
 
 ## Consequences
@@ -104,12 +86,12 @@ To address these forces we are adopting a single-pass queue protocol that still 
 
 ### Negative
 
-- The queue adds more data structures (VecDeque + two HashSets) to the executor, increasing heap allocations slightly.
-- Discovery bugs that emit unbounded unique IDs will still enqueue indefinitely; developers must test resolvers thoroughly.
-- Instrumentation must be careful to log both scheduled and visited sets for observability.
+- The queue and scheduled set retain IDs until the attempt ends.
+- A command that needs more than the configured budget fails with `CommandError::ValidationError` naming the limit and first excess ID. This also applies to snapshot reconstruction. A stale cache alone cannot fail the command: if the cache exceeds the limit, replay from events before deciding.
+- Resolvers must still return promptly. The queue cannot limit work inside a resolver.
 
 ## Supersession Notes
 
 - ADR-009 still documents the motivations for introducing StreamResolver and the guarantees it must uphold.
-- ADR-014 replaces the executor orchestration portion of ADR-009 with the queue/visited design outlined above.
+- ADR-014 replaces the executor orchestration portion of ADR-009 with the bounded queue design outlined above.
 - Future changes to discovery should build on this ADR unless they fundamentally alter the queue semantics, in which case a subsequent ADR must supersede ADR-014 explicitly.

@@ -19,6 +19,53 @@ impl Event for TestEvent {
 }
 
 #[test]
+fn store_error_equality_ignores_only_the_backend_source() {
+    use EventStoreError::*;
+    let stream_id = StreamId::try_new("orders").unwrap();
+    let errors = [
+        ConflictingExpectedVersions {
+            stream_id: stream_id.clone(),
+            first_version: StreamVersion::new(1),
+            second_version: StreamVersion::new(2),
+        },
+        UndeclaredStream {
+            stream_id: stream_id.clone(),
+        },
+        SerializationFailed {
+            stream_id: stream_id.clone(),
+            detail: "invalid".into(),
+        },
+        DeserializationFailed {
+            stream_id: stream_id.clone(),
+            detail: "invalid".into(),
+        },
+        DeserializationFailed {
+            stream_id: stream_id.clone(),
+            detail: "missing".into(),
+        },
+        VersionConflict {
+            stream_id,
+            expected: StreamVersion::new(1),
+            actual: StreamVersion::new(2),
+        },
+        EventStoreError::store_failure(Operation::ReadEvents, "unavailable"),
+        EventStoreError::store_failure(Operation::ReadStream, "unavailable"),
+    ];
+    for (i, left) in errors.iter().enumerate() {
+        for (j, right) in errors.iter().enumerate() {
+            assert_eq!(left == right, i == j, "{left:?} vs {right:?}");
+        }
+    }
+    assert_eq!(
+        EventStoreError::store_failure(Operation::ReadEvents, "unavailable"),
+        StoreFailure {
+            operation: Operation::ReadEvents,
+            source: None
+        },
+    );
+}
+
+#[test]
 fn stream_writes_accepts_duplicate_stream_with_same_expected_version() {
     let stream_id =
         StreamId::try_new("duplicate-stream-same-version".to_string()).expect("valid stream id");

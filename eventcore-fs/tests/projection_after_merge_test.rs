@@ -14,10 +14,10 @@
 
 use std::path::Path;
 
-use eventcore_fs::{FileEventStore, ResolutionOutcome};
+use eventcore_fs::{FileCheckpointStore, FileEventStore, ResolutionOutcome};
 use eventcore_types::{
-    BatchSize, Event, EventFilter, EventPage, EventReader, EventStore, StreamId, StreamPosition,
-    StreamVersion, StreamWrites,
+    BatchSize, CheckpointStore, Event, EventFilter, EventPage, EventReader, EventStore,
+    EventStoreError, Operation, StreamId, StreamPosition, StreamVersion, StreamWrites,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
@@ -96,6 +96,232 @@ async fn drain(
     (texts, cursor)
 }
 
+async fn assert_rebuild_required(store: &FileEventStore, position: StreamPosition) {
+    let page = EventPage::after(position, BatchSize::new(1));
+    let filter = EventFilter::all().with_event_type("not-present".to_string());
+    assert!(
+        matches!(
+            store.read_events::<Note>(filter, page).await,
+            Err(EventStoreError::StoreFailure {
+                operation: Operation::ReadEvents,
+                source: Some(cause),
+            }) if cause.to_string().contains("checkpoint")
+        ),
+        "validate before filtering"
+    );
+    assert!(
+        matches!(
+            store
+                .read_event_results::<Note>(EventFilter::all(), page)
+                .await,
+            Err(EventStoreError::StoreFailure {
+                operation: Operation::ReadEvents,
+                source: Some(cause),
+            }) if cause.to_string().contains("checkpoint")
+        ),
+        "the runner must also stop"
+    );
+}
+
+async fn repeat_decision(stale_stage: bool, decision_seen_first: bool) {
+    use std::fs;
+
+    // Given: two branches and a deterministic decision, kept across checkouts.
+    let root = TempDir::new().expect("root");
+    let peer = TempDir::new().expect("peer");
+    let stream = StreamId::try_new("notes").expect("stream");
+    for (dir, text) in [(&root, "one"), (&peer, "two")] {
+        let store = FileEventStore::open(dir.path()).expect("open");
+        append(&store, &stream, 0, text).await;
+    }
+    union_events(peer.path(), root.path());
+    let resolve = |_: &eventcore_fs::ForkContext<Note>| {
+        ResolutionOutcome::Resolve(vec![Note {
+            stream_id: stream.clone(),
+            text: "decision".into(),
+        }])
+    };
+    let store = FileEventStore::open(root.path()).expect("merged");
+    let _ = store.reconcile(resolve).await.expect("decide");
+    let original = drain(&store, None).await;
+    drop(store);
+    let events = root.path().join("events");
+    let file = fs::read_dir(&events)
+        .expect("files")
+        .map(|entry| entry.expect("entry").path())
+        .find(|path| {
+            fs::read_to_string(path)
+                .expect("transaction")
+                .contains("decision")
+        })
+        .expect("decision");
+    if decision_seen_first {
+        // A partial checkout first exposed the child without its parents.
+        fs::remove_dir_all(root.path().join("index")).expect("clear local order");
+        let hidden = root.path().join("hidden");
+        fs::rename(&events, &hidden).expect("hide history");
+        fs::create_dir(&events).expect("events");
+        let _ = fs::copy(hidden.join(file.file_name().expect("name")), &file).expect("copy");
+        drop(FileEventStore::open(root.path()).expect("partial checkout"));
+        fs::remove_dir_all(&events).expect("remove partial checkout");
+        fs::rename(&hidden, &events).expect("restore");
+    }
+    fs::remove_file(&file).expect("switch to pre-decision history");
+    if stale_stage {
+        let stage = root
+            .path()
+            .join("tmp")
+            .join(file.file_name().expect("name"))
+            .with_extension("jsonl.tmp");
+        fs::write(stage, b"partial transaction").expect("simulate crash");
+    }
+    // When: the same resolution is recorded again, followed by an append.
+    let store = FileEventStore::open(root.path()).expect("checkout");
+    let before = drain(&store, None).await.1.expect("two originals");
+    let _ = store.reconcile(resolve).await.expect("repeat decision");
+    assert!(file.exists());
+    if decision_seen_first {
+        assert_rebuild_required(&store, before).await;
+        assert_eq!(drain(&store, None).await.0[0], "decision");
+    } else {
+        assert_eq!(drain(&store, None).await, original);
+    }
+    append(&store, &stream, 3, "after").await;
+    let live = drain(&store, None).await;
+    assert_eq!(live.0.len(), 4);
+    assert_eq!(live.0.last().expect("last"), "after");
+    drop(store);
+    // Then: no duplicate log assignment, and the live cursor survives reopen.
+    let reopened = FileEventStore::open(root.path()).expect("consistent ingestion log");
+    assert_eq!(drain(&reopened, None).await, live);
+}
+
+#[tokio::test]
+async fn repeated_decision_keeps_its_ingestion_assignment() {
+    repeat_decision(false, false).await;
+}
+
+#[tokio::test]
+async fn repeated_decision_can_precede_visible_events_in_delivery_order() {
+    repeat_decision(false, true).await;
+}
+
+#[tokio::test]
+async fn repeated_decision_is_not_blocked_by_an_abandoned_temporary_file() {
+    repeat_decision(true, false).await;
+}
+
+#[tokio::test]
+async fn rebuilding_an_index_only_preserves_cursors_with_the_same_delivered_prefix() {
+    // Given: two independent histories, one with a deeper local transaction.
+    let local = TempDir::new().expect("local");
+    let remote = TempDir::new().expect("remote");
+    let account = StreamId::try_new("account").expect("stream");
+    let other = StreamId::try_new("other").expect("stream");
+    let checkpoints = FileCheckpointStore::open(local.path()).expect("checkpoints");
+    let a = FileEventStore::open(local.path()).expect("local store");
+    append(&a, &account, 0, "a1").await;
+    append(&a, &account, 1, "a2").await;
+    let (_, cursor) = drain(&a, None).await;
+    let cursor = cursor.expect("checkpoint");
+    checkpoints.save("notes", cursor).await.expect("save");
+    append(&a, &account, 2, "a3").await;
+    drop(a);
+    std::fs::remove_dir_all(local.path().join("index")).expect("delete index");
+    let a = FileEventStore::open(local.path()).expect("same order");
+    assert_eq!(drain(&a, Some(cursor)).await.0, ["a3"]);
+    drop(a);
+    let b = FileEventStore::open(remote.path()).expect("other store");
+    append(&b, &other, 0, "b1").await;
+    drop(b);
+
+    // When: b1 at depth zero sorts before a2 on a canonical rebuild.
+    union_events(remote.path(), local.path());
+    std::fs::remove_dir_all(local.path().join("index")).expect("lose local order");
+    let a = FileEventStore::open(local.path()).expect("new order");
+    let saved = checkpoints
+        .load("notes")
+        .await
+        .expect("load")
+        .expect("saved");
+
+    // Then: reject the old position instead of skipping b1 or repeating a2.
+    assert_rebuild_required(&a, saved).await;
+    let (mut all, _) = drain(&a, None).await;
+    all.sort();
+    assert_eq!(all, ["a1", "a2", "a3", "b1"]);
+}
+
+#[tokio::test]
+async fn restored_branch_changes_the_prefix_even_when_the_checkpoint_event_is_unchanged() {
+    // Given: a feature event that is ingested but not yet projected.
+    let root = TempDir::new().expect("local");
+    let events = root.path().join("events");
+    let store = FileEventStore::open(root.path()).expect("feature");
+    append(
+        &store,
+        &StreamId::try_new("feature").expect("stream"),
+        0,
+        "feature",
+    )
+    .await;
+    let (_, feature) = drain(&store, None).await;
+    drop(store);
+    let file = std::fs::read_dir(&events)
+        .expect("events")
+        .next()
+        .expect("entry")
+        .expect("file")
+        .path();
+    let parked = root.path().join("parked");
+    std::fs::rename(&file, &parked).expect("switch to main");
+    let store = FileEventStore::open(root.path()).expect("main");
+    assert_rebuild_required(&store, feature.expect("feature position")).await;
+    append(
+        &store,
+        &StreamId::try_new("main").expect("stream"),
+        0,
+        "main",
+    )
+    .await;
+    let (seen, main) = drain(&store, None).await;
+    assert_eq!(seen, ["main"]);
+    let main = main.expect("main position");
+    drop(store);
+    let store = FileEventStore::open(root.path()).expect("still main");
+    assert!(drain(&store, Some(main)).await.0.is_empty());
+    drop(store);
+
+    // When: the feature returns behind the very same main event and sequence.
+    std::fs::rename(parked, file).expect("merge feature");
+    let store = FileEventStore::open(root.path()).expect("merged");
+
+    // Then: the old model needs a replay, not a successful empty poll.
+    assert_rebuild_required(&store, main).await;
+    let (seen, merged) = drain(&store, None).await;
+    assert_eq!(seen, ["feature", "main"]);
+    assert_ne!(merged, Some(main));
+}
+
+#[tokio::test]
+async fn a_legacy_sequence_alone_is_not_evidence_of_a_matching_prefix() {
+    // Given: an event and a pre-upgrade checkpoint for its sequence.
+    let root = TempDir::new().expect("root");
+    let store = FileEventStore::open(root.path()).expect("store");
+    append(
+        &store,
+        &StreamId::try_new("notes").expect("stream"),
+        0,
+        "one",
+    )
+    .await;
+    let legacy = StreamPosition::new(uuid::Uuid::from_u128(1 << 64));
+    // When / Then: resume fails closed; a fresh replay gives usable progress.
+    assert_rebuild_required(&store, legacy).await;
+    let (_, current) = drain(&store, None).await;
+    assert!(drain(&store, current).await.0.is_empty());
+}
+
 #[tokio::test]
 async fn live_projection_does_not_miss_a_merge_introduced_earlier_event() {
     let dir_a = TempDir::new().expect("temp a");
@@ -124,8 +350,8 @@ async fn live_projection_does_not_miss_a_merge_introduced_earlier_event() {
     }
 
     // A's live projection consumes everything it currently has.
+    let a = FileEventStore::open(dir_a.path()).expect("reopen a for projection");
     let cursor = {
-        let a = FileEventStore::open(dir_a.path()).expect("reopen a for projection");
         let (seen, cursor) = drain(&a, None).await;
         assert_eq!(
             seen,
@@ -138,8 +364,11 @@ async fn live_projection_does_not_miss_a_merge_introduced_earlier_event() {
     // The merge: B's files arrive at A, and A reconciles the fork, appending a
     // compensation event as a new head.
     union_events(dir_b.path(), dir_a.path());
+    a.refresh().await.expect("ingest remote");
+    a.refresh().await.expect("rescan unchanged files");
+    assert_eq!(a.status().expect("status").forks().len(), 1);
+    assert_eq!(a.detect_forks().expect("forks").len(), 1);
     {
-        let a = FileEventStore::open(dir_a.path()).expect("reopen merged a");
         let _ = a
             .reconcile::<Note, _>(|context| {
                 ResolutionOutcome::Resolve(vec![Note {
@@ -156,8 +385,12 @@ async fn live_projection_does_not_miss_a_merge_introduced_earlier_event() {
     // but its local-ingestion position is larger, so the projection must still
     // observe it — and must not reprocess already-seen events.
     {
-        let a = FileEventStore::open(dir_a.path()).expect("reopen a for second poll");
-        let (more, _) = drain(&a, cursor).await;
+        assert_eq!(a.topology_generation().expect("joined both tips"), 1);
+        let (more, after) = drain(&a, cursor).await;
+        assert_eq!(more, ["from-B", "merged"]);
+        drop(a);
+        let reopened = FileEventStore::open(dir_a.path()).expect("reopen");
+        assert!(drain(&reopened, after).await.0.is_empty());
         assert!(
             more.contains(&"from-B".to_string()),
             "the merge-introduced earlier event must not be missed, saw {more:?}"

@@ -59,12 +59,13 @@ pub struct CommandStateSnapshotId(String);
 ///
 /// The executor builds snapshots for commands that opt in, and an
 /// [`EventStore`](crate::EventStore) that supports them stores each one under
-/// its [`CommandStateSnapshotId`] and returns it unchanged. On a later
+/// its [`CommandStateSnapshotId`] and returns it unchanged while the covered
+/// events remain the same and in the same order. On a later
 /// execution the executor restores the state and reads each stream only after
 /// the recorded version. A snapshot is a cache of a fold: the events remain
-/// the record, and a missing snapshot costs one full fold. A snapshot that
-/// is present and cannot be read fails the command instead
-/// ([#71](https://github.com/jwilger/eventcore/issues/71)).
+/// the record. A missing snapshot, undecodable state or checkpoint, or
+/// inconsistent checkpoint versions cost one full fold. Operational storage
+/// errors still fail the command.
 ///
 /// The type serializes with serde so that a backend can store it as JSON.
 /// Application code has no reason to construct or inspect one. The guide
@@ -102,7 +103,9 @@ pub struct CommandStateReplayCheckpoint {
     /// The serialized command state after that stream and all streams before
     /// it.
     pub state: Value,
-    /// The versions of the streams folded so far, this one included.
+    /// The versions of the streams folded so far, this one included. Each
+    /// version must match the same stream in the final snapshot, and no
+    /// later stream may appear here.
     pub stream_versions: HashMap<StreamId, StreamVersion>,
 }
 

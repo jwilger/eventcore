@@ -4,8 +4,9 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use eventcore::{Event, EventStream, StreamId};
-use eventcore_types::{EventStore, EventStoreError, EventStreamSlice, StreamWrites};
+use eventcore::{
+    Event, EventStore, EventStoreError, EventStream, EventStreamSlice, StreamId, StreamWrites,
+};
 use tokio::sync::Mutex;
 
 type Rival<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;

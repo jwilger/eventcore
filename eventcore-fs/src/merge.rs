@@ -1,18 +1,16 @@
 //! Merge mode (Layer 2): fork detection and the reconciliation API types
 //! (ADR-0041, ADR-0042, ADR-0045).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::HashMap;
 
 use eventcore_types::{StreamId, StreamVersion};
 use nutype::nutype;
 use uuid::Uuid;
 
-use crate::error::FsEventStoreError;
 use crate::format::TransactionHeader;
 
-/// Identifies one transaction: the UUIDv7 that also names its file under
-/// `events/`.
+/// Identifies one transaction by the UUID that names its file under `events/`.
+/// Appends use UUIDv7; new fork decisions use content-derived UUIDv8.
 ///
 /// A transaction is the set of events one append, or one fork resolution,
 /// wrote. The file is `events/<id>.jsonl`. Convert with `TransactionId::new`
@@ -39,17 +37,15 @@ pub struct TransactionId(Uuid);
 /// Forks arise when git merges the histories of two clones, since clones cannot
 /// check versions against each other. Both sides' events remain in the stream.
 /// A fork stays reported, by [`status`](crate::FileEventStore::status) and
-/// [`detect_forks`](crate::FileEventStore::detect_forks), until some transaction descends from
-/// all of its competing transactions.
-///
-/// A fork is recorded for every stream a command registered, including streams
-/// it only read, so a reported fork does not prove that either side added an
-/// event to the stream ([#81](https://github.com/jwilger/eventcore/issues/81)).
-#[derive(Debug, Clone)]
+/// [`detect_forks`](crate::FileEventStore::detect_forks), until a resolution
+/// records this stream, base, competing transactions and the writes reviewed
+/// on each branch. Reading a stream or joining histories in an ordinary
+/// append is not a decision.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Fork {
-    stream_id: StreamId,
-    base_version: StreamVersion,
-    transactions: Vec<TransactionId>,
+    pub(crate) stream_id: StreamId,
+    pub(crate) base_version: StreamVersion,
+    pub(crate) transactions: Vec<TransactionId>,
 }
 
 impl Fork {
@@ -75,7 +71,8 @@ impl Fork {
 /// This happens when a merge brought in only part of the other clone's files.
 /// The store still opens and treats the missing link as absent. The transaction
 /// stops being reported once the missing files are present and the store is
-/// opened again. Listed by [`StoreStatus::dangling`].
+/// [refreshed](crate::FileEventStore::refresh) or reopened. Listed by
+/// [`StoreStatus::dangling`].
 #[derive(Debug, Clone)]
 pub struct DanglingTransaction {
     pub(crate) transaction_id: TransactionId,
@@ -119,17 +116,43 @@ impl IntegrityFailure {
     }
 }
 
+/// A pair of concurrent transactions stamped with one working-copy identity.
+/// This can indicate shared configuration or simply two branches of one clone.
+#[derive(Debug, Clone)]
+pub struct ReplicaConflict {
+    pub(crate) replica_id: Uuid,
+    pub(crate) first: TransactionId,
+    pub(crate) second: TransactionId,
+}
+
+impl ReplicaConflict {
+    /// The identity common to both writes.
+    pub fn replica_id(&self) -> Uuid {
+        self.replica_id
+    }
+
+    /// The first transaction in canonical order.
+    pub fn first(&self) -> TransactionId {
+        self.first
+    }
+
+    /// The next transaction of this replica, not descended from the first.
+    pub fn second(&self) -> TransactionId {
+        self.second
+    }
+}
+
 /// What a store reports about its merged history, returned by
 /// [`FileEventStore::status`](crate::FileEventStore::status).
 ///
 /// The value is a snapshot taken when `status` was called. It covers the
-/// transaction files present when the store was opened and everything that
-/// store has written since; files that git added to `events/` while the store
-/// was open are not included ([#80](https://github.com/jwilger/eventcore/issues/80)).
+/// last open or [`refresh`](crate::FileEventStore::refresh) and subsequent
+/// local writes. Calling `status` does not rescan the directory.
 #[derive(Debug, Clone)]
 pub struct StoreStatus {
     pub(crate) forks: Vec<Fork>,
     pub(crate) dangling: Vec<DanglingTransaction>,
+    pub(crate) replica_conflicts: Vec<ReplicaConflict>,
     pub(crate) integrity_failures: Vec<IntegrityFailure>,
 }
 
@@ -137,6 +160,13 @@ impl StoreStatus {
     /// Returns the unsettled forks, ordered by stream and base version.
     pub fn forks(&self) -> &[Fork] {
         &self.forks
+    }
+
+    /// Returns adjacent writes in each replica's canonical history that do
+    /// not form a chain. These historical warnings do not block reconciliation
+    /// and are not counted by [`is_clean`](Self::is_clean).
+    pub fn replica_conflicts(&self) -> &[ReplicaConflict] {
+        &self.replica_conflicts
     }
 
     /// Returns the transactions with missing parents, sorted by identifier.
@@ -154,9 +184,8 @@ impl StoreStatus {
     /// Returns `true` when there are no forks, no dangling transactions and no
     /// integrity failures.
     ///
-    /// A clean status does not prove that no fork ever happened: an ordinary
-    /// append after a merge joins the competing transactions and clears the
-    /// report without settling anything ([#45](https://github.com/jwilger/eventcore/issues/45)).
+    /// Historical [`replica_conflicts`](Self::replica_conflicts) are advisory:
+    /// changing branches in one working copy can produce them legitimately.
     pub fn is_clean(&self) -> bool {
         self.forks.is_empty() && self.dangling.is_empty() && self.integrity_failures.is_empty()
     }
@@ -193,13 +222,9 @@ impl<E> ForkContext<E> {
     }
 }
 
-/// One side of a fork: the events a single competing transaction wrote to the
-/// forked stream.
-///
-/// Events the same clone appended to the stream in later transactions are not
-/// included ([#45](https://github.com/jwilger/eventcore/issues/45)); read the stream itself if the resolver needs
-/// them. A branch can be empty, when its transaction only read the stream
-/// ([#81](https://github.com/jwilger/eventcore/issues/81)).
+/// One side of a fork, starting at the competing write and including later
+/// writes to this stream on that branch. A shared suffix after the histories
+/// join is not part of either branch.
 #[derive(Debug, Clone)]
 pub struct BranchView<E> {
     pub(crate) transaction_id: TransactionId,
@@ -212,8 +237,7 @@ impl<E> BranchView<E> {
         self.transaction_id
     }
 
-    /// Returns the events that transaction wrote to the forked stream, in the
-    /// order it wrote them.
+    /// Returns the branch's events on the forked stream in canonical order.
     pub fn events(&self) -> &[E] {
         &self.events
     }
@@ -231,17 +255,36 @@ pub enum ResolutionOutcome<E> {
     Resolve(Vec<E>),
     /// Leave the fork in place for a person or a later pass.
     ///
-    /// The stream is listed in [`ReconcileReport::unresolved_streams`]. The
-    /// string is a reason for your own use; the store discards it
-    /// ([#83](https://github.com/jwilger/eventcore/issues/83)), so log it before returning.
+    /// The reason is returned in [`ReconcileReport::unresolved_forks`], not
+    /// written to disk or logged.
     Unresolvable(String),
+}
+
+/// A fork declined by the resolver and its explanation for this call only.
+#[derive(Debug, Clone)]
+pub struct UnresolvedFork {
+    pub(crate) fork: Fork,
+    pub(crate) reason: String,
+}
+
+impl UnresolvedFork {
+    /// The stream, base version and competing transactions presented for review.
+    pub fn fork(&self) -> &Fork {
+        &self.fork
+    }
+
+    /// The resolver's explanation, including an empty string if supplied.
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
 }
 
 /// What one call to [`FileEventStore::reconcile`](crate::FileEventStore::reconcile) did.
 #[derive(Debug, Clone)]
 pub struct ReconcileReport {
     pub(crate) resolved: usize,
-    pub(crate) unresolved: Vec<StreamId>,
+    pub(crate) unresolved: Vec<UnresolvedFork>,
+    pub(crate) streams: Vec<StreamId>,
 }
 
 impl ReconcileReport {
@@ -250,44 +293,16 @@ impl ReconcileReport {
         self.resolved
     }
 
-    /// Returns the stream of each fork the resolver called unresolvable, one
-    /// entry per fork.
-    pub fn unresolved_streams(&self) -> &[StreamId] {
+    /// Declined forks in resolver order. Reasons are not persisted in the store.
+    pub fn unresolved_forks(&self) -> &[UnresolvedFork] {
         &self.unresolved
     }
-}
 
-/// Returns true if `ancestor` is reachable from `descendant` via parent links.
-fn is_ancestor(
-    ancestor: Uuid,
-    descendant: Uuid,
-    headers: &HashMap<Uuid, TransactionHeader>,
-) -> bool {
-    let mut stack: Vec<Uuid> = vec![descendant];
-    let mut seen: HashSet<Uuid> = HashSet::new();
-    while let Some(current) = stack.pop() {
-        if let Some(header) = headers.get(&current) {
-            for parent in &header.parent_transaction_ids {
-                if *parent == ancestor {
-                    return true;
-                }
-                if seen.insert(*parent) {
-                    stack.push(*parent);
-                }
-            }
-        }
+    /// The stream of each declined fork, in the same order as
+    /// [`Self::unresolved_forks`]. A stream can occur more than once.
+    pub fn unresolved_streams(&self) -> &[StreamId] {
+        &self.streams
     }
-    false
-}
-
-/// A fork is resolved once some transaction descends from every one of its
-/// heads — i.e. a merge node joins the divergent branches (ADR-0042).
-fn fork_is_resolved(heads: &[Uuid], headers: &HashMap<Uuid, TransactionHeader>) -> bool {
-    headers.keys().any(|&candidate| {
-        heads
-            .iter()
-            .all(|&head| is_ancestor(head, candidate, headers))
-    })
 }
 
 /// Find transactions that reference parents not present on disk (ADR-0046).
@@ -313,87 +328,4 @@ pub(crate) fn detect_dangling_in(
     }
     dangling.sort_by_key(DanglingTransaction::transaction_id);
     dangling
-}
-
-/// Fail loud if two concurrent transactions share a `replica_id` (ADR-0044).
-///
-/// A single linear writer's transactions form a chain — every pair is in an
-/// ancestor relation. Two transactions that share a `replica_id` yet are
-/// concurrent (neither is an ancestor of the other) therefore cannot have come
-/// from one writer: the copy trap manifested. Rather than silently merging a
-/// corrupt-but-linear-looking history, surface the colliding pair.
-fn check_replica_collisions(
-    headers: &HashMap<Uuid, TransactionHeader>,
-) -> Result<(), FsEventStoreError> {
-    let mut by_replica: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
-    for header in headers.values() {
-        by_replica
-            .entry(header.replica_id)
-            .or_default()
-            .push(header.transaction_id);
-    }
-    for (replica_id, mut transactions) in by_replica {
-        if transactions.len() < 2 {
-            continue;
-        }
-        transactions.sort();
-        for i in 0..transactions.len() {
-            for j in (i + 1)..transactions.len() {
-                let (first, second) = (transactions[i], transactions[j]);
-                if !is_ancestor(first, second, headers) && !is_ancestor(second, first, headers) {
-                    return Err(FsEventStoreError::ReplicaIdentityConflict {
-                        first,
-                        second,
-                        replica_id,
-                    });
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn detect_forks_in(
-    headers: &HashMap<Uuid, TransactionHeader>,
-) -> Result<Vec<Fork>, FsEventStoreError> {
-    check_replica_collisions(headers)?;
-
-    // Group transactions by the (stream, base) they claimed to extend.
-    let mut groups: BTreeMap<(String, usize), Vec<Uuid>> = BTreeMap::new();
-    for header in headers.values() {
-        for (stream, base) in &header.stream_bases {
-            groups
-                .entry((stream.clone(), *base))
-                .or_default()
-                .push(header.transaction_id);
-        }
-    }
-
-    let mut forks: Vec<Fork> = Vec::new();
-    for ((stream, base), candidates) in groups {
-        // Two or more transactions claiming the same (stream, base) each
-        // extended the stream from that version independently — a fork. A
-        // descendant would have recorded a higher base, so same-base siblings
-        // are always concurrent.
-        if candidates.len() < 2 {
-            continue;
-        }
-        if fork_is_resolved(&candidates, headers) {
-            continue;
-        }
-        let stream_id =
-            StreamId::try_new(&stream).map_err(|error| FsEventStoreError::Corrupted {
-                path: PathBuf::from(&stream),
-                detail: format!("invalid stream id in transaction header: {error}"),
-            })?;
-        let mut transactions: Vec<TransactionId> =
-            candidates.into_iter().map(TransactionId::new).collect();
-        transactions.sort();
-        forks.push(Fork {
-            stream_id,
-            base_version: StreamVersion::new(base),
-            transactions,
-        });
-    }
-    Ok(forks)
 }

@@ -15,80 +15,139 @@ measure yourself. It assumes a service that executes commands
 EventCore emits through the [`tracing`](https://docs.rs/tracing) crate and
 installs no subscriber; without one, the output is discarded. A filter can
 target each crate by its module path: `eventcore`, `eventcore_postgres`,
-`eventcore_sqlite` or `eventcore_memory`.
+`eventcore_sqlite`, `eventcore_fs` or `eventcore_memory`.
 
 ### Commands
 
 | Kind | Level | Name or message | Fields | Emitted |
 | --- | --- | --- | --- | --- |
-| Span | INFO | `execute` | none | Around every `execute` call |
-| Event | INFO | `command execution succeeded` | none | After the append commits |
+| Span | INFO | `execute` | `command_type`, `declared_streams`, `attempts`, `outcome` | Around each command execution |
+| Event | INFO | `command execution succeeded` | none | After the append commits and the command succeeds |
 | Event | WARN | `retrying command after concurrency conflict` | `attempt`, `delay_ms`, `streams` | Before each retry's backoff sleep |
-| Event | ERROR | no message | `max_retries`, `streams` | When the last permitted attempt conflicts |
+| Event | ERROR | `command failed after exhausting retries` | `max_retries`, `streams` | When the last permitted attempt conflicts |
 
-The span records neither the command's type nor its streams, and the ERROR
-event has no message, both known defects
-([#93](https://github.com/jwilger/eventcore/issues/93)). To tell commands
-apart in traces, open your own span around the call with the fields you want;
-the `execute` span and the backend's output nest inside it.
+After 3.1.0, group traces by `command_type` (the Rust type name). The span
+records `declared_streams` from the first attempt. The retry and exhaustion
+events list the failed attempt's entire read set, including discovered streams.
+Stream IDs may contain sensitive or high-cardinality data; restrict access and
+do not use them as metric labels.
 
-A command that is refused or fails on a store error emits nothing from the
-`eventcore` crate; the error is returned and logging it is up to you.
-Commands that use
-[command-state snapshots](../concepts/snapshots.md) emit the `execute` span
-and none of the three events, a known defect
-([#63](https://github.com/jwilger/eventcore/issues/63)).
+On return, `attempts` includes the initial attempt. `outcome` is `success`,
+`refused`, `validation_error`, `store_error`, `exhausted` or `concurrency_error`
+(the last is a concurrency error returned by the command itself). Use a
+subscriber that collects span updates to see these fields on calls that
+emit no final event.
+
+The `eventcore` crate emits no event for a refusal or store failure itself;
+logging the returned error is up to you. You can still see retry warnings
+if an earlier attempt conflicted, even on an empty append.
+Commands that use [command-state snapshots](../concepts/snapshots.md) emit
+the same span and events. They also emit a WARN with `snapshot_id` if saved
+state or a replay checkpoint cannot be decoded.
+It signals a [full replay](../concepts/snapshots.md#when-a-snapshot-cannot-be-decoded),
+not a concurrency retry or a failed command.
 
 ### Projections
 
-`run_projection` opens no span. It emits these events, all at WARN:
+`run_projection` opens no span. It emits these events:
 
-| Message | Fields | Emitted |
-| --- | --- | --- |
-| `Skipping failed event` | `projector`, `position`, `error` | `on_error` returned `FailureStrategy::Skip` |
-| `Poll failure reading events` | `projector`, `error`, `consecutive_failures`, `max_failures` | A read from the store failed |
-| `Failed to save checkpoint after successful event processing` | `projector`, `position`, `error` | The checkpoint write failed; the run continues ([#60](https://github.com/jwilger/eventcore/issues/60)) |
-| `Failed to save checkpoint after skipping event` | `projector`, `position`, `error` | As above, after a skip |
+| Level | Message | Fields | Emitted |
+| --- | --- | --- | --- |
+| WARN | `Skipping failed event` | `projector`, `position`, `error` | `on_error` returned `FailureStrategy::Skip` |
+| ERROR | `projector apply failed` | `projector`, `position`, `error` | `on_error` returned `FailureStrategy::Fatal` |
+| ERROR | `projector apply failed after max retries` | `projector`, `position`, `error` | `apply` exhausted its retries |
+| ERROR | `Cannot decode selected event` | `projector`, `position`, `stream_id`, `event_type` | `on_decode_error` returned `Fatal` (the default) |
+| WARN | `Skipping undecodable event` | `projector`, `position`, `stream_id`, `event_type` | `on_decode_error` returned `Skip` |
+| WARN | `Poll failure reading events` | `projector`, `error`, `consecutive_failures`, `max_failures` | A read from the store failed |
+| WARN | `Retrying checkpoint save` | `projector`, `position`, `error`, `retry` | The runner will retry the save, not `apply` |
+| ERROR | `Checkpoint save retries exhausted` | `projector`, `position`, `error` | The runner stops without processing the next event |
+| WARN | `failed to release projection leadership` | `error` (display text) | The coordinator's `release` failed. The runner returns the original success or error |
 
-Nothing is emitted when a projection starts, acquires leadership or is
-turned away, applies or retries an event, drops an event it cannot
-deserialize, or stops. A fatal stop returns an error without the projector's
-own error and logs nothing, a known defect
-([#59](https://github.com/jwilger/eventcore/issues/59)), so your `on_error`
-is the one place that sees every failure with its cause: log and count there.
-The transactional projection runner in `eventcore::postgres::projections`
-emits no tracing output.
+`consecutive_failures` counts failed reads starting at one; `max_failures`
+is the number of retries allowed. Expect a warning even for the final failed
+read. After 3.1.0 the counter no longer overflows when the retry limit is
+`u32::MAX`.
+
+With `PostgresEventStore` the runner logs `run_projection on PostgreSQL is
+deprecated` at WARN with `projector` once per call, before acquiring leadership.
+It cannot detect which events a UUID checkpoint has missed. See
+[Move from `run_projection`](postgres-transactional-projections.md#move-from-run_projection).
+
+The runner does not otherwise log startup, leadership decisions, successful applies or
+individual `apply` retries. Count failed attempts in `on_error` if you need
+that detail. Terminal `apply` failures include the error's `Debug` output
+in both the log and the returned `ProjectionError::Failed` message. Decode
+errors include the decoder detail in the returned message, not the tracing
+fields. Treat both kinds of diagnostics as potentially sensitive.
+
+The transactional PostgreSQL runner emits `Failed to release projection
+leadership` at WARN with `projector` and `error` when final cleanup fails.
+The same warning can follow a rejected reset. The call returns its original
+outcome or error. A standalone reset that committed but failed to release
+leadership returns `ProjectionResetError::LeadershipLost` instead.
 
 ### Backends
 
 The PostgreSQL store opens the spans `postgres.read_stream`,
 `postgres.read_stream_after` and `postgres.append_events`. The SQLite store
-opens `sqlite.` spans for the same three calls and for `read_events`,
-checkpoint loads and saves, leadership acquisition, and snapshot loads and
-saves. Both emit the events below, in which `<b>` is `postgres` or `sqlite`.
+opens `sqlite.` spans for the same three calls, checkpoint loads and saves,
+leadership acquisition, and snapshot loads and saves. Its two `EventReader`
+methods share the `sqlite.read_events` span. The two stores emit the events
+below, in which `<b>` is `postgres` or `sqlite`.
 At INFO a command that reads two streams produces four lines, so filter these
-targets to WARN in production. The file store emits nothing, and the
-in-memory store emits one ERROR, when a poisoned lock prevents releasing
+targets to WARN in production. The file store logs append I/O failures and
+[ingestion and checkpoint problems](file-store.md#recover-a-file-projection).
+It logs snapshot I/O failures at ERROR with `operation` and `error`. A missing
+snapshot is a normal cache miss. PostgreSQL, SQLite and the file store warn
+when they cannot parse a snapshot record and treat it as missing. The file
+store also warns for legacy snapshot files.
+The in-memory store emits one ERROR, when a poisoned lock prevents releasing
 leadership.
 
 | Event | Level | Fields |
 | --- | --- | --- |
 | `[<b>.read_stream] reading events from <b>` | INFO | `stream` |
 | `[<b>.append_events] appending events to <b>` | INFO | `stream_count`, `event_count` |
-| `[<b>.version_conflict] optimistic concurrency check failed` | WARN | `stream`, `expected`, `actual`; on PostgreSQL, `error` alone when the database reports the conflict |
+| `[<b>.version_conflict] optimistic concurrency check failed` | WARN | `stream`, `expected`, `actual` |
 | `[postgres.database_error] database operation failed` | ERROR | `error`, `operation` |
-| `failed to release advisory lock on drop` (PostgreSQL) | WARN | `lock_key`, `error` |
 | `[sqlite.<operation>] ... failed`, one per failed database step | ERROR | `error` |
 | `[sqlite] spawn_blocking task failed` | ERROR | `error`, `operation` |
-| `[sqlite.coordination_guard] lock poisoned, cannot release leadership` | ERROR | `subscription` |
+| `[sqlite.coordination_guard] lock poisoned, cannot release leadership` (in-memory coordination only) | ERROR | `subscription` |
 
-Reads through `read_stream_after`, which snapshot-enabled commands use, log
-nothing, and neither does an append that carries no events.
+The PostgreSQL [event-store migrator](postgres.md#when-to-run-them) emits
+`waiting for the EventCore event-store migration lock` at INFO **before**
+requesting its transaction-scoped advisory lock. The projection migrator logs
+`waiting for the EventCore projection migration lock` with `component` at the
+same point. Neither message implies contention or a stalled startup.
 
-`EventStoreError::StoreFailure { operation }` names the step that failed and
-drops the cause ([#95](https://github.com/jwilger/eventcore/issues/95)). For
-a failed read or append, the backend's ERROR event is the only place the
-database error appears, so do not filter these targets out entirely.
+Reads through `read_stream_after`, which snapshot-enabled commands use,
+omit the INFO event for `read_stream`. Do not count appends as events
+written: an empty append checks versions without recording an event.
+
+## Diagnose a store failure
+
+Import `EventStoreError` and `Operation` from `eventcore`.
+Match `EventStoreError::StoreFailure { operation, .. }` and use the
+[operation's display name](../reference/errors.md#eventstoreerror) as a
+metric label. For example, `read_stream` identifies a single-stream read,
+`read_events` a global projection read. Count `load_command_state_snapshot`
+and `save_command_state_snapshot` separately from reads and appends.
+
+If `err` is a `CommandError::EventStoreError`, bring `std::error::Error`
+into scope. `err.source()` gives you the store error;
+`err.source().and_then(|store| store.source())` gives you the cause, if
+present. For example, if PostgreSQL denies permission to insert an event,
+you can downcast the cause to `eventcore::postgres::Error` without a direct
+SQLx dependency or a tracing subscriber. The store error's `Display` says
+only `append_events operation failed`.
+Keep source chains and `Debug` output in restricted diagnostics:
+they can contain database details, paths or application data. Do not send
+them to clients or use them as metric labels.
+
+For a direct `EventReader` call, inspect the returned store error's source.
+`run_projection` instead formats the page error for its poll warning and
+`ProjectionError::Failed` message. Keep the backend's error logs or capture
+the source in a reader wrapper if you need the cause there.
 
 ## Count retries with a metrics hook
 
@@ -109,10 +168,11 @@ here stand in for those of your metrics library.
 The hook receives a
 [`RetryContext`](https://docs.rs/eventcore/latest/eventcore/struct.RetryContext.html).
 `streams` lists every stream the failed attempt read, declared and
-discovered, in the order they were read (for a snapshot-enabled command, the
-declared streams only). `attempt` is the number of the retry, starting at 1.
+discovered, in read order, including snapshot tail reads.
+`attempt` is the number of the retry, starting at 1.
 `delay_ms` is the exact delay the command is about to sleep for, which for
-exponential backoff is the value after jitter.
+exponential backoff is the value after jitter and the `max_delay` cap.
+Fixed delays are unaffected by either.
 
 The hook runs synchronously on the task executing the command, before the
 sleep, so it must return quickly. It is not called for a first attempt, on
@@ -130,38 +190,43 @@ that is in what `execute` returns, so a thin wrapper gives you the rest:
 On success,
 [`ExecutionResponse::attempts`](https://docs.rs/eventcore/latest/eventcore/struct.ExecutionResponse.html#method.attempts)
 is 1 when the first attempt committed and one more for each retry; a
-histogram of it shows how contended your streams are. The number inside
-`ConcurrencyError` is the policy's retry limit, one less than the attempts
-made. Time the call in the same wrapper, and keep refusals out of your error
+histogram of it shows how contended your streams are. When the executor
+exhausts retries, the number inside `ConcurrencyError` is the policy's retry
+limit, one less than the attempts made. Time the call in the same wrapper, and keep refusals out of your error
 rate: a refused command is the system working.
 
 ## What to alert on
 
-Alert on retry exhaustion: any `ConcurrencyError` is a command abandoned
-after every attempt conflicted. A steady rate means many commands contend for
-one stream; the `streams` field of the ERROR event or of the hook's context
-says which, and
+Alert on the `command failed after exhausting retries` event or the span's
+`outcome="exhausted"`. A command can return `ConcurrencyError` itself, so
+counting that variant alone can overstate contention. A steady rate of
+exhaustion suggests many commands contend for one stream. The `streams`
+field lists the candidates, not the particular stream that conflicted, and
 [Concurrency and retries](../concepts/concurrency.md#stream-design-decides-contention)
 has the remedies. Retries per executed command is the early warning, because
-it rises well before commands start failing. On PostgreSQL a command that
-exhausts its retries every time may be hitting a database error that the
-store [misreports as a conflict](postgres.md#failure-modes)
-([#105](https://github.com/jwilger/eventcore/issues/105)).
+it rises well before commands start failing. PostgreSQL logs an application
+constraint or trigger rejection as `[postgres.database_error]`, not as a
+[version conflict](postgres.md#failure-modes).
 
 Alert on store errors. `EventStoreError::StoreFailure` is usually an
-infrastructure failure; on SQLite it is also how an append that lost a race
-between two connections is reported
-([#88](https://github.com/jwilger/eventcore/issues/88)). Any other
+infrastructure failure. On SQLite, keep busy errors and lock timeouts
+separate from version conflicts. After upgrading from 3.1.0, count stale
+appends across connections with [other conflicts](sqlite.md#how-writers-share-a-file),
+not as store failures. Any other
 `EventStoreError` from `execute` is a defect, most often an event that no
 longer deserializes, and repeats on every command over that stream.
 
-Alert on a projection that has stopped. A fatal stop logs nothing, so the
-value `run_projection` returns is the whole signal, and whatever
-[supervises the task](projections-in-production.md#supervise-the-task) must
-log and count it.
+Have the [task supervisor](projections-in-production.md#supervise-the-task)
+count and alert on failed runs. Count `ProjectionError::LeadershipBusy`
+separately: a standby expects it. Report `CoordinationFailed` and
+`LeadershipLost` with their source errors. Not every stop emits an ERROR:
+a failed initial checkpoint load, for example, is only returned by the
+runner. If your alerts watched for the old checkpoint warnings, switch them to
+`Retrying checkpoint save` and `Checkpoint save retries exhausted`. Watch
+both skip warnings too: a projection can catch up while omitting work.
 
-A projection that is running and falling behind returns nothing and logs
-nothing, so alert on its lag, which you have to measure.
+A healthy projection can still fall behind without reporting an error, so
+alert on its lag, which you have to measure.
 
 ## Measure projection lag
 
@@ -170,14 +235,15 @@ projector's checkpoint, through
 [`CheckpointStore::load`](https://docs.rs/eventcore-types/latest/eventcore_types/trait.CheckpointStore.html),
 and the events after a position, through
 [`EventReader::read_events`](https://docs.rs/eventcore-types/latest/eventcore_types/trait.EventReader.html).
-Both traits are in `eventcore-types`, so add that crate as a dependency.
+Add `eventcore-types` from the same revision as `eventcore` for these two
+traits and for `EventFilter` and `EventPage`. Import `BatchSize` from
+`eventcore`.
 
-A reader silently drops every event it cannot deserialize into the type you
-ask for ([#66](https://github.com/jwilger/eventcore/issues/66);
-[Which events a projector receives](../concepts/projections.md#which-events-a-projector-receives)
-has the details), so counting through the projector's own event type would
-leave out the events most likely to be the problem. Count through a type
-that deserializes from anything:
+On the shipped stores, `read_events` fails the page with
+`EventStoreError::DeserializationFailed` if even one selected event does
+not decode. To keep the gauge working when a new variant stops a projector,
+select by the projector's stored type name but read into a type that accepts
+any JSON:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_howto/observability.rs:stored}}
@@ -193,17 +259,24 @@ a timer. It reads the pending events to count them, so a `cap` of a few
 hundred, enough for an alert threshold, keeps it cheap. On the file store,
 load from the `FileCheckpointStore` and read from the `FileEventStore`.
 
-Zero means the checkpoint has reached the newest stored event of that type.
-It does not mean every event before the checkpoint was applied: dropped
-events and events skipped through `FailureStrategy::Skip` are behind it too,
-and on PostgreSQL so is an event that committed late at a lower position
-([#67](https://github.com/jwilger/eventcore/issues/67)).
-[Rebuild a read model](projections-in-production.md#rebuild-a-read-model)
-shows a stricter check. A count that stays above zero while the projection is
-running and idle points at events it cannot deserialize at the end of the
-log, which the checkpoint never passes; a full page of 1,000 of them stops
-the projection for good
-([#57](https://github.com/jwilger/eventcore/issues/57)).
+This helper selects a single stored name. If your projector accepts
+[previous names](schema-evolution.md#recover-history-written-under-an-earlier-name),
+measure each distinct name, including the current one. With a positive
+`cap`, zero across all names means no selected event was visible after the
+checkpoint. It does not prove every earlier event was applied: an explicit
+skip advances the checkpoint too, and on PostgreSQL an event can commit
+at a lower position because of overlapping writes or clock skew ([#67](https://github.com/jwilger/eventcore/issues/67)).
+During a [rebuild in place](projections-in-production.md#rebuild-in-place),
+`from_beginning()` leaves the old checkpoint visible until the first save.
+Lag can read zero before replay starts, then jump as an earlier position
+replaces the old one. [Count applied events](projections-in-production.md#rebuild-side-by-side)
+for a stricter check.
+
+To investigate a decode failure, call `read_event_results` with the
+projector's event type and the same filter and page. The shipped readers
+return one result per selected row. Each `EventDecodeError` identifies the
+position, stream and stored type, so you can locate incompatible payloads
+without mistaking a page of errors for the end of the log.
 
 On PostgreSQL and SQLite you can also read the checkpoints directly (the
 schema calls a projector a subscription):

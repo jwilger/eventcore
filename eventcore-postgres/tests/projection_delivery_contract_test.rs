@@ -863,6 +863,50 @@ async fn pattern_filter_preserves_literal_caret_character_class_semantics() {
     .await;
 }
 
+#[tokio::test]
+async fn pattern_filter_matches_recursive_components_and_classes_before_limit() {
+    assert_delivery_database_contract(|pool| {
+        Box::pin(async move {
+            // Given nonmatches before the first matching stream and a later nested match,
+            let source = migrated_source(pool).await;
+            for stream in ["ax", "0", "x", "a/x"] {
+                insert_event(
+                    pool.pool(),
+                    Uuid::now_v7(),
+                    stream,
+                    PROJECTED_EVENT_TYPE,
+                    serde_json::json!({}),
+                )
+                .await;
+            }
+            // When a recursive component matches zero or more directories,
+            let selected = selection(
+                "recursive-v1",
+                ProjectionStreamFilter::Pattern(StreamPattern::try_new("**/[]x]").unwrap()),
+                &[PROJECTED_EVENT_TYPE],
+            );
+            let mut after = None;
+            // Then the limit counts matches only and the root stream is not skipped.
+            for stream in ["x", "a/x"] {
+                let page = source
+                    .read_envelopes(
+                        &selected,
+                        after,
+                        DeliveryUpperBound::Unbounded,
+                        BatchSize::new(1),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(page.len(), 1);
+                assert_eq!(page[0].stream_id().as_ref(), stream);
+                after = Some(page[0].position());
+            }
+            Ok(())
+        })
+    })
+    .await;
+}
+
 // Break caught: requiring a selected row at the global frontier would make a finite batch fail
 // to certify catch-up whenever its final persisted event is intentionally unselected.
 #[tokio::test]

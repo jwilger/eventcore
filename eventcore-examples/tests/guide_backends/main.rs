@@ -8,6 +8,7 @@ mod custom_backend;
 mod differences;
 mod domain;
 mod file_store;
+mod local_reads;
 mod postgres;
 mod postgres_projections;
 mod sqlite;

@@ -49,14 +49,13 @@ events, and `thiserror` for error types. The dependency sections now read:
 ```toml
 [dependencies]
 chrono = { version = "0.4", features = ["serde"] }
-eventcore = "3.1"
-eventcore-types = "3.1"
+eventcore = { git = "https://github.com/jwilger/eventcore", branch = "main" }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
-eventcore-memory = "3.1"
+eventcore-memory = { git = "https://github.com/jwilger/eventcore", branch = "main" }
 ```
 
 ### Stream IDs
@@ -73,10 +72,9 @@ There are two of each because identifiers come from two places. A barcode
 from a scanner or a form can be anything, so code at the edge of the program
 calls a `try_` function and reports the failure. A barcode written in a test
 is known to be good, and the plain functions save the test from handling an
-error that cannot happen. `StreamId::try_new` returns an error type that no
-EventCore crate exports, so it cannot be named in a signature (a known
-defect, [#75](https://github.com/jwilger/eventcore/issues/75)); the `try_`
-functions convert it to a type of the library's own on the spot.
+error that cannot happen. `StreamId::try_new` returns an
+`eventcore::StreamIdError` on failure. You can pass it on with `?` or
+translate it into a message about the member number or barcode.
 
 The library uses the `StreamId` itself as the member's and the copy's identity:
 it is the value events carry and commands take. A larger system would often
@@ -97,7 +95,7 @@ commands.
 Member facts and copy facts share one enum because a command names a single
 `Event` type, and EventCore decodes every stream the command reads as that
 type. Lending, in the next chapter, reads a member's stream and a copy's stream
-in one decision, so both streams must hold the same Rust type. The rule of
+in one decision, so its event type must decode both histories. The rule of
 thumb is one event enum for each set of streams that any command reads
 together, which for this library is one enum for everything.
 [Events](../concepts/events.md) covers how that scales.
@@ -175,7 +173,9 @@ continues to the `Ok` at the end, and the events in it are appended to the
 stream.
 
 `require!` also accepts a message in place of a typed error, with optional
-format arguments. `JoinLibrary`, which enrolls a member, uses both forms. It
+format arguments. String literals work like `format!`: `"have {balance}"`
+inserts the value of `balance`. `JoinLibrary`, which enrolls a member, uses
+both messages and typed errors. It
 goes in `src/join_library.rs`:
 
 ```rust,ignore
@@ -242,10 +242,10 @@ unchanged.
 {{#include ../../../../eventcore-examples/tests/library/acquiring_test.rs:acquire_twice}}
 ```
 
-A rule written as a message has no type of yours inside it, so `refusal`
-returns `None` for it and only the text is available. Use typed errors for
-rules a caller might handle, and keep message rules for conditions that only
-need to be shown to someone.
+A rule written as a message boxes an `eventcore::BusinessRuleMessage`, not a
+`LibraryError`, so `refusal` returns `None`. Downcast the source to
+`BusinessRuleMessage` and call `as_str()` to borrow the text. Use a domain
+error for rules a caller must tell apart.
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/library/acquiring_test.rs:message_rule}}
@@ -265,11 +265,6 @@ cargo test
 ```
 
 ```text
-running 3 tests
-test acquiring_test::a_rule_written_as_a_message_has_no_type_to_match ... ok
-test acquiring_test::acquiring_the_same_copy_twice_is_refused ... ok
-test acquiring_test::the_desk_tells_a_refusal_from_a_failure ... ok
-
 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 ```
 

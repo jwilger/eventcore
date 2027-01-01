@@ -8,22 +8,30 @@ pub(crate) async fn run_component_migration(
     version: i64,
     migration_sql: &str,
 ) -> Result<(), sqlx::Error> {
-    let mut transaction = pool.begin().await?;
+    let mut transaction = crate::migration::begin(pool).await?;
 
+    tracing::info!(
+        component,
+        "waiting for the EventCore projection migration lock"
+    );
     let _ = query("SELECT pg_advisory_xact_lock($1)")
         .bind(PROJECTION_MIGRATION_LOCK)
         .execute(&mut *transaction)
         .await?;
-    let _ = query(
-        "CREATE TABLE IF NOT EXISTS eventcore_projection_schema_versions (\
+    if !crate::migration::table_exists(&mut transaction, "eventcore_projection_schema_versions")
+        .await?
+    {
+        let _ = query(
+            "CREATE TABLE eventcore_projection_schema_versions (\
              component TEXT NOT NULL, \
              version BIGINT NOT NULL, \
              applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), \
              PRIMARY KEY (component, version)\
          )",
-    )
-    .execute(&mut *transaction)
-    .await?;
+        )
+        .execute(&mut *transaction)
+        .await?;
+    }
 
     let already_applied: bool = query_scalar(
         "SELECT EXISTS (\

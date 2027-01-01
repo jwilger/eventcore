@@ -46,7 +46,8 @@ use eventcore_testing::{
 use eventcore_types::{
     AttemptNumber, BatchSize, DeliveryPosition, DeliverySourceId, DeliveryUpperBound, Event,
     EventStore, EventTypeName, PersistedEventEnvelope, ProjectionSelection, ProjectionSelectionId,
-    ProjectionSource, ProjectionStreamFilter, ProjectorName, StreamId, StreamVersion, StreamWrites,
+    ProjectionSource, ProjectionStreamFilter, ProjectorCoordinator, ProjectorName, StreamId,
+    StreamVersion, StreamWrites,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{Pool, Postgres, Transaction, postgres::PgPoolOptions, query, query_scalar};
@@ -221,6 +222,7 @@ struct CommitObservation {
 }
 
 struct CommitAcknowledgementProxy {
+    backend_pid: i32,
     store: PostgresProjectionStore,
     confirmation: tokio::sync::Mutex<Option<oneshot::Receiver<Result<(), String>>>>,
     task: AbortOnDrop<()>,
@@ -260,7 +262,11 @@ impl CommitAcknowledgementProxy {
             ))
             .await?;
 
+        let backend_pid = query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&pool)
+            .await?;
         Ok(Self {
+            backend_pid,
             store: PostgresProjectionStore::from_pool(pool),
             confirmation: tokio::sync::Mutex::new(Some(confirmation_receiver)),
             task,
@@ -289,6 +295,27 @@ impl CommitAcknowledgementProxy {
     }
 }
 
+// Closing the proxy's socket does not synchronously release the server's
+// session advisory lock. Observe the single proxied backend from a direct
+// connection before attempting recovery, without retrying the runner.
+async fn wait_for_disconnect(
+    observer: &Pool<Postgres>,
+    backend_pid: i32,
+) -> Result<(), FixtureError> {
+    timeout(RUN_TIMEOUT, async {
+        while query_scalar::<_, bool>("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pid = $1)")
+            .bind(backend_pid)
+            .fetch_one(observer)
+            .await?
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| FixtureError::TimedOut)?
+}
+
 async fn run_commit_acknowledgement_proxy(
     listener: TcpListener,
     target: String,
@@ -301,6 +328,13 @@ async fn run_commit_acknowledgement_proxy(
     let server = TcpStream::connect(target)
         .await
         .map_err(|error| format!("proxy did not connect to PostgreSQL: {error}"))?;
+    // Each PostgreSQL message is forwarded in small writes (tag, length,
+    // payload). Don't spend the runner's deadline waiting for delayed ACKs.
+    for socket in [&client, &server] {
+        socket
+            .set_nodelay(true)
+            .map_err(|error| format!("proxy could not enable TCP_NODELAY: {error}"))?;
+    }
     let (client_reader, client_writer) = client.into_split();
     let (server_reader, server_writer) = server.into_split();
     let (commit_sender, mut commit_receiver) = oneshot::channel();
@@ -503,6 +537,10 @@ struct IncrementProjector {
     hook_log: Arc<Mutex<Vec<ProjectionHookLogEntry>>>,
     hook_attempts: Arc<AtomicU64>,
     leader_pid_sender: Option<oneshot::Sender<i32>>,
+    disconnect_after_commit: bool,
+    on_database_error:
+        Option<fn(ProjectionFailureContext<'_, sqlx::Error>) -> ProjectionFailureDecision>,
+    cancel_in_apply: Option<tokio_util::sync::CancellationToken>,
 }
 
 #[derive(Clone)]
@@ -518,6 +556,7 @@ struct RecordingAfterCommit {
     hook_log: Arc<Mutex<Vec<ProjectionHookLogEntry>>>,
     hook_attempts: Arc<AtomicU64>,
     should_fail: bool,
+    disconnect_pid: Option<i32>,
 }
 
 #[derive(Debug, Error)]
@@ -548,6 +587,16 @@ impl AfterCommit for RecordingAfterCommit {
             return Err(FixtureAfterCommitError::Database(sqlx::Error::Protocol(
                 "after-commit action observed uncommitted effect or progress".to_owned(),
             )));
+        }
+        if let Some(pid) = self.disconnect_pid {
+            let terminated: bool = query_scalar("SELECT pg_terminate_backend($1, 2000)")
+                .bind(pid)
+                .fetch_one(&self.destination_pool)
+                .await?;
+            assert!(
+                terminated,
+                "the committed transaction's session must be gone"
+            );
         }
         if self.should_fail {
             return Err(FixtureAfterCommitError::Sentinel(
@@ -581,6 +630,9 @@ impl PostgresProjector for IncrementProjector {
         'c: 'a,
     {
         let _ = self.application_attempts.fetch_add(1, Ordering::SeqCst);
+        if let Some(token) = &self.cancel_in_apply {
+            token.cancel();
+        }
         if let Some(sender) = self.leader_pid_sender.take() {
             let pid = query_scalar::<_, i32>("SELECT pg_backend_pid()")
                 .fetch_one(&mut **transaction)
@@ -657,7 +709,17 @@ impl PostgresProjector for IncrementProjector {
                 "fixture application mutation failed after applying its effect".to_owned(),
             ));
         }
+        let disconnect_pid = if self.disconnect_after_commit {
+            Some(
+                query_scalar("SELECT pg_backend_pid()")
+                    .fetch_one(&mut **transaction)
+                    .await?,
+            )
+        } else {
+            None
+        };
         Ok(RecordingAfterCommit {
+            disconnect_pid,
             position,
             projector_name: self.name.clone(),
             destination_pool: self.destination_pool.clone(),
@@ -669,8 +731,11 @@ impl PostgresProjector for IncrementProjector {
 
     fn on_error(
         &mut self,
-        _failure: ProjectionFailureContext<'_, Self::Error>,
+        failure: ProjectionFailureContext<'_, Self::Error>,
     ) -> ProjectionFailureDecision {
+        if let Some(decide) = self.on_database_error {
+            return decide(failure);
+        }
         self.last_failure_decision
     }
 }
@@ -825,6 +890,9 @@ impl PostgresAtomicFixture {
             hook_log: self.hook_log.clone(),
             hook_attempts: self.hook_attempts.clone(),
             leader_pid_sender,
+            disconnect_after_commit: false,
+            on_database_error: None,
+            cancel_in_apply: None,
         }
     }
 
@@ -1093,7 +1161,9 @@ impl TransactionalProjectionFixture for PostgresAtomicFixture {
         &mut self,
     ) -> Result<ContractRunOutcome, Self::Error> {
         if let Some(proxy) = self.commit_acknowledgement_proxy.take() {
+            let backend_pid = proxy.backend_pid;
             proxy.shutdown().await;
+            wait_for_disconnect(self.database.pool(), backend_pid).await?;
         }
         self.run_batch().await
     }
@@ -1837,6 +1907,62 @@ async fn selection_identity_mismatch_stops_before_application_code() {
         .await;
 }
 
+#[tokio::test]
+async fn legacy_leader_excludes_the_transactional_runner_in_the_same_database() {
+    assert_fixture_contract(|fixture| {
+        Box::pin(async move {
+            // Given a legacy projector leading this name,
+            let _guard = fixture
+                .event_store
+                .try_acquire(fixture.projector_name.as_ref())
+                .await
+                .expect("legacy leadership");
+            // When the transactional runner starts under that name,
+            let outcome = run_transactional_projection(
+                fixture.projector(None, None),
+                &fixture.source,
+                &fixture.store,
+                PostgresProjectionConfig::new(fixture.selection.clone()),
+            )
+            .await;
+            // Then it must not start a second independent read model.
+            assert!(
+                matches!(outcome, Err(TransactionalProjectionError::LeadershipBusy)),
+                "{outcome:?}"
+            );
+            Ok(())
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn recovery_waits_for_the_failed_session_but_not_other_connections() {
+    assert_fixture_contract(|fixture| {
+        Box::pin(async move {
+            // Given a backend still alive on the server and an independent observer
+            let pool = fixture.database.pool();
+            let mut session = pool.acquire().await?;
+            let pid = query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *session)
+                .await?;
+            let mut recovery = std::pin::pin!(wait_for_disconnect(pool, pid));
+
+            // When the runner is ready before PostgreSQL notices the disconnect
+            assert!(
+                timeout(Duration::from_millis(50), &mut recovery)
+                    .await
+                    .is_err()
+            );
+            session.close().await?;
+
+            // Then recovery can proceed even though the observer is still connected
+            recovery.await
+        })
+    })
+    .await;
+}
+
 // Break caught: treating a failed commit acknowledgement as a proven rollback can cause an
 // in-memory retry or an after-commit action to duplicate work after PostgreSQL committed it.
 #[tokio::test]
@@ -1919,6 +2045,447 @@ async fn after_commit_observes_committed_state_and_is_suppressed_on_rollback() {
 #[tokio::test]
 async fn after_commit_failure_reports_committed_position_without_replay() {
     assert_fixture_contract(|fixture| Box::pin(after_commit_failure_contract(fixture))).await;
+}
+
+#[tokio::test]
+async fn deferred_unique_violation_is_skipped_and_the_next_event_commits() {
+    assert_fixture_contract(|fixture| Box::pin(async move {
+        // Given a duplicate at position two detected only on COMMIT
+        let positions = fixture.append_values(&[serde_json::json!({}), serde_json::json!({}), serde_json::json!({})]).await?;
+        let _ = query("ALTER TABLE projection_attempts ADD CONSTRAINT once_per_position UNIQUE (position) DEFERRABLE INITIALLY DEFERRED")
+            .execute(fixture.database.pool()).await?;
+        let _ = query("INSERT INTO projection_attempts VALUES (2)").execute(fixture.database.pool()).await?;
+        let mut projector = fixture.projector(None, None);
+        projector.on_database_error = Some(|failure| {
+            assert_eq!(failure.error().as_database_error().unwrap().code().as_deref(), Some("23505"));
+            assert_eq!(failure.position().get(), 2);
+            assert_eq!(failure.attempt().into_inner().get(), 1);
+            ProjectionFailureDecision::Skip
+        });
+        // When the same policy that handles immediate violations skips the rejected effect
+        let outcome = run_transactional_projection(projector, &fixture.source, &fixture.store,
+            PostgresProjectionConfig::new(fixture.selection.clone())).await?;
+        // Then only the accepted events run their hooks, and progress reaches the third event
+        assert_eq!(outcome, ProjectionRunOutcome::CaughtUp { processed: 2, skipped: 1, through: Some(positions[2]) });
+        assert_eq!(fixture.progress().await?.unwrap().position, positions[2]);
+        assert_eq!(fixture.effect_count().await?, 2);
+        assert_eq!(fixture.hook_log().await?, [ProjectionHookLogEntry::Committed(positions[0]), ProjectionHookLogEntry::Committed(positions[2])]);
+        Ok(())
+    })).await;
+}
+
+#[tokio::test]
+async fn ambiguous_server_responses_never_authorize_retries_or_skips() {
+    for code in ["08007", "40003"] {
+        assert_fixture_contract(move |fixture| {
+            Box::pin(async move {
+                // Given a server response that does not confirm rollback
+                let expected = fixture.append_values(&[serde_json::json!({})]).await?[0];
+                let _ = sqlx::raw_sql(&format!(
+                    "CREATE FUNCTION ambiguous() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                     RAISE EXCEPTION 'unknown outcome' USING ERRCODE = '{code}'; END $$;
+                     CREATE CONSTRAINT TRIGGER ambiguous AFTER INSERT ON projection_attempts
+                     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ambiguous();"
+                ))
+                .execute(fixture.database.pool())
+                .await?;
+                let mut projector = fixture.projector(None, None);
+                projector.on_database_error = Some(|_| panic!("uncertain commit reached policy"));
+                // When COMMIT returns the ambiguous response
+                let error = run_transactional_projection(
+                    projector,
+                    &fixture.source,
+                    &fixture.store,
+                    PostgresProjectionConfig::new(fixture.selection.clone()),
+                )
+                .await
+                .unwrap_err();
+                // Then no hook ran and the diagnostic preserves SQLSTATE
+                let TransactionalProjectionError::CommitIndeterminate { position, source } = error
+                else {
+                    panic!("expected an indeterminate commit, got {error:?}");
+                };
+                assert_eq!(position, expected);
+                assert_eq!(
+                    source
+                        .downcast_ref::<sqlx::Error>()
+                        .unwrap()
+                        .as_database_error()
+                        .unwrap()
+                        .code()
+                        .as_deref(),
+                    Some(code)
+                );
+                assert_eq!(fixture.hook_attempt_count().await?, 0);
+                Ok(())
+            })
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn fatal_commit_rejection_preserves_the_database_error() {
+    assert_fixture_contract(|fixture| {
+        Box::pin(async move {
+            // Given an event that violates a deferred constraint
+            let expected = fixture.append_values(&[serde_json::json!({})]).await?[0];
+            let _ = sqlx::raw_sql(
+                "ALTER TABLE projection_attempts ADD UNIQUE (position) DEFERRABLE INITIALLY DEFERRED;
+                 INSERT INTO projection_attempts VALUES (1);",
+            ).execute(fixture.database.pool()).await?;
+            // When the default decision is fatal
+            let error = run_transactional_projection(fixture.projector(None, None), &fixture.source,
+                &fixture.store, PostgresProjectionConfig::new(fixture.selection.clone())).await.unwrap_err();
+            // Then it was the commit, not apply, that failed
+            let TransactionalProjectionError::CommitRejected { position, source } = error else {
+                panic!("expected rejected commit, got {error:?}");
+            };
+            assert_eq!(position, expected);
+            assert_eq!(source.as_database_error().unwrap().code().as_deref(), Some("23505"));
+            assert_eq!(fixture.progress().await?, None);
+            assert_eq!(fixture.hook_attempt_count().await?, 0);
+            Ok(())
+        })
+    }).await;
+}
+
+#[tokio::test]
+async fn rejecting_the_skip_commit_does_not_consult_the_failure_hook_again() {
+    assert_fixture_contract(|fixture| {
+        Box::pin(async move {
+            // Given a progress constraint checked only at commit
+            let expected = fixture.append_values(&[serde_json::json!({})]).await?[0];
+            let _ = sqlx::raw_sql(
+                "CREATE TABLE allowed (position BIGINT PRIMARY KEY);
+                 ALTER TABLE eventcore_projection_progress ADD FOREIGN KEY (last_position)
+                 REFERENCES allowed(position) DEFERRABLE INITIALLY DEFERRED;",
+            )
+            .execute(fixture.database.pool())
+            .await?;
+            fixture.select_application_behavior(ProjectionApplicationBehavior::Skip);
+            let mut projector = fixture.projector(None, None);
+            projector.on_database_error = Some(|failure| {
+                assert!(
+                    matches!(failure.error(), sqlx::Error::Protocol(_)),
+                    "only apply may consult the policy"
+                );
+                ProjectionFailureDecision::Skip
+            });
+            // When the application fails and PostgreSQL rejects the requested skip
+            let error = run_transactional_projection(
+                projector,
+                &fixture.source,
+                &fixture.store,
+                PostgresProjectionConfig::new(fixture.selection.clone()),
+            )
+            .await
+            .unwrap_err();
+            // Then the event remains pending with no effect or hook
+            let TransactionalProjectionError::CommitRejected { position, source } = error else {
+                panic!("expected rejected skip, got {error:?}");
+            };
+            assert_eq!(position, expected);
+            assert_eq!(
+                source.as_database_error().unwrap().code().as_deref(),
+                Some("23503")
+            );
+            assert_eq!(fixture.progress().await?, None);
+            assert_eq!(fixture.effect_count().await?, 0);
+            assert_eq!(fixture.hook_attempt_count().await?, 0);
+            Ok(())
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn commit_rejection_shares_the_application_retry_budget() {
+    assert_fixture_contract(|fixture| {
+        Box::pin(async move {
+            // Given an application failure followed by a commit rejection
+            let expected = fixture.append_values(&[serde_json::json!({})]).await?[0];
+            let _ = sqlx::raw_sql(
+                "ALTER TABLE projection_attempts ADD UNIQUE (position) DEFERRABLE INITIALLY DEFERRED;
+                 INSERT INTO projection_attempts VALUES (1);",
+            ).execute(fixture.database.pool()).await?;
+            fixture.select_application_behavior(ProjectionApplicationBehavior::RetryThenApply);
+            let mut projector = fixture.projector(None, None);
+            projector.on_database_error = Some(|failure| {
+                let attempt = if failure.error().as_database_error().is_some() { 2 } else { 1 };
+                assert_eq!(failure.attempt().into_inner().get(), attempt);
+                ProjectionFailureDecision::Retry
+            });
+            // When only one retry is available across both hooks
+            let config = PostgresProjectionConfig::new(fixture.selection.clone())
+                .with_retry_policy(ProjectionRetryPolicy::new(1, Duration::ZERO, 1.0, Duration::ZERO).unwrap());
+            let error = run_transactional_projection(projector, &fixture.source, &fixture.store, config).await.unwrap_err();
+            // Then the second failure is terminal and not misreported as disabled retries
+            assert!(!error.to_string().contains("max_retries = 0"));
+            let TransactionalProjectionError::RetryExhausted { position, attempts: 2, source } = error else {
+                panic!("expected exhausted retries, got {error:?}");
+            };
+            assert_eq!(position, expected);
+            assert!(source.downcast_ref::<sqlx::Error>().unwrap().as_database_error().is_some());
+            assert_eq!(fixture.progress().await?, None);
+            assert_eq!(fixture.effect_count().await?, 0);
+            assert_eq!(fixture.hook_attempt_count().await?, 0);
+            Ok(())
+        })
+    }).await;
+}
+
+#[tokio::test]
+async fn deferred_serialization_failure_retries_in_a_new_transaction() {
+    assert_fixture_contract(|fixture| Box::pin(async move {
+        // Given a deferred trigger returning 40001 only on the first commit (sequences don't roll back)
+        let position = fixture.append_values(&[serde_json::json!({})]).await?[0];
+        let _ = sqlx::raw_sql("CREATE SEQUENCE calls;
+            CREATE FUNCTION reject_once() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                IF nextval('calls') = 1 THEN RAISE serialization_failure; END IF; RETURN NEW; END $$;
+            CREATE CONSTRAINT TRIGGER conflict AFTER INSERT ON projection_attempts
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_once();")
+            .execute(fixture.database.pool()).await?;
+        let mut projector = fixture.projector(None, None);
+        projector.on_database_error = Some(|failure| {
+            assert_eq!(failure.error().as_database_error().unwrap().code().as_deref(), Some("40001"));
+            assert_eq!(failure.attempt().into_inner().get(), 1);
+            ProjectionFailureDecision::Retry
+        });
+        // When a retry is available
+        let config = PostgresProjectionConfig::new(fixture.selection.clone())
+            .with_retry_policy(ProjectionRetryPolicy::new(1, Duration::from_millis(7), 1.0, Duration::from_secs(1)).unwrap())
+            .with_retry_sleeper(RecordingRetrySleeper { requests: fixture.retry_sleep_requests.clone() });
+        let outcome = run_transactional_projection(projector, &fixture.source, &fixture.store, config).await?;
+        // Then the new attempt alone produces a durable effect and a hook
+        assert_eq!(outcome, ProjectionRunOutcome::CaughtUp { processed: 1, skipped: 0, through: Some(position) });
+        assert_eq!(fixture.retry_sleep_requests().await?, [Duration::from_millis(7)]);
+        let transactions = fixture.application_attempt_transaction_tokens().await?;
+        assert_eq!(transactions.len(), 2);
+        assert_ne!(transactions[0], transactions[1]);
+        assert_eq!(fixture.effect_count().await?, 1);
+        assert_eq!(fixture.hook_attempt_count().await?, 1);
+        Ok(())
+    })).await;
+}
+
+#[tokio::test]
+async fn cancellation_in_apply_finishes_the_hook_but_not_the_page() {
+    assert_fixture_contract(|fixture| {
+        Box::pin(async move {
+            // Given two events in one page and shutdown requested during the first apply
+            let positions = fixture
+                .append_values(&[serde_json::json!({}), serde_json::json!({})])
+                .await?;
+            let token = tokio_util::sync::CancellationToken::new();
+            let mut projector = fixture.projector(None, None);
+            projector.cancel_in_apply = Some(token.clone());
+            // When continuous delivery stops
+            let outcome = run_transactional_projection(
+                projector,
+                &fixture.source,
+                &fixture.store,
+                PostgresProjectionConfig::new(fixture.selection.clone()).continuous(token),
+            )
+            .await?;
+            // Then the first hook runs and the next batch resumes at the second event
+            assert_eq!(
+                outcome,
+                ProjectionRunOutcome::Cancelled {
+                    processed: 1,
+                    skipped: 0
+                }
+            );
+            assert_eq!(
+                fixture.hook_log().await?,
+                [ProjectionHookLogEntry::Committed(positions[0])]
+            );
+            let resumed = fixture
+                .run_with_timeout(PostgresProjectionConfig::new(fixture.selection.clone()))
+                .await?;
+            assert_eq!(
+                resumed,
+                ProjectionRunOutcome::CaughtUp {
+                    processed: 1,
+                    skipped: 0,
+                    through: Some(positions[1])
+                }
+            );
+            Ok(())
+        })
+    })
+    .await;
+}
+
+#[derive(Debug)]
+struct CancelDuringSleep(tokio_util::sync::CancellationToken);
+
+impl ProjectionRetrySleeper for CancelDuringSleep {
+    fn sleep(&self, _: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {
+            self.0.cancel();
+            std::future::pending().await
+        })
+    }
+}
+
+#[tokio::test]
+async fn cancellation_interrupts_retry_wait_without_advancing_progress() {
+    assert_fixture_contract(|fixture| {
+        Box::pin(async move {
+            // Given a failed attempt with an indefinite retry wait
+            let _ = fixture.append_values(&[serde_json::json!({})]).await?;
+            fixture.select_application_behavior(ProjectionApplicationBehavior::RetryThenApply);
+            let token = tokio_util::sync::CancellationToken::new();
+            let config = PostgresProjectionConfig::new(fixture.selection.clone())
+                .continuous(token.clone())
+                .with_retry_policy(
+                    ProjectionRetryPolicy::new(
+                        1,
+                        Duration::from_secs(1),
+                        1.0,
+                        Duration::from_secs(1),
+                    )
+                    .unwrap(),
+                )
+                .with_retry_sleeper(CancelDuringSleep(token));
+            // When shutdown arrives inside the sleeper
+            let outcome = timeout(
+                RUN_TIMEOUT,
+                run_transactional_projection(
+                    fixture.projector(None, None),
+                    &fixture.source,
+                    &fixture.store,
+                    config,
+                ),
+            )
+            .await
+            .expect("shutdown must interrupt the wait")?;
+            // Then the event is pending without another attempt
+            assert_eq!(
+                outcome,
+                ProjectionRunOutcome::Cancelled {
+                    processed: 0,
+                    skipped: 0
+                }
+            );
+            assert_eq!(fixture.application_attempts.load(Ordering::SeqCst), 1);
+            assert_eq!(fixture.progress().await?, None);
+            Ok(())
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn first_retry_explains_when_retries_are_disabled() {
+    assert_fixture_contract(|fixture| {
+        Box::pin(async move {
+            // Given the default policy and a transient failure
+            let _ = fixture.append_values(&[serde_json::json!({})]).await?;
+            fixture.select_application_behavior(ProjectionApplicationBehavior::RetryThenApply);
+            // When the projector asks to retry
+            let error = run_transactional_projection(
+                fixture.projector(None, None),
+                &fixture.source,
+                &fixture.store,
+                PostgresProjectionConfig::new(fixture.selection.clone()),
+            )
+            .await
+            .unwrap_err();
+            // Then the diagnostic identifies the setting, without silently changing the policy
+            assert!(matches!(
+                error,
+                TransactionalProjectionError::RetryExhausted { attempts: 1, .. }
+            ));
+            assert!(error.to_string().contains("max_retries = 0"), "{error}");
+            Ok(())
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn final_release_failure_preserves_the_committed_batch_outcome() {
+    assert_fixture_contract(|fixture| {
+        Box::pin(async move {
+            // Given a hook that closes only its own leader session after the final commit
+            let through = fixture.append_values(&[serde_json::json!({})]).await?[0];
+            let mut projector = fixture.projector(None, None);
+            projector.disconnect_after_commit = true;
+
+            // When the run finishes without another destination write
+            let outcome = run_transactional_projection(
+                projector,
+                &fixture.source,
+                &fixture.store,
+                PostgresProjectionConfig::new(fixture.selection.clone()),
+            )
+            .await?;
+
+            // Then the caller gets the actual outcome, and cleanup is observable
+            assert_eq!(
+                outcome,
+                ProjectionRunOutcome::CaughtUp {
+                    processed: 1,
+                    skipped: 0,
+                    through: Some(through)
+                }
+            );
+            assert_eq!(fixture.effect_count().await?, 1);
+            assert_eq!(
+                fixture
+                    .store
+                    .progress(&fixture.projector_name)
+                    .await?
+                    .expect("committed")
+                    .position(),
+                through
+            );
+            Ok(())
+        })
+    })
+    .await;
+    assert!(logs_contain("Failed to release projection leadership"));
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn final_release_failure_preserves_the_original_hook_error() {
+    assert_fixture_contract(|fixture| {
+        Box::pin(async move {
+            // Given a hook that fails after closing its leader session
+            let position = fixture.append_values(&[serde_json::json!({})]).await?[0];
+            fixture.select_application_behavior(ProjectionApplicationBehavior::AfterCommitFail);
+            let mut projector = fixture.projector(None, None);
+            projector.disconnect_after_commit = true;
+
+            // When both the hook and the subsequent release fail
+            let error = run_transactional_projection(
+                projector,
+                &fixture.source,
+                &fixture.store,
+                PostgresProjectionConfig::new(fixture.selection.clone()),
+            )
+            .await
+            .expect_err("the hook failure must reach the caller");
+
+            // Then the caller can still identify the committed work and the cause
+            let TransactionalProjectionError::AfterCommitFailed {
+                committed_position,
+                source,
+            } = error
+            else {
+                panic!("expected hook error, got {error:?}");
+            };
+            assert_eq!(committed_position, position);
+            assert_eq!(source.to_string(), AFTER_COMMIT_FAILURE_SENTINEL);
+            Ok(())
+        })
+    })
+    .await;
+    assert!(logs_contain("Failed to release projection leadership"));
 }
 
 // Break caught: deriving fixture projector names from a constant lets independent schemas collide

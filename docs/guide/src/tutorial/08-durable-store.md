@@ -9,8 +9,8 @@ again without losing anything. You need the crate from
 implements, so commands, events and projectors do not change when the store
 does. The test helpers you wrote are generic over `EventStore` for the same
 reason. [Choose a backend](../how-to/choose-a-backend.md) compares the
-stores. This chapter uses SQLite, which keeps everything in one file and
-needs no server, and ends with the steps for PostgreSQL.
+stores. This chapter uses SQLite, which keeps the events in one database
+file and needs no server, and ends with the steps for PostgreSQL.
 
 ## Open a SQLite store
 
@@ -21,15 +21,15 @@ sections of `Cargo.toml` now read:
 ```toml
 [dependencies]
 chrono = { version = "0.4", features = ["serde"] }
-eventcore = { version = "3.1", features = ["sqlite"] }
-eventcore-types = "3.1"
+eventcore = { git = "https://github.com/jwilger/eventcore", branch = "main", features = ["sqlite"] }
+eventcore-types = { git = "https://github.com/jwilger/eventcore", branch = "main" }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
-eventcore-memory = "3.1"
-eventcore-testing = "3.1"
+eventcore-memory = { git = "https://github.com/jwilger/eventcore", branch = "main" }
+eventcore-testing = { git = "https://github.com/jwilger/eventcore", branch = "main" }
 tempfile = "3"
 ```
 
@@ -41,11 +41,14 @@ Opening a store means creating it and migrating it. Both steps go in
 ```
 
 `SqliteEventStore::new` opens the file, creating it if it does not exist, and
-switches it to write-ahead logging. `migrate` creates EventCore's tables when
-they are missing and does nothing when they are present, so call it every
-time the application starts. The `encryption_key` field needs a build feature
-to have any effect; [Run on SQLite](../how-to/sqlite.md#encrypt-the-database)
-explains it.
+switches it to write-ahead logging. Call `migrate` every time the application
+starts. It creates missing tables, indexes and triggers. If you supply an
+`encryption_key` without SQLCipher, opening the store fails.
+[Run on SQLite](../how-to/sqlite.md#encrypt-the-database) explains how to enable it.
+
+The development version **after 3.1.0** installs [triggers that protect events](../how-to/sqlite.md#protect-stored-events)
+from direct updates, deletes and replacements. Run its `migrate` even on an
+existing library database.
 
 Add the chapter's modules to `src/lib.rs`. As in
 [One decision, two streams](03-multi-stream.md), the crate compiles again once
@@ -78,34 +81,30 @@ disk.
 
 The code did not change. What it can rely on did.
 
-The event type is now a storage format. The in-memory store hands a command
-back clones of the Rust values that were appended. A database store hands
-back JSON decoded with `serde`, possibly written by an older version of your
-program. From now on, renaming a variant, removing a field or changing a
-field's type can make stored events undecodable. A command that reads such an
-event fails with `CommandError::EventStoreError`, and a projection skips it
-silently. Read [Evolve event schemas](../how-to/schema-evolution.md) before
-changing an event that has been stored, and treat the string returned by
+Both stores decode events from JSON with `serde`. What changes is that the
+JSON now outlives the program that wrote it. Renaming a variant, adding a
+required field or changing a field's type can make events from an earlier
+release undecodable. A command that reads such an event fails with
+`CommandError::EventStoreError`. A projection that selects it stops by
+default with `ProjectionError::Failed`, leaving the checkpoint
+before that event. Read [Evolve event schemas](../how-to/schema-evolution.md)
+before changing an event that has been stored, and treat the string returned by
 `event_type_name` as permanent.
 
-A command that records nothing is no longer version-checked
-([#58](https://github.com/jwilger/eventcore/issues/58)). `ReserveCopy` is such
-a command, and [Automations](06-automations.md#a-command-that-is-safe-to-repeat)
-explained why its automation tolerates that. Commands that record at least
-one event get the atomic append and the version check you have relied on
-throughout.
+The version check works as it did in memory. Even when `ReserveCopy` finds
+[nothing to reserve](06-automations.md#a-command-that-is-safe-to-repeat),
+SQLite checks the copy's version before reporting success.
 
-A database file must be opened once. The version check works between commands
-that share one `SqliteEventStore` value. Two values on the same file, in one
-process or two, can race in a way the store reports as
-`EventStoreError::StoreFailure`, which `execute` does not retry, where a
-version conflict would have been retried
-([#88](https://github.com/jwilger/eventcore/issues/88)); and each value would
-run every projector, because leadership is not shared between them
-([#68](https://github.com/jwilger/eventcore/issues/68)). Open the file once and
-share the store, as the desk below does.
-[Run on SQLite](../how-to/sqlite.md#concurrency-one-process-one-store-value)
-has the details.
+The desk below opens the file once and shares the `SqliteEventStore`.
+[Separate connections](../how-to/sqlite.md#how-writers-share-a-file) can
+write to the same file, but only one at a time. After 3.1.0, a writer that
+gets the lock and finds a stale version reports `VersionConflict`, so
+`execute` can retry. A lock timeout is still a `StoreFailure`.
+
+[Projector leadership](../how-to/sqlite.md#projector-leadership) is separate.
+On one machine, a file lock stops two processes opening the same canonical
+path on local disk from running the same projector at once. Keep the
+`<database>.eventcore-locks` directory writable and leave its files in place.
 
 ## A checkpoint that outlives its read model
 
@@ -120,19 +119,16 @@ resumes after the events that would have filled it. This test completes
 {{#include ../../../../eventcore-examples/tests/library/stores_test.rs:durable_checkpoint}}
 ```
 
-The second run succeeds and the catalog is wrong, permanently: nothing will
-deliver those events to a projector of that name again. The same loss on the
-automation's to-do list is work that is never done. EventCore has no way to
-notice that a read model is not the one its checkpoint describes, and no
-function to move a checkpoint back
-([#74](https://github.com/jwilger/eventcore/issues/74)).
+The second run succeeds and the catalog is wrong. EventCore cannot tell
+that the checkpoint belongs to a model we lost. On the automation's to-do
+list the same mistake means work that is never done.
 
-A read model must therefore last exactly as long as its checkpoint. If the two
-are ever separated, by deleting one file and keeping the other or by changing
-what a read model holds, the way out is a new projector name, which has no
-checkpoint and starts from the first event.
-[Run projections in production](../how-to/projections-in-production.md#keep-the-read-model-and-the-checkpoint-together)
-covers rebuilding a read model in service.
+We can keep the model as long as the checkpoint, or rebuild it. After 3.1.0,
+if you keep the catalog in memory, use `ProjectionConfig::default().from_beginning()`
+with a fresh catalog **on every restart**. That run ignores the old checkpoint
+but saves progress as usual. [Run projections in production](../how-to/projections-in-production.md#rebuild-a-read-model)
+shows how to rebuild safely. For the desk we'll avoid replaying the whole
+library history at startup by keeping the read models on disk.
 
 ## Read models in tables
 
@@ -145,10 +141,9 @@ Start `src/tables.rs` with the file and its schema:
 {{#include ../../../../eventcore-examples/tests/library/tables.rs:tables}}
 ```
 
-The tables have a file of their own because a second connection to the
-events file would compete with the store for SQLite's write lock, which is
-the race described above. The cost is that checkpoint and read model are in
-two files that must be kept, backed up and deleted together.
+The tables have a file of their own so updating them does not compete with
+appends for SQLite's write lock. The cost is that checkpoint and read model
+are in two files that must be kept, backed up and deleted together.
 
 The projector turns each event into one or two statements. Add to
 `src/tables.rs`:
@@ -223,9 +218,10 @@ work. They go in `src/desk_test.rs`:
 {{#include ../../../../eventcore-examples/tests/library/desk_test.rs:reserves}}
 ```
 
-Both tests wait with `eventually` before asking the catalog, and a person at
-the desk is in the same position: an answer from a read model can trail the
-command that caused it by a poll interval.
+Both tests use `eventually` to wait for the expected answer from the tables.
+They check that both workers are still running on every poll, so a stopped
+worker fails the test without waiting for the timeout. The timeout is a test
+limit, not a promise about how quickly the desk answers.
 
 `cargo test` now runs thirty-one tests:
 
@@ -263,8 +259,8 @@ copy-7  Dune  reserved
 
 Nobody typed a request to reserve the copy. The automation ran in the
 background after the return, and the projector recorded its `CopyReserved`
-event in the catalog table; both happen within a fraction of a second, so a
-`catalog` typed by hand sees the result.
+event in the catalog table. The updates can take several polls. If `catalog`
+still shows the previous state, ask again after the workers catch up.
 
 Stop it with Ctrl-D and start it again. The directory `library-data` holds
 both files, so the catalog answers immediately and the events still decide:
@@ -289,15 +285,15 @@ which re-exports the store as `eventcore::postgres`:
 ```toml
 [dependencies]
 chrono = { version = "0.4", features = ["serde"] }
-eventcore = { version = "3.1", features = ["postgres", "sqlite"] }
-eventcore-types = "3.1"
+eventcore = { git = "https://github.com/jwilger/eventcore", branch = "main", features = ["postgres", "sqlite"] }
+eventcore-types = { git = "https://github.com/jwilger/eventcore", branch = "main" }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
-eventcore-memory = "3.1"
-eventcore-testing = "3.1"
+eventcore-memory = { git = "https://github.com/jwilger/eventcore", branch = "main" }
+eventcore-testing = { git = "https://github.com/jwilger/eventcore", branch = "main" }
 tempfile = "3"
 ```
 
@@ -308,17 +304,22 @@ Opening the store goes in `src/postgres_store.rs`:
 ```
 
 `PostgresEventStore::new` takes a connection URL of the form
-`postgres://user:password@host:port/database` and builds a connection pool,
-of at most ten connections by default. `try_migrate` applies the schema
-migrations bundled with the crate and skips those already applied, so it too
-belongs in application startup. It records them in sqlx's default migrations
-table, which clashes with an application that runs its own sqlx migrations in
-the same schema ([#86](https://github.com/jwilger/eventcore/issues/86)). The
-schema includes triggers that refuse any `UPDATE` or `DELETE` on stored
-events, though not `TRUNCATE`
-([#79](https://github.com/jwilger/eventcore/issues/79)); the SQLite store has
-no such protection at all
-([#89](https://github.com/jwilger/eventcore/issues/89)).
+`postgres://user:password@host:port/database` and builds a connection pool
+of at most ten connections by default. It does not create tables. The next
+line, `try_migrate`, applies the bundled migrations and skips those already
+applied. This example uses the database owner on a disposable server. In
+production, [apply changes as the owner](../how-to/postgres.md#when-to-run-them)
+before starting the service with a restricted role.
+
+After 3.1.0, EventCore records its migrations in `eventcore_schema_versions`,
+leaving your application's SQLx ledger alone. If you already ran the tutorial
+with 3.1.0, follow the [upgrade steps](../how-to/postgres.md#upgrade-a-310-database)
+before reusing that database.
+
+The upgraded schema blocks `TRUNCATE` as well as `UPDATE` and `DELETE` on
+`eventcore_events`. After migration 9, the [application role](../how-to/postgres.md#give-the-application-a-restricted-role)
+needs only `SELECT` and `INSERT` on that table. It still needs to update
+checkpoints and snapshots.
 
 Add the two modules to `src/lib.rs`:
 
@@ -344,9 +345,9 @@ DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres cargo test pos
 docker stop library-postgres
 ```
 
-Projections on PostgreSQL carry a caveat of their own: `run_projection` can
-pass over an event there when two commands commit at nearly the same moment, a
-known defect ([#67](https://github.com/jwilger/eventcore/issues/67)) that
+`run_projection` is deprecated on PostgreSQL. Overlapping appends or a clock
+difference between writers can make it permanently miss events, a limitation
+([#67](https://github.com/jwilger/eventcore/issues/67)) that
 [Projections](../concepts/projections.md#ordering-and-the-postgresql-caveat)
 explains. `eventcore::postgres` provides a second runner that closes the gap
 and commits each read-model update with its checkpoint in one transaction,

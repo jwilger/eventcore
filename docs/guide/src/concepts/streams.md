@@ -43,16 +43,15 @@ Everything else about the ID is yours to decide. The book uses a `kind-number`
 convention (`member-12`, `copy-7`) because a shared prefix lets you recognise
 a stream's purpose at a glance, but EventCore does not parse it. Two commands
 refer to the same stream exactly when their IDs are equal strings, so build
-IDs in one place. Keep `_` and `%` out of any prefix you may later filter by:
-the prefix filter of `EventReader::read_events` treats both as wildcards on
-SQLite and PostgreSQL, a known defect ([#104]).
+IDs in one place. `EventFilter::prefix` compares literally and respects case
+on all shipped backends: `copy_` matches `copy_7`, not `Copy_7` or `copy-7`.
+A `%` in the prefix also stands for itself.
 
-The error `try_new` returns is a type that neither `eventcore` nor
-`eventcore-types` exports, a known defect ([#75]). You can display it, box it,
-or discard it with `.ok()`, but you cannot name it in a function signature or
-match on its variants to tell an empty ID from one with a reserved character.
-Until that is fixed, convert the error to your own type where you parse input,
-using its message.
+A parser can return `Result<StreamId, StreamIdError>` with both types imported
+from `eventcore`. Match `StreamIdError::NotEmptyViolated` for a blank ID,
+`LenCharMaxViolated` for a long one and `PredicateViolated` for a reserved
+character. The [constructor errors](../reference/errors.md#constructor-errors-of-value-types)
+also cover prefixes and patterns.
 
 ## Versions and positions
 
@@ -63,10 +62,12 @@ A stream version is an event's place within its own stream. The first event
 in a stream has version 1, the next has version 2, and the version of the
 stream as a whole is the number of events in it, with 0 for a stream that does
 not exist yet. The store assigns versions at append time with no gaps, and
-they are what optimistic concurrency compares. Application code rarely handles
-one: the type,
-[`StreamVersion`](https://docs.rs/eventcore-types/latest/eventcore_types/struct.StreamVersion.html),
-lives in `eventcore-types` and is not re-exported by `eventcore`.
+they are what optimistic concurrency compares. A file store recomputes
+versions from the transaction history on open or refresh. A git merge can insert an
+event earlier in the stream, changing the versions of later events.
+`execute` tracks versions for you. For a [direct append](../how-to/custom-backend.md#append_events),
+import `EventStore`, `StreamVersion` and `StreamWrites` from `eventcore` and
+register each stream with the version you expect.
 
 A [`StreamPosition`](https://docs.rs/eventcore/latest/eventcore/struct.StreamPosition.html),
 called a position in this book, is an event's place in the sequence a store
@@ -83,12 +84,15 @@ What a position orders depends on the backend:
 | Backend | What the position is | What its order means |
 | --- | --- | --- |
 | `eventcore-memory` | The event's UUIDv7 ID, generated during the append | The order in which events were appended |
-| `eventcore-sqlite` | The same | The order in which events were appended through one store value |
+| `eventcore-sqlite` | The same | Append order through one store value. The [write lock](../how-to/sqlite.md#how-writers-share-a-file) does not guarantee UUID order across processes |
 | `eventcore-postgres` | The same, generated in the application process that writes, before its transaction commits | The order in which IDs were generated, by each writing process's clock. It is not commit order |
-| `eventcore-fs` | A sequence number local to one clone of the store directory | The order in which this clone first saw each event; another clone of the same history numbers them differently |
+| `eventcore-fs` | A clone-local sequence number and a fingerprint of the visible event IDs through that number | The order in which this clone first saw each event; another clone of the same history numbers them differently |
 
 Never compare positions taken from different stores or from different clones
-of a file store. Never treat position order as the order in which things
+of a file store, or across a change in its delivery history. A file reader
+rejects an unverifiable checkpoint, including one from 3.1.0; see
+[Recover a file projection](../how-to/file-store.md#recover-a-file-projection).
+Never treat position order as the order in which things
 happened in the business: it is a delivery order for one reader. If a read
 model needs to know when a copy was lent, that date belongs in the `CopyLent`
 event. The PostgreSQL row has a serious consequence for projections, which
@@ -111,9 +115,16 @@ written:
 {{#include ../../../../eventcore-examples/tests/guide_concepts/domain.rs:lend_copy_struct}}
 ```
 
-The derive works on structs with named fields. Each `#[stream]` field must be
-of type `StreamId`, the attribute takes no arguments, and there must be at
-least one such field; anything else is a compile error that names the problem.
+The derive works on structs with named fields, including structs with lifetime,
+type and const parameters. Mark at least one field with `#[stream]`, without
+arguments. Each marked field must implement `eventcore::StreamIdentity`.
+`StreamId` does so directly. To distinguish a member ID from a copy ID at
+compile time, wrap each in a single-field struct such as
+`#[derive(eventcore::StreamIdentity)] struct CopyId(StreamId);`. The derive
+is available with the default `macros` feature. If the field is a type
+parameter, give it a `StreamIdentity` bound. The generated code clones the
+stream ID, not the wrapper.
+
 If two marked fields hold the same ID at run time, the generated code keeps
 the first and drops the repeat. A command with two copy fields, such as one
 that moves a hold from one copy to another, therefore does not fail when both
@@ -132,10 +143,11 @@ shelves several copies of one title in one command:
 {{#include ../../../../eventcore-examples/tests/guide_concepts/streams.rs:manual_streams}}
 ```
 
-The constructor returns an `Option` because the error type of
-`try_from_streams`, `StreamDeclarationsError`, is not re-exported by
-`eventcore` ([#64]). Add `eventcore-types` as a dependency if you want to
-return it.
+To tell an empty list from a duplicate, return
+`Result<Self, StreamDeclarationsError>` from the constructor and propagate
+`try_from_streams` failures with `?`. Import
+[`StreamDeclarationsError`](../reference/errors.md#streamdeclarationserror)
+from `eventcore`.
 
 The order of the declaration is the order in which EventCore reads the
 streams, and therefore the order in which your `apply` sees their events, as
@@ -145,26 +157,21 @@ explains.
 ## The consistency boundary
 
 A command's consistency boundary is the set of streams it read: the streams
-it declared plus any it discovered. All of them are version-checked when the
-command writes. The guarantee is this:
+it declared plus any it discovered. The guarantee is this:
 
-> When `execute` returns `Ok` for a command that recorded at least one event,
-> those events were appended atomically, and at the moment of the append every
-> stream in the boundary had exactly the events the command folded into its
-> state.
+> When `execute` returns `Ok`, every stream in the boundary was still at its
+> expected version at the instant of the append. The store appended any new
+> events atomically with that check.
 
 Atomically means all of the command's events are stored or none are, across
-every stream they target. The second half means no other writer slipped an
-event into any stream of the boundary between the command's read and its
-write. If one did, the store rejects the append with a version conflict and
-the command runs again from the beginning.
+every stream they target. If another writer slipped an event into any stream
+between its read and the append, the store reports a version conflict, even
+for [commands that emit nothing](command-execution.md#commands-that-emit-nothing).
+The command runs again if the retry policy allows it.
 
-The guarantee covers only a command that recorded events. A command that
-returns no events is version-checked only by the in-memory store, a known
-defect ([#58]) described in
-[Commands that emit nothing](command-execution.md#commands-that-emit-nothing).
-A command that is refused never reaches the append, so the state behind the
-refusal is not checked at all, also a known defect ([#72]); see
+If `handle` returns an error, `execute` checks the same boundary with an
+empty append unless the command read just one distinct stream. The check
+covers only the instant of the append, not what happens afterwards. See
 [What `handle` can rely on](command-execution.md#what-handle-can-rely-on).
 
 The boundary includes streams the command reads and does not write, which
@@ -189,8 +196,8 @@ tools for provoking conflicts in tests.
 
 The conflict in that test protected nothing: a new loan does not change
 whether Grace is a member. The version check works on streams, not on the
-facts a decision used, so any write to a stream in the boundary forces a
-retry. Declare the streams the decision needs and no others;
+facts a decision used, so even an unrelated change can force a retry.
+Declare the streams the decision needs and no others;
 [Concurrency and retries](concurrency.md#stream-design-decides-contention)
 weighs the cost of reading a stream that is written often.
 
@@ -198,6 +205,14 @@ The boundary belongs to one command: two commands executed one after the other
 are two separate atomic units, and nothing ties them together. It also belongs
 to one store: a command cannot span two event stores, or an event store and
 another database.
+
+For the file store that means **one clone**. If two offline desks each
+place a hold for the same member on different copies, both check the member
+stream locally. Neither writes to it, so merging the files does not report
+a fork on that stream. If instead they both write to the same copy from
+the same version, both writes survive and the store reports a
+[fork](../how-to/file-store.md#what-a-fork-is) until explicitly settled.
+Merging cannot run the original version checks across clones.
 
 ## Discovering streams at run time
 
@@ -228,13 +243,19 @@ Discovery is also part of each attempt: after a version conflict the command
 starts over from its declared streams, and the resolver may discover a
 different set the second time.
 
-Nothing bounds discovery, a known defect ([#69]). A resolver that keeps
-producing new IDs (one that follows a chain of references containing a cycle
-it does not detect through the IDs themselves, or that derives an ID from a
-counter) makes `execute` read streams forever. No error is returned and
-nothing is logged. Write resolvers whose output is drawn from a finite set of
-facts in the state, and wrap `execute` in a timeout where a resolver follows
-references recorded by other commands.
+`RetryPolicy::max_streams(usize)` limits each attempt to 1,024 distinct
+streams by default. Declared and discovered streams share the limit. An ID
+already queued or read costs nothing more. Zero allows no streams, so even
+the first declaration fails.
+
+If adding a stream would exceed the limit, `execute` returns
+`CommandError::ValidationError` naming the limit and that first excess
+stream. It does not call `handle` with a partial history, write anything or
+retry. The same rule applies with [snapshots](snapshots.md).
+
+The limit bounds the number of streams EventCore schedules, not the work a
+resolver does before returning its list. Keep that work finite and cheap:
+`max_streams` cannot interrupt a resolver or set a deadline for `execute`.
 
 ## How events reach streams
 
@@ -252,13 +273,7 @@ the whole write fails before anything reaches the store:
 {{#include ../../../../eventcore-examples/tests/guide_concepts/streams.rs:undeclared_stream}}
 ```
 
-This is a programming error, returned as `CommandError::EventStoreError` and
-not retried. It usually means a `#[stream]` attribute is missing, or an
-event's `stream_id` returns a different field than the one you intended.
-
-[#58]: https://github.com/jwilger/eventcore/issues/58
-[#64]: https://github.com/jwilger/eventcore/issues/64
-[#69]: https://github.com/jwilger/eventcore/issues/69
-[#72]: https://github.com/jwilger/eventcore/issues/72
-[#75]: https://github.com/jwilger/eventcore/issues/75
-[#104]: https://github.com/jwilger/eventcore/issues/104
+This is a programming error, returned as `CommandError::EventStoreError`
+wrapping `EventStoreError::UndeclaredStream` and not retried. It usually
+means a `#[stream]` attribute is missing, or an event's `stream_id` returns
+a different field than the one you intended.

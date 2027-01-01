@@ -10,12 +10,11 @@ use std::time::Duration;
 
 use chrono::NaiveDate;
 use eventcore::{
-    BackoffStrategy, CommandError, DelayMilliseconds, ProjectionConfig, RetryPolicy, StreamId,
-    execute, run_projection,
+    BackoffStrategy, CommandError, DelayMilliseconds, EventStore, EventStoreError,
+    ProjectionConfig, RetryPolicy, StreamId, execute, run_projection,
 };
 use eventcore_memory::InMemoryEventStore;
 use eventcore_testing::{ChaosConfig, ChaosEventStoreExt, DeterministicConflictStore};
-use eventcore_types::{EventStore, EventStoreError};
 
 use crate::library::{
     Availability, Catalog, CatalogProjector, LendCopy, LibraryError, LibraryEvent,
@@ -120,9 +119,9 @@ fn error_response(error: &CommandError) -> Response {
         // Every attempt lost a race for the streams. Nothing was written and
         // the same request may succeed a moment later.
         CommandError::ConcurrencyError(_) => Response::new(503, "busy, try again"),
-        // The store reported a failure without saying why.
+        // Keep any underlying database error out of the response.
         CommandError::EventStoreError(EventStoreError::StoreFailure { .. }) => {
-            Response::new(503, "storage unavailable, try again")
+            Response::new(503, "storage unavailable")
         }
         // Anything else from the store, or a validation error, is a defect
         // in this service: an event that no longer deserializes, for example.
@@ -291,7 +290,7 @@ async fn retry_exhaustion_becomes_service_unavailable() {
 
 #[tokio::test]
 async fn a_store_failure_becomes_service_unavailable() {
-    // Given: a store whose every operation fails
+    // Given: a store that fails every command-side operation
     let app = App::new(
         InMemoryEventStore::new().with_chaos(ChaosConfig::default().with_failure_probability(1.0)),
     );
@@ -299,11 +298,8 @@ async fn a_store_failure_becomes_service_unavailable() {
     // When: a valid request arrives
     let response = lend_copy(&app, lend_request("7", "12", "req-1"), today()).await;
 
-    // Then: the handler reports the outage without leaking its detail
-    assert_eq!(
-        response,
-        Response::new(503, "storage unavailable, try again")
-    );
+    // Then: no private details or blanket instruction to retry
+    assert_eq!(response, Response::new(503, "storage unavailable"));
 }
 
 #[tokio::test]

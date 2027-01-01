@@ -17,16 +17,19 @@ Every EventStore backend must pass the same contract test suite. The chaos and d
 
 | Suite                | Tests | Verifies                                                                     |
 | -------------------- | ----- | ---------------------------------------------------------------------------- |
-| EventStore           | 6     | Read/write, version conflicts, stream isolation, atomicity, type mismatch    |
-| EventReader          | 8     | Global ordering, position resumption, prefix/pattern filtering, batch limits |
+| EventStore           | 15    | Atomic writes, conflict races, decoding, suffix reads, snapshot policy       |
+| EventReader          | 11    | Ordering, resumption, filters, aliases, decode errors and batch limits       |
 | CheckpointStore      | 4     | Save/load, update overwrite, missing returns None, subscription independence |
 | ProjectorCoordinator | 4     | Leadership acquisition, blocking, independence, guard-drop release           |
 
 ### Usage
 
-The `backend_contract_tests!` macro generates all 22 tests for a backend:
+The `backend_contract_tests!` macro generates 34 tests for a backend:
 
 ```rust
+use eventcore_memory::InMemoryEventStore;
+use eventcore_testing::backend_contract_tests;
+
 backend_contract_tests! {
     suite = memory,
     make_store = || InMemoryEventStore::new(),
@@ -35,7 +38,11 @@ backend_contract_tests! {
 }
 ```
 
-Each test uses UUID-based stream names for isolation — no test cleanup needed.
+Each factory must return fresh storage, since global reads span streams.
+Factory expressions can name imports and functions in the enclosing module.
+The default `snapshots = persistent` checks that a stale write cannot replace
+newer state. For the trait defaults use `snapshots = disabled` after the
+factories: a successful save must still leave the snapshot absent.
 
 ## Chaos Testing
 
@@ -69,13 +76,17 @@ run_projection(collector, &backend, ProjectionConfig::default()).await?;
 assert_eq!(*storage.lock().unwrap(), expected);
 ```
 
-Infallible (Error = `Infallible`), suitable for any integration test.
+`new` generates a distinct projector name for independent reads. `named`
+shares the checkpoint and leadership lock for deliberate resumption. Only
+`apply` is infallible: check the projection result before asserting.
+`TestScenario::when` panics on collection failure rather than exposing a
+partial history as a command result.
 
 ## Files
 
 | File                                       | Description                                                  |
 | ------------------------------------------ | ------------------------------------------------------------ |
-| `eventcore-testing/src/contract.rs`        | 22 contract test functions + `backend_contract_tests!` macro |
+| `eventcore-testing/src/contract.rs`        | Backend contracts and `backend_contract_tests!` macro        |
 | `eventcore-testing/src/chaos.rs`           | ChaosEventStore, ChaosConfig, probability types              |
 | `eventcore-testing/src/deterministic.rs`   | DeterministicConflictStore                                   |
 | `eventcore-testing/src/event_collector.rs` | EventCollector projector                                     |

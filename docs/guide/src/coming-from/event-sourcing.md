@@ -16,18 +16,19 @@ and each command chooses its own consistency boundary:
 1. The command declares the streams its decision depends on.
 2. [`execute`] reads each of those streams in full and folds their events into
    one state value that belongs to this command alone.
-3. The command decides from that state and returns events. Each event names
-   its stream, which must be one of the streams that were read.
-4. The store appends all the events in one atomic write, on condition that
-   every stream that was read is still at the version it was read at. That
-   includes streams the command appends nothing to.
-5. If any of them has changed, nothing is written and `execute` runs the
+3. The command returns events or an error. Each event names its stream,
+   which must be one of the streams that were read. An error after reading
+   just one stream returns immediately. After reading several streams,
+   `execute` holds the error until it has checked the decision.
+4. The store checks every expected version and appends any events in one
+   atomic operation. It checks even an empty append, whether the command
+   found nothing to do or refused.
+5. If any stream has changed, nothing is written and `execute` runs the
    command again from step 1, up to the limit in its retry policy.
 
 The streams a command read are its consistency boundary.
 [Streams and consistency boundaries](../concepts/streams.md#the-consistency-boundary)
-states the guarantee. It covers commands that record events: one that returns
-none is version-checked only by the in-memory store, a known defect ([#58]).
+states the guarantee. It holds at the instant of the check, not beyond it.
 
 Take the rule "a member has at most three open loans, and a copy is out to at
 most one member". With one stream per aggregate and single-stream appends, you
@@ -78,8 +79,7 @@ each stream:
 
 `LibraryError` is a `thiserror` enum with a `From` conversion into
 `CommandError::BusinessRuleViolation`, which is what [`require!`] returns when
-its condition is false. A command that ends this way is refused: nothing is
-written and nothing is retried.
+its condition is false. A refusal records no events.
 
 In the next test two desks lend different copies to a member who already has
 two loans. The commands append to different copy streams, and both read the
@@ -92,9 +92,9 @@ B's command after desk A has read its streams and before it appends.
 
 Desk A's append carries an out-of-date version for `member-12`, so the store
 rejects it. `execute` runs desk A again, and the second attempt counts three
-open loans and is refused. A refusal, unlike an append, is returned unchecked,
-a known defect ([#72]) that matters for rules comparing streams other commands
-change together; see
+open loans. Before returning the refusal, `execute` checks both streams with
+an empty append. If either had changed again, that too would have been a
+version conflict. See
 [What `handle` can rely on](../concepts/command-execution.md#what-handle-can-rely-on).
 
 ## What maps to what
@@ -109,7 +109,7 @@ change together; see
 | Saga, process manager | No type. One that only keeps streams consistent becomes a single command. One that spans time or other systems remains, as an automation you write ([below](#translating-an-existing-design)). |
 | Subscription, catch-up projection, category and by-type streams | A [`Projector`] run by [`run_projection`], which polls and delivers every event of one Rust event type, from all streams ([below](#projections-poll-one-event-at-a-time)). |
 | Global position | [`StreamPosition`], an opaque value passed to `Projector::apply`. On PostgreSQL only the transactional runner reads in commit order. |
-| Snapshot | An opt-in [snapshot of one command's folded state](../concepts/snapshots.md), replaced whenever an execution finds newer events. |
+| Snapshot | An opt-in [cache of one command's folded state](../concepts/snapshots.md). An undecodable snapshot triggers a full replay; an undecodable event fails the command. |
 | Upcaster | Nothing. [Schema changes](../how-to/schema-evolution.md) are serde attributes and new variants. |
 | Event type name | [`Event::event_type_name`], one name for the whole Rust type. The variant is inside the payload. |
 | Given/When/Then test fixture | [`TestScenario`] in `eventcore-testing`; see [Testing](../tutorial/07-testing.md). |
@@ -131,10 +131,11 @@ gives the reason.
 
 `CommandLogic` has one associated `Event` type. Every event in every stream
 the command reads is deserialized into it, and one that does not deserialize
-fails the command with `CommandError::EventStoreError`. Streams that one
-command might read together therefore share an enum, which for most
-applications means one enum. Its name is the stored type name of every
-variant, and the variant is in the JSON payload (`{"CopyLent": {...}}`).
+fails the command with `CommandError::EventStoreError`. Only the JSON has to
+fit: the store checks neither the original Rust type nor the stored type name.
+A common design is one enum for streams a command might read together. The
+stored name routes the whole enum to projectors; the variant is in the JSON
+payload (`{"CopyLent": {...}}`).
 
 A command folds a few of the variants, so `apply` usually ends in a wildcard
 arm, and a variant added later is then ignored by that fold without a compiler
@@ -152,12 +153,12 @@ decision needs is a field of the command, which is why `LendCopy` carries
 
 ### Streams you only read still guard the write
 
-A command that reads a stream and appends nothing to it still fails its
-version check and runs again when that stream changes. Conversely, an event
-addressed to a stream the command did not read fails the command with
+A change to a stream the command only read still causes the append to fail
+its version check. Conversely, an event addressed to a stream the command
+did not read fails the command with
 `EventStoreError::UndeclaredStream`. The cost is that conflicts are per
-stream: any append to a stream you read forces another attempt, whether or not
-the new event matters to your decision.
+stream: a change between read and append can force another attempt even if
+the new event does not matter to your decision.
 [Concurrency and retries](../concepts/concurrency.md) gives the retry defaults
 and what happens when they run out.
 
@@ -173,42 +174,59 @@ history says which member has it, and the command adds that member's stream to
 its boundary so that it can append `LoanClosed` there. With one stream per
 aggregate, the usual design looks the member up in a read model and sends a
 second command, accepting that the lookup may be out of date. Here the lookup
-is inside the version check. Discovery has no bound, a known defect ([#69]): a
-resolver that keeps returning new stream IDs never finishes.
+is inside the version check.
+
+`RetryPolicy::max_streams` limits each attempt to 1,024 distinct streams by
+default, counting declared and discovered streams together. Exceeding it
+returns `CommandError::ValidationError` rather than running `handle` on a
+partial history.
 [Discovering streams at run time](../tutorial/04-dynamic-streams.md) builds
 the command.
 
 ### Projections poll, one event at a time
 
 [`run_projection`] takes leadership for the projector's name, loads its
-checkpoint, reads a page of up to 1,000 events after it whose stored type name
-equals the projector's `Event::event_type_name()`, and calls
-`Projector::apply` for each, saving the checkpoint after every event. Batch
-mode, the default, returns after that one page even when more events are
-waiting, a known defect ([#56]). Continuous mode sleeps and polls again.
+checkpoint by default and reads pages of up to 1,000 events whose stored type name
+matches the current or [previous names](../how-to/schema-evolution.md#recover-history-written-under-an-earlier-name)
+of the projector's event type. Batch mode, the default,
+reads until a page comes back empty. There is no high-water mark: sustained
+writes can keep a batch running indefinitely. Continuous mode polls again
+immediately after a full page. By default it waits 100 ms after a shorter
+nonempty page and 1 second instead after an empty page.
+
+To [rebuild](../how-to/projections-in-production.md#rebuild-a-read-model),
+`from_beginning()` skips the checkpoint load for one run without giving up
+leadership or per-event saves. Start with an empty, isolated read model.
+Until the first save the old checkpoint is still there.
+
+A selected payload that cannot be decoded stops the run by default without
+checkpointing that row. Only an explicit `Skip` from
+`Projector::on_decode_error` lets the runner warn and checkpoint it without
+calling `apply`. If a checkpoint write fails, the runner retries only the
+save and stops when retries run out. A restart can still repeat an update:
+the read model and the checkpoint are written separately.
 
 A projector cannot select a stream, a category or a variant, so with one
 application enum every projector deserializes every event in the store.
 Delivery is at least once. Throughput is bounded by the loop: one leader and
-one poll loop for each projector name, one `apply` call and one checkpoint
-write for each event. Leadership reaches as far as the backend's lock, which
-on SQLite is one process ([#68]). There are no partitions, no competing
-consumers, and no projections that commit with the append.
+one poll loop for each projector name, applying and checkpointing one event
+at a time. Leadership reaches as far as the backend's lock. For a
+[SQLite file](../how-to/sqlite.md#projector-leadership) that includes other
+processes on the same machine using the same canonical database path on
+local disk. There are no partitions, no competing consumers, and no
+projections that commit with the append.
 
-> **Warning:** `run_projection` leaves out, without an error, any event whose
-> payload does not deserialize into the projector's event type, a known defect
-> ([#66]). On PostgreSQL a position is a UUID that the writing process
-> generates before its transaction commits, so with concurrent writers an
-> event can sort below a checkpoint that is already saved and never be
-> delivered, another ([#67]). The
+> **Deprecated on PostgreSQL:** `run_projection` uses a UUID position generated
+> before commit. With overlapping appends or clock skew an event can
+> sort below an already saved checkpoint and never be delivered ([#67]). The
 > [transactional runner](../how-to/postgres-transactional-projections.md)
-> reads in commit order and reports decode failures.
+> reads in commit order and commits read-model changes with progress.
 > [Projections](../concepts/projections.md) has the full semantics.
 
 ## What EventCore does not have
 
-Each entry is an absence in version 3.1, with the nearest thing the mechanics
-support.
+These features are absent in the development version after 3.1.0. Here is
+what you can do instead.
 
 **Event metadata, correlation and causation IDs.** No API. `execute` takes no
 metadata, and the metadata column in the SQLite and PostgreSQL tables is
@@ -241,9 +259,10 @@ at most once; for delivery that must happen, insert an outbox row in its
 [Run automations in production](../how-to/automations.md) covers the rest.
 
 **Erasure.** There is no deletion, truncation, archiving, retention period,
-tombstone or crypto-shredding. The PostgreSQL backend blocks `UPDATE` and
-`DELETE` with triggers, though not `TRUNCATE` ([#79]), and the SQLite backend
-does not enforce immutability ([#89]). Under an erasure obligation such as
+tombstone or crypto-shredding. With the current migrations, both SQL
+backends reject updates and deletes of event rows. [PostgreSQL](../how-to/postgres.md#what-the-migrations-create)
+also blocks `TRUNCATE` and [SQLite](../how-to/sqlite.md#protect-stored-events)
+blocks conflicting `INSERT OR REPLACE`. Under an erasure obligation such as
 GDPR's, keep personal data out of events, stream IDs and command-state
 snapshots: store a reference to a record you can delete, or encrypt the fields
 yourself with a key you can destroy.
@@ -258,10 +277,12 @@ has all three.
 **Timers, a scheduler, saga state.** None. Work that depends on time is your
 scheduler issuing a command that carries the date.
 
-**Reading a stream from the facade.** `eventcore` exports no read API besides
-`execute` and `run_projection`. To read one stream directly, call
-`EventStore::read_stream` from `eventcore-types` ([#64]). The only query
-across streams is a projection.
+**A general query language.** To inspect one stream, import
+`eventcore::EventStore` and call `read_stream`. Consume the returned
+`EventStream` lazily or gather it with `eventcore::collect_events`. For
+queries across streams, build a [read model](../concepts/projections.md).
+The lower-level [global reader](../how-to/custom-backend.md#implement-eventreader)
+is a separate trait, `eventcore_types::EventReader`.
 
 ## How this relates to Dynamic Consistency Boundaries
 
@@ -327,23 +348,29 @@ gives the test for choosing between one command and an automation.
 
 **Import existing events by appending them.** There is no import tool. Write
 the history through a command that records what it is given, or through
-`EventStore::append_events` in `eventcore-types`. The store assigns new
-versions, event IDs and positions and has nowhere to put metadata, so original
+`eventcore::EventStore::append_events`. For the latter, build
+[`StreamWrites`](../how-to/custom-backend.md#append_events) with the expected
+`StreamVersion` of each stream. Both types come from `eventcore`. The store
+assigns new versions, event IDs and positions and has nowhere to put metadata, so original
 timestamps, IDs and correlation data survive only as payload fields. Import
 from one writer, one event after another: the order you append in is then the
 order projections deliver.
 
 ## How to check its maturity
 
-EventCore is at version 3.1.
 [Experimental features](../experimental/overview.md) are outside the stable
-API's compatibility promise. One contract suite, `backend_contract_tests!` in
-`eventcore-testing`, runs against all four backends (in-memory, SQLite,
-PostgreSQL and file); it never runs two appends at once, so it does not test
-that a backend's version check is atomic ([#108]). The contribution rules
-require zero surviving mutants under `cargo mutants`, which CI runs on release
-pull requests. The sources need Rust 1.88, which no crate declares as its
-`rust-version` ([#109]). Known defects are tracked as
+API's compatibility promise. The `backend_contract_tests!` macro in
+`eventcore-testing` runs the same 34 tests against all four backends
+(in-memory, SQLite, PostgreSQL and file), including checks for JSON round
+trips, reads through compatible types, stale versions on empty appends and
+selected payloads that fail to decode. It also races writers on one shared
+store, both on a single stream and on overlapping sets of streams. Test
+[separate connections and processes](../how-to/custom-backend.md#what-passing-does-not-prove)
+on the backend you deploy.
+
+The contribution rules require zero surviving mutants under `cargo mutants`,
+which CI runs on release pull requests. CI also builds all crates on the
+[minimum Rust version](../reference/crates.md#rust-version). Known defects are tracked as
 [open issues](https://github.com/jwilger/eventcore/issues), and this book
 links the issue wherever it describes the behavior.
 
@@ -358,15 +385,4 @@ links the issue wherever it describes the behavior.
 [`StreamResolver`]: https://docs.rs/eventcore/latest/eventcore/trait.StreamResolver.html
 [`Event::event_type_name`]: https://docs.rs/eventcore/latest/eventcore/trait.Event.html#tymethod.event_type_name
 [`TestScenario`]: https://docs.rs/eventcore-testing/latest/eventcore_testing/struct.TestScenario.html
-[#56]: https://github.com/jwilger/eventcore/issues/56
-[#58]: https://github.com/jwilger/eventcore/issues/58
-[#64]: https://github.com/jwilger/eventcore/issues/64
-[#66]: https://github.com/jwilger/eventcore/issues/66
 [#67]: https://github.com/jwilger/eventcore/issues/67
-[#68]: https://github.com/jwilger/eventcore/issues/68
-[#69]: https://github.com/jwilger/eventcore/issues/69
-[#72]: https://github.com/jwilger/eventcore/issues/72
-[#79]: https://github.com/jwilger/eventcore/issues/79
-[#89]: https://github.com/jwilger/eventcore/issues/89
-[#108]: https://github.com/jwilger/eventcore/issues/108
-[#109]: https://github.com/jwilger/eventcore/issues/109

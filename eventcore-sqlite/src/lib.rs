@@ -5,8 +5,7 @@
 //! device, or a service that runs as a single process. There is no server to
 //! operate, and the file can be encrypted at rest with SQLCipher. Applications
 //! usually reach the crate as `eventcore::sqlite`, through the `sqlite` feature
-//! of `eventcore`; depend on `eventcore-sqlite` directly to enable the
-//! `encryption` feature.
+//! of `eventcore`. Use `sqlite-encryption` instead to link SQLCipher.
 //!
 //! # What it guarantees
 //!
@@ -19,18 +18,25 @@
 //! - **Durability.** An append returns after SQLite has committed its
 //!   transaction. [`SqliteEventStore::new`] switches the file to write-ahead
 //!   logging and leaves SQLite's `synchronous` setting at its default.
-//! - **One process, one store value per file.** A second connection to the same
-//!   file, from this process or another, keeps the database intact but breaks
-//!   two things. An append that loses a race with the other connection fails
-//!   with [`EventStoreError::StoreFailure`], which `execute` does not retry,
-//!   where a version conflict would have been retried ([#88](https://github.com/jwilger/eventcore/issues/88)). And
-//!   projector leadership is a set in the store value's memory, so each store
-//!   value runs every projector ([#68](https://github.com/jwilger/eventcore/issues/68)).
+//! - **Concurrent writers.** Across connections to the same file, writes
+//!   reserve the writer before checking versions. A stale append returns
+//!   [`EventStoreError::VersionConflict`]. A lock timeout is still an
+//!   [`EventStoreError::StoreFailure`]. Dropping a future does not cancel a
+//!   write already sent to the blocking pool.
+//! - **Projector leadership.** File stores exclude other store values and
+//!   processes opening the same canonical path on one machine. Each projector
+//!   takes an OS advisory lock in `<database>.eventcore-locks/`. Keep this
+//!   directory writable and never remove or replace it or its files while
+//!   running. Use one path, not hard links or alternate mounts. Upgrade all
+//!   runners first: 3.1.0 did not take these locks. Private in-memory stores
+//!   coordinate only runners sharing that store.
 //! - **Checkpoints and snapshots** are rows in the same file as the events and
-//!   last as long as the file does.
-//! - **Stored events are not protected from edits.** The schema has no triggers
-//!   that refuse `UPDATE` or `DELETE` ([#89](https://github.com/jwilger/eventcore/issues/89)); file permissions, and
-//!   encryption where it applies, are the only protection.
+//!   last as long as the file does. If a command-state snapshot's JSON cannot
+//!   be decoded, the store warns with its ID and treats it as absent. The next
+//!   save can replace it. Database errors still fail the operation.
+//! - **Triggers reject accidental edits.** After migration, `UPDATE`, `DELETE`
+//!   and conflicting `REPLACE` operations cannot overwrite events. A file owner
+//!   can remove the triggers, so restrict write access to the database.
 //!
 //! It is not suitable for a service that runs as several processes, or for a
 //! busy server where commands must commit concurrently. Use `eventcore-postgres`
@@ -96,7 +102,7 @@
 //! | Field | Type | Default | Valid values |
 //! | --- | --- | --- | --- |
 //! | `path` | `PathBuf` | Required | Path of the database file, which is created if absent |
-//! | `encryption_key` | `Option<String>` | Required | `None`, or a SQLCipher key. Ignored without the `encryption` feature ([#78](https://github.com/jwilger/eventcore/issues/78)) |
+//! | `encryption_key` | `Option<String>` | Required | `None`, or a key that requires SQLCipher at runtime |
 //!
 //! [`SqliteEventStore::new`] sets the journal mode to write-ahead logging and
 //! applies the key. Nothing else is configurable there; for any other pragma,
@@ -111,9 +117,9 @@
 //! | `bundled` | yes | Compiles SQLite from source and links it statically, so the target machine needs no SQLite library. Disable it to link a system SQLite. |
 //! | `encryption` | no | Links a bundled SQLCipher with a vendored OpenSSL in place of plain SQLite, which makes `encryption_key` take effect. |
 //!
-//! Without `encryption`, a configured key is silently ignored and the database
-//! is written unencrypted ([#78](https://github.com/jwilger/eventcore/issues/78)). [`SqliteConfig::encryption_key`]
-//! shows how to detect that at startup.
+//! Enable `sqlite-encryption` on `eventcore` or `encryption` on this crate.
+//! Both store constructors reject a configured key if the linked library
+//! does not support SQLCipher. See [`SqliteConfig::encryption_key`].
 //!
 //! # Items
 //!
@@ -135,13 +141,16 @@
 //! backends.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use eventcore_types::{
-    CheckpointStore, CommandStateSnapshot, CommandStateSnapshotId, Event, EventFilter, EventPage,
-    EventReader, EventStore, EventStoreError, EventStream, EventStreamSlice, Operation,
-    ProjectorCoordinator, StreamId, StreamPosition, StreamVersion, StreamWriteEntry, StreamWrites,
+    CheckpointStore, CommandStateSnapshot, CommandStateSnapshotId, Event, EventDecodeError,
+    EventFilter, EventPage, EventRead, EventReader, EventStore, EventStoreError, EventStream,
+    EventStreamSlice, Operation, ProjectorCoordinator, StreamId, StreamPosition, StreamVersion,
+    StreamWriteEntry, StreamWrites,
 };
 /// The `rusqlite` crate this backend is compiled against.
 ///
@@ -153,6 +162,7 @@ use eventcore_types::{
 pub use rusqlite;
 use rusqlite::OptionalExtension;
 use rusqlite::{params, params_from_iter};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::Mutex;
 use tracing::{error, info, instrument, warn};
@@ -172,13 +182,13 @@ pub enum SqliteEventStoreError {
     /// The database could not be opened or prepared.
     ///
     /// Causes are a path that cannot be opened or created, a failure to switch
-    /// to write-ahead logging, and, when SQLCipher is linked, a key that does
-    /// not fit the file (a wrong key, or a key given for an unencrypted file).
+    /// to write-ahead logging, a key supplied without SQLCipher, or a key that
+    /// does not fit the file (a wrong key, or a key for an unencrypted file).
     /// Check the path, its permissions and the key.
     #[error("failed to open SQLite connection: {0}")]
     ConnectionFailed(#[source] rusqlite::Error),
 
-    /// A `CREATE TABLE` or `CREATE INDEX` statement in `migrate` failed.
+    /// A table, index or trigger could not be created in `migrate`.
     ///
     /// The usual causes are a read-only file or directory, a full disk, and a
     /// file locked by another connection.
@@ -230,8 +240,8 @@ pub enum SqliteCheckpointError {
 /// Error returned by the SQLite [`ProjectorCoordinator`] implementations.
 #[derive(Debug, Error)]
 pub enum SqliteCoordinationError {
-    /// A guard for `subscription_name` is alive on the same store or
-    /// coordinator value, so that projector is already running.
+    /// A guard for `subscription_name` is alive on the same database file
+    /// or local coordinator, so that projector is already running.
     ///
     /// This is the expected result of starting a projector twice. Leave the
     /// running projector alone, or try again after its guard has been dropped.
@@ -242,6 +252,11 @@ pub enum SqliteCoordinationError {
         /// The projector name whose leadership is held.
         subscription_name: String,
     },
+
+    /// The file lock could not be set up or requested. Check the database
+    /// path, directory permissions and support for local advisory locks.
+    #[error("SQLite projector lock failed: {0}")]
+    Io(#[from] io::Error),
 
     /// A thread panicked while holding the lock that guards the leadership set.
     ///
@@ -287,11 +302,10 @@ pub struct SqliteConfig {
     /// SQLCipher key for encryption at rest, or `None` for a plain database.
     /// There is no default.
     ///
-    /// The key takes effect only when this crate is compiled with the
-    /// `encryption` feature. Without it the crate links plain SQLite, which
-    /// accepts `PRAGMA key` without an error and writes the database
-    /// unencrypted ([#78](https://github.com/jwilger/eventcore/issues/78)). To detect that, run `PRAGMA cipher_version`
-    /// on a connection at startup: it returns a row only under SQLCipher.
+    /// Enable `sqlite-encryption` on `eventcore` or `encryption` on this
+    /// crate to link SQLCipher. Both constructors check `PRAGMA cipher_version`
+    /// when a key is supplied and return [`SqliteEventStoreError::ConnectionFailed`]
+    /// if SQLCipher is unavailable, before setting up the database.
     ///
     /// With SQLCipher linked, the key is applied before anything else and
     /// checked by reading the schema table, so a wrong key, or a key given for
@@ -353,13 +367,28 @@ fn apply_encryption_key(
     key: &str,
 ) -> Result<(), SqliteEventStoreError> {
     conn.pragma_update(None, "key", key)
-        .map_err(SqliteEventStoreError::ConnectionFailed)
+        .map_err(SqliteEventStoreError::ConnectionFailed)?;
+    // Plain SQLite silently accepts unknown pragmas, including `key`. Check
+    // the actual linked engine before touching the schema or enabling WAL.
+    let version: Option<String> = conn
+        .pragma_query_value(None, "cipher_version", |row| row.get(0))
+        .optional()
+        .map_err(SqliteEventStoreError::ConnectionFailed)?;
+    if version.is_none() {
+        return Err(SqliteEventStoreError::ConnectionFailed(
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                Some("an encryption key requires SQLCipher; enable eventcore/sqlite-encryption or eventcore-sqlite/encryption".into()),
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Map a `JoinError` from `spawn_blocking` into an `EventStoreError`.
 fn map_join_error(e: tokio::task::JoinError, operation: Operation) -> EventStoreError {
     error!(error = %e, ?operation, "[sqlite] spawn_blocking task failed");
-    EventStoreError::StoreFailure { operation }
+    EventStoreError::store_failure(operation, e)
 }
 
 /// Map a `JoinError` from `spawn_blocking` into a `SqliteEventStoreError`.
@@ -424,6 +453,38 @@ fn checkpoint_save(
 // Shared coordination helpers
 // ---------------------------------------------------------------------------
 
+enum Coordination {
+    Local(SqliteProjectorCoordinator),
+    File(PathBuf),
+    UnknownPath,
+}
+
+fn acquire_file_lock(
+    database: PathBuf,
+    name: String,
+) -> Result<SqliteCoordinationGuard, SqliteCoordinationError> {
+    let mut directory = database.canonicalize()?.into_os_string();
+    directory.push(".eventcore-locks");
+    fs::create_dir_all(&directory)?;
+    // A name is arbitrary UTF-8, not a path component. Use a stable, bounded
+    // filename across processes, including on case-insensitive filesystems.
+    let path = PathBuf::from(directory).join(format!("{:x}.lock", Sha256::digest(name.as_bytes())));
+    let file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    match fs4::FileExt::try_lock(&file) {
+        Ok(()) => Ok(SqliteCoordinationGuard {
+            _lock: Leadership::File(file),
+        }),
+        Err(fs4::TryLockError::WouldBlock) => Err(SqliteCoordinationError::LeadershipNotAcquired {
+            subscription_name: name,
+        }),
+        Err(fs4::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
 fn try_acquire_lock(
     locks: &std::sync::RwLock<HashSet<String>>,
     subscription_name: &str,
@@ -460,13 +521,11 @@ fn try_acquire_lock(
 /// except the constructors runs its SQL on Tokio's blocking thread pool and so
 /// needs a Tokio runtime.
 ///
-/// All operations share one connection and take turns on it. Open each database
-/// file through exactly one store value in exactly one process; the
-/// [crate documentation](crate#what-it-guarantees) lists what goes wrong
-/// otherwise.
+/// Database operations take turns on the connection. SQLite serializes writes
+/// across connections to the same file, independently of [projector locks](crate#what-it-guarantees).
 pub struct SqliteEventStore {
     conn: Arc<Mutex<rusqlite::Connection>>,
-    locks: Arc<std::sync::RwLock<HashSet<String>>>,
+    coordination: Coordination,
 }
 
 impl std::fmt::Debug for SqliteEventStore {
@@ -482,15 +541,14 @@ impl SqliteEventStore {
     /// The connection is prepared in this order: the encryption key, if one is
     /// configured, is applied and checked; then the journal mode is set to
     /// write-ahead logging. No tables are created; call
-    /// [`migrate`](Self::migrate) next. A configured key has no effect unless
-    /// the crate is compiled with the `encryption` feature
-    /// ([#78](https://github.com/jwilger/eventcore/issues/78)); see [`SqliteConfig::encryption_key`].
+    /// [`migrate`](Self::migrate) next. A configured key requires SQLCipher;
+    /// see [`SqliteConfig::encryption_key`].
     ///
     /// # Errors
     ///
     /// Returns [`SqliteEventStoreError::ConnectionFailed`] if the file cannot
-    /// be opened or created, if the key does not fit the file, or if the
-    /// journal mode cannot be changed.
+    /// be opened or created, if a key is supplied without SQLCipher or does
+    /// not fit the file, or if the journal mode cannot be changed.
     ///
     /// # Examples
     ///
@@ -509,10 +567,7 @@ impl SqliteEventStore {
     /// ```
     pub fn new(config: SqliteConfig) -> Result<Self, SqliteEventStoreError> {
         let conn = open_connection(&config.path, config.encryption_key.as_deref())?;
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-            locks: Arc::new(std::sync::RwLock::new(HashSet::new())),
-        })
+        Ok(Self::from_connection(conn))
     }
 
     /// Opens a private in-memory database that is discarded when the store is
@@ -528,11 +583,7 @@ impl SqliteEventStore {
     /// Returns [`SqliteEventStoreError::ConnectionFailed`] if SQLite cannot
     /// create the database.
     pub fn in_memory() -> Result<Self, SqliteEventStoreError> {
-        let conn = open_in_memory_connection()?;
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-            locks: Arc::new(std::sync::RwLock::new(HashSet::new())),
-        })
+        Ok(Self::from_connection(open_in_memory_connection()?))
     }
 
     /// Wraps a connection that you opened and configured.
@@ -542,6 +593,8 @@ impl SqliteEventStore {
     /// over, with `PRAGMA key` first on an encrypted database. Build the
     /// connection with the re-exported [`rusqlite`] so that its type matches.
     /// The schema is not created; call [`migrate`](Self::migrate) next.
+    /// Pattern reads reserve the connection-local `eventcore_stream_matches`
+    /// scalar function (one argument).
     ///
     /// # Examples
     ///
@@ -559,17 +612,25 @@ impl SqliteEventStore {
     /// # }
     /// ```
     pub fn from_connection(conn: rusqlite::Connection) -> Self {
+        // Use SQLite's resolved main filename, not a possibly relative path or URI.
+        let coordination = match conn.path() {
+            Some("") => Coordination::Local(SqliteProjectorCoordinator::new()),
+            Some(path) => Coordination::File(PathBuf::from(path)),
+            None => Coordination::UnknownPath,
+        };
         Self {
             conn: Arc::new(Mutex::new(conn)),
-            locks: Arc::new(std::sync::RwLock::new(HashSet::new())),
+            coordination,
         }
     }
 
-    /// Creates EventCore's tables and indexes if they do not exist.
+    /// Creates missing tables, indexes and immutability triggers.
     ///
-    /// The statements are all `CREATE TABLE IF NOT EXISTS` and `CREATE INDEX IF
-    /// NOT EXISTS`, so call this on every start. It creates `eventcore_events`
-    /// with a unique index on `(stream_id, stream_version)`,
+    /// Call this on every start, including on databases from 3.1.0 that lack
+    /// the triggers. They reject updates, deletions and replacements of stored
+    /// events. It creates `eventcore_events` with a unique index on
+    /// `(stream_id, stream_version)`, `eventcore_event_rowids` to guard against
+    /// replacement through SQLite's implicit row key (backfilled once),
     /// `eventcore_subscription_versions` for projector checkpoints, and
     /// `eventcore_command_state_snapshots`. On a store that was not migrated,
     /// appends, stream reads and snapshot calls fail with
@@ -585,7 +646,24 @@ impl SqliteEventStore {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let conn = conn.blocking_lock();
-            conn.execute_batch(
+            // Even CREATE TRIGGER IF NOT EXISTS can require write access on
+            // SQLite. Check the installed triggers first so a migrated database
+            // can still be opened read-only. Check before starting a transaction
+            // so concurrent first-time migrations don't race to upgrade a read lock.
+            let guarded: bool = conn
+                .query_row(
+                    "SELECT count(*) = 4 FROM main.sqlite_master
+                 WHERE type = 'trigger' AND tbl_name = 'eventcore_events' AND name IN (
+                     'eventcore_prevent_update', 'eventcore_prevent_delete',
+                     'eventcore_prevent_replace', 'eventcore_guard_rowid')",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(SqliteEventStoreError::MigrationFailed)?;
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(SqliteEventStoreError::MigrationFailed)?;
+            tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS eventcore_events (
                     event_id TEXT PRIMARY KEY,
                     stream_id TEXT NOT NULL,
@@ -599,6 +677,10 @@ impl SqliteEventStore {
                     ON eventcore_events (stream_id, stream_version);
                 CREATE INDEX IF NOT EXISTS idx_eventcore_events_stream_id
                     ON eventcore_events (stream_id);
+                CREATE TABLE IF NOT EXISTS eventcore_event_rowids AS
+                    SELECT rowid AS id FROM eventcore_events;
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_eventcore_event_rowids
+                    ON eventcore_event_rowids (id);
                 CREATE TABLE IF NOT EXISTS eventcore_subscription_versions (
                     subscription_name TEXT PRIMARY KEY,
                     last_position TEXT NOT NULL,
@@ -611,108 +693,145 @@ impl SqliteEventStore {
                 );",
             )
             .map_err(SqliteEventStoreError::MigrationFailed)?;
-            Ok(())
+            if !guarded {
+                tx.execute_batch(
+                    "CREATE TRIGGER IF NOT EXISTS eventcore_prevent_update
+                    BEFORE UPDATE ON eventcore_events BEGIN
+                    SELECT RAISE(ABORT, 'Events are immutable and cannot be updated');
+                END;
+                CREATE TRIGGER IF NOT EXISTS eventcore_prevent_delete
+                    BEFORE DELETE ON eventcore_events BEGIN
+                    SELECT RAISE(ABORT, 'Events are immutable and cannot be deleted');
+                END;
+                -- REPLACE can delete a conflicting row without firing DELETE
+                -- triggers when recursive_triggers is off on another connection.
+                CREATE TRIGGER IF NOT EXISTS eventcore_prevent_replace
+                    BEFORE INSERT ON eventcore_events
+                    WHEN EXISTS (SELECT 1 FROM eventcore_events
+                        WHERE event_id = NEW.event_id
+                           OR (stream_id = NEW.stream_id AND stream_version = NEW.stream_version))
+                BEGIN
+                    SELECT RAISE(ABORT, 'Events are immutable and cannot be replaced');
+                END;
+                -- SQLite assigns an automatic rowid only AFTER the BEFORE
+                -- trigger. Record occupied slots once, then check the final
+                -- rowid after each insert, rolling back a replacement in full.
+                CREATE TRIGGER IF NOT EXISTS eventcore_guard_rowid
+                    AFTER INSERT ON eventcore_events BEGIN
+                    SELECT RAISE(ABORT, 'Events are immutable and cannot be replaced')
+                        WHERE EXISTS (SELECT 1 FROM eventcore_event_rowids WHERE id = NEW.rowid);
+                    INSERT INTO eventcore_event_rowids VALUES (NEW.rowid);
+                END;",
+                )
+                .map_err(SqliteEventStoreError::MigrationFailed)?;
+            }
+            tx.commit().map_err(SqliteEventStoreError::MigrationFailed)
         })
         .await
         .map_err(map_join_error_migration)?
     }
 
-    async fn read_stream_from<E: Event>(
-        &self,
-        stream_id: StreamId,
-        exclusive_version: Option<StreamVersion>,
-    ) -> Result<EventStream<E>, EventStoreError> {
+    fn read_stream_from<E: Event>(&self, stream_id: StreamId, mut after: usize) -> EventStream<E> {
         let conn = self.conn.clone();
-        let sid = stream_id.clone();
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<String, EventStoreError>>(64);
-
-        let _read_task = tokio::task::spawn_blocking(move || {
-            let conn = conn.blocking_lock();
-            let sql = match exclusive_version {
-                Some(_) => {
-                    "SELECT event_data FROM eventcore_events WHERE stream_id = ?1 AND stream_version > ?2 ORDER BY stream_version ASC"
-                }
-                None => {
-                    "SELECT event_data FROM eventcore_events WHERE stream_id = ?1 ORDER BY stream_version ASC"
-                }
-            };
-            let mut stmt = match conn.prepare(sql) {
-                Ok(stmt) => stmt,
-                Err(e) => {
-                    error!(error = %e, "[sqlite.read_stream] prepare failed");
-                    let _ = tx.blocking_send(Err(EventStoreError::StoreFailure {
-                        operation: Operation::ReadStream,
-                    }));
-                    return;
-                }
-            };
-
-            let rows = match exclusive_version {
-                Some(version) => stmt.query(params![sid.as_ref(), version.into_inner()]),
-                None => stmt.query(params![sid.as_ref()]),
-            };
-            let mut rows = match rows {
-                Ok(rows) => rows,
-                Err(e) => {
-                    error!(error = %e, "[sqlite.read_stream] query failed");
-                    let _ = tx.blocking_send(Err(EventStoreError::StoreFailure {
-                        operation: Operation::ReadStream,
-                    }));
-                    return;
-                }
-            };
-
+        EventStream::new(async_stream::try_stream! {
+            let mut end = None;
             loop {
-                match rows.next() {
-                    Ok(Some(row)) => match row.get::<_, String>(0) {
-                        Ok(json) => {
-                            if tx.blocking_send(Ok(json)).is_err() {
-                                break;
-                            }
+                let connection = conn.clone();
+                let id = stream_id.clone();
+                // A page owns its rows. Never park a blocking worker or hold the
+                // connection while the consumer is doing something else.
+                let (head, page) = tokio::task::spawn_blocking(move || {
+                    read_page(&connection.blocking_lock(), &id, after, end)
+                }).await.map_err(|e| map_join_error(e, Operation::ReadStream))?
+                    .map_err(|e| {
+                        error!(error = %e, "[sqlite.read_stream] page read failed");
+                        EventStoreError::store_failure(Operation::ReadStream, e)
+                    })?;
+                end = Some(head);
+                if page.is_empty() {
+                    break;
+                }
+                for row in page {
+                    let (version, json) = row.map_err(|e| {
+                        error!(error = %e, "[sqlite.read_stream] row read failed");
+                        EventStoreError::store_failure(Operation::ReadStream, e)
+                    })?;
+                    after = version;
+                    yield serde_json::from_str::<E>(&json).map_err(|e| {
+                        EventStoreError::DeserializationFailed {
+                            stream_id: stream_id.clone(),
+                            detail: e.to_string(),
                         }
-                        Err(e) => {
-                            error!(error = %e, "[sqlite.read_stream] row extraction failed");
-                            let _ = tx.blocking_send(Err(EventStoreError::StoreFailure {
-                                operation: Operation::ReadStream,
-                            }));
-                            break;
-                        }
-                    },
-                    Ok(None) => break,
-                    Err(e) => {
-                        error!(error = %e, "[sqlite.read_stream] row iteration failed");
-                        let _ = tx.blocking_send(Err(EventStoreError::StoreFailure {
-                            operation: Operation::ReadStream,
-                        }));
-                        break;
-                    }
+                    })?;
+                }
+                if after == head {
+                    break;
                 }
             }
-        });
-
-        let stream = async_stream::stream! {
-            while let Some(item) = rx.recv().await {
-                match item {
-                    Ok(json) => match serde_json::from_str::<E>(&json) {
-                        Ok(event) => yield Ok(event),
-                        Err(e) => {
-                            yield Err(EventStoreError::DeserializationFailed {
-                                stream_id: stream_id.clone(),
-                                detail: e.to_string(),
-                            });
-                            break;
-                        }
-                    },
-                    Err(e) => {
-                        yield Err(e);
-                        break;
-                    }
-                }
-            }
-        };
-
-        Ok(EventStream::new(stream))
+        })
     }
+}
+
+fn stream_head(conn: &rusqlite::Connection, id: &StreamId) -> rusqlite::Result<usize> {
+    conn.query_row(
+        "SELECT COALESCE(MAX(stream_version), 0) FROM eventcore_events WHERE stream_id = ?1",
+        [id.as_ref()],
+        |row| row.get(0),
+    )
+}
+
+type StreamPage = Vec<rusqlite::Result<(usize, String)>>;
+
+fn read_page(
+    conn: &rusqlite::Connection,
+    id: &StreamId,
+    after: usize,
+    end: Option<usize>,
+) -> rusqlite::Result<(usize, StreamPage)> {
+    // The upper bound is stable across queries because events are immutable.
+    let head = match end {
+        Some(head) => head,
+        None => stream_head(conn, id)?,
+    };
+    let mut statement = conn.prepare(
+        "SELECT stream_version, event_data FROM eventcore_events
+         WHERE stream_id = ?1 AND stream_version > ?2 AND stream_version <= ?3
+         ORDER BY stream_version LIMIT 64",
+    )?;
+    let rows = statement.query_map(params![id.as_ref(), after, head], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?;
+    // Keep extraction errors at their own offset, after the valid prefix.
+    Ok((head, rows.collect()))
+}
+
+fn read_snapshot(
+    conn: &rusqlite::Connection,
+    snapshot_id: &CommandStateSnapshotId,
+) -> rusqlite::Result<Option<CommandStateSnapshot>> {
+    conn.query_row(
+        "SELECT snapshot_data FROM eventcore_command_state_snapshots WHERE snapshot_id = ?1",
+        params![snapshot_id.as_ref()],
+        |row| {
+            // Decode the TEXT bytes here so invalid UTF-8 is also a bad cache
+            // entry, without treating a wrong SQL column type as a cache miss.
+            let value = row.get_ref(0)?;
+            let rusqlite::types::ValueRef::Text(data) = value else {
+                return Err(rusqlite::Error::InvalidColumnType(
+                    0,
+                    "snapshot_data".into(),
+                    value.data_type(),
+                ));
+            };
+            Ok(serde_json::from_slice(data)
+                .inspect_err(|_| {
+                    warn!(%snapshot_id, "Ignoring unreadable command-state snapshot");
+                })
+                .ok())
+        },
+    )
+    .optional()
+    .map(Option::flatten)
 }
 
 /// Stores each event as a row of `eventcore_events`, with its payload as JSON
@@ -720,29 +839,27 @@ impl SqliteEventStore {
 ///
 /// A stream's version is the number of events in it; the first event of a
 /// stream has `stream_version` 1. Every SQLite error is reported as
-/// [`EventStoreError::StoreFailure`] with the operation that failed. The
-/// underlying error is written to the log at error level and is not carried in
-/// the returned value ([#95](https://github.com/jwilger/eventcore/issues/95)).
+/// [`EventStoreError::StoreFailure`] with the operation that failed. Use
+/// [`std::error::Error::source`] to recover the underlying [`rusqlite::Error`],
+/// a [`serde_json::Error`] for snapshot serialization, or a [`tokio::task::JoinError`]
+/// if the blocking task failed.
 impl EventStore for SqliteEventStore {
     /// Returns the events of one stream, oldest first, deserialized from their
     /// stored JSON as `E`.
     ///
     /// A stream that was never written yields no events. The method itself
-    /// returns `Ok` once the read has been started; failures arrive as items of
+    /// returns `Ok` without starting a query; failures arrive as items of
     /// the stream, after which the stream ends. An event whose JSON does not
     /// deserialize as `E` yields [`EventStoreError::DeserializationFailed`], and
     /// a SQLite error, including a missing table, yields
-    /// [`EventStoreError::StoreFailure`]. An event stored as a different type
-    /// is returned as `E` whenever its JSON happens to fit
-    /// ([#62](https://github.com/jwilger/eventcore/issues/62)).
+    /// [`EventStoreError::StoreFailure`] with [`Operation::ReadStream`].
+    /// An event stored as a different type
+    /// is returned as `E` whenever its JSON fits, regardless of routing name.
     ///
-    /// The read holds the store's connection until the returned stream is
-    /// exhausted or dropped, with at most 64 events buffered ahead of the
-    /// consumer. Every other operation on the store waits meanwhile, so a
-    /// stream of more than 64 events that is neither polled nor dropped blocks
-    /// every other call on the store
-    /// ([#121](https://github.com/jwilger/eventcore/issues/121)). Drain or
-    /// drop the stream before calling the store again from the same task.
+    /// The first poll starts the query that fixes the last version to read.
+    /// Await the first item or end of stream to know the cutoff is established.
+    /// The reader fetches up to 64 rows at a time and releases the connection
+    /// before yielding. A paused stream does not block other calls.
     #[instrument(name = "sqlite.read_stream", skip(self))]
     async fn read_stream<E: Event>(
         &self,
@@ -753,7 +870,7 @@ impl EventStore for SqliteEventStore {
             "[sqlite.read_stream] reading events from sqlite"
         );
 
-        self.read_stream_from(stream_id, None).await
+        Ok(self.read_stream_from(stream_id, 0))
     }
 
     /// Returns the events of one stream whose version is greater than
@@ -767,20 +884,18 @@ impl EventStore for SqliteEventStore {
         stream_id: StreamId,
         exclusive_version: StreamVersion,
     ) -> Result<EventStream<E>, EventStoreError> {
-        self.read_stream_from(stream_id, Some(exclusive_version))
-            .await
+        Ok(self.read_stream_from(stream_id, exclusive_version.into_inner()))
     }
 
     /// Appends every event in `writes` in one SQLite transaction, or none of
     /// them.
     ///
-    /// Inside the transaction the store compares each registered stream's
-    /// current version with the expected one, then inserts the events with
+    /// `BEGIN IMMEDIATE` reserves the writer before the store compares each
+    /// stream's current version with the expected one. It inserts events with
     /// consecutive versions and a UUIDv7 each as their global position.
     ///
-    /// When `writes` contains no events the method returns `Ok` at once without
-    /// opening a transaction, so the expected versions are not checked
-    /// ([#58](https://github.com/jwilger/eventcore/issues/58)).
+    /// With no events, a deferred transaction checks all registered versions
+    /// against one database snapshot without reserving the writer.
     ///
     /// # Errors
     ///
@@ -789,10 +904,8 @@ impl EventStore for SqliteEventStore {
     /// `eventcore::execute` retries the command.
     ///
     /// [`EventStoreError::StoreFailure`] reports every other failure, among
-    /// them an unmigrated database and a full disk. It also reports an append
-    /// that lost a race with a second connection to the same file, which
-    /// surfaces as a unique-index violation or SQLite's busy error and is not
-    /// retried by `execute` ([#88](https://github.com/jwilger/eventcore/issues/88)).
+    /// them an unmigrated database, a full disk, a lock timeout or a constraint
+    /// violation with no stale version. `execute` does not retry those errors.
     #[instrument(name = "sqlite.append_events", skip(self, writes))]
     async fn append_events(
         &self,
@@ -800,10 +913,6 @@ impl EventStore for SqliteEventStore {
     ) -> Result<EventStreamSlice, EventStoreError> {
         let expected_versions = writes.expected_versions().clone();
         let entries = writes.into_entries();
-
-        if entries.is_empty() {
-            return Ok(EventStreamSlice);
-        }
 
         info!(
             stream_count = expected_versions.len(),
@@ -813,27 +922,24 @@ impl EventStore for SqliteEventStore {
 
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
-            let conn = conn.blocking_lock();
-            let tx = conn.unchecked_transaction().map_err(|e| {
+            let mut conn = conn.blocking_lock();
+            // A deferred read followed by a write can fail to upgrade a stale
+            // WAL snapshot. Reserve the writer first unless this is just validation.
+            let behavior = if entries.is_empty() {
+                rusqlite::TransactionBehavior::Deferred
+            } else {
+                rusqlite::TransactionBehavior::Immediate
+            };
+            let tx = conn.transaction_with_behavior(behavior).map_err(|e| {
                 error!(error = %e, "[sqlite.append_events] begin transaction failed");
-                EventStoreError::StoreFailure {
-                    operation: Operation::BeginTransaction,
-                }
+                EventStoreError::store_failure(Operation::BeginTransaction, e)
             })?;
 
             for (stream_id, expected_version) in &expected_versions {
-                let current: usize = tx
-                    .query_row(
-                        "SELECT COALESCE(MAX(stream_version), 0) FROM eventcore_events WHERE stream_id = ?1",
-                        params![stream_id.as_ref()],
-                        |row| row.get(0),
-                    )
-                    .map_err(|e| {
-                        error!(error = %e, "[sqlite.append_events] version check failed");
-                        EventStoreError::StoreFailure {
-                            operation: Operation::AppendEvents,
-                        }
-                    })?;
+                let current = stream_head(&tx, stream_id).map_err(|e| {
+                    error!(error = %e, "[sqlite.append_events] version check failed");
+                    EventStoreError::store_failure(Operation::AppendEvents, e)
+                })?;
 
                 if current != expected_version.into_inner() {
                     warn!(
@@ -903,21 +1009,19 @@ impl EventStore for SqliteEventStore {
                 let sql = format!(
                     "INSERT INTO eventcore_events (event_id, stream_id, stream_version, event_type, event_data, metadata) VALUES {values_clause}"
                 );
+                // No other writer can change the checked versions until commit.
+                // A constraint failure here is not evidence of a competing append.
                 let _ = tx
                     .execute(&sql, params_from_iter(chunk.iter()))
                     .map_err(|e| {
                         error!(error = %e, "[sqlite.append_events] insert failed");
-                        EventStoreError::StoreFailure {
-                            operation: Operation::AppendEvents,
-                        }
+                        EventStoreError::store_failure(Operation::AppendEvents, e)
                     })?;
             }
 
             tx.commit().map_err(|e| {
                 error!(error = %e, "[sqlite.append_events] commit failed");
-                EventStoreError::StoreFailure {
-                    operation: Operation::CommitTransaction,
-                }
+                EventStoreError::store_failure(Operation::CommitTransaction, e)
             })?;
 
             Ok(EventStreamSlice)
@@ -926,14 +1030,14 @@ impl EventStore for SqliteEventStore {
         .map_err(|e| map_join_error(e, Operation::AppendEvents))?
     }
 
-    /// Returns the snapshot stored under `snapshot_id`, or `None` if there is
-    /// none.
+    /// Returns the snapshot stored under `snapshot_id`, or `None` if missing or
+    /// its JSON cannot be decoded as a [`CommandStateSnapshot`]. In the latter
+    /// case the store warns with the ID so `execute` can replay from events.
     ///
     /// # Errors
     ///
-    /// Returns [`EventStoreError::StoreFailure`] if the query fails or the
-    /// stored JSON is not a snapshot. `execute` does not fall back to a full
-    /// replay in that case ([#71](https://github.com/jwilger/eventcore/issues/71)).
+    /// Returns [`EventStoreError::StoreFailure`] with
+    /// [`Operation::LoadCommandStateSnapshot`] if the query or blocking task fails.
     #[instrument(name = "sqlite.snapshot.load", skip(self))]
     async fn load_command_state_snapshot(
         &self,
@@ -942,48 +1046,29 @@ impl EventStore for SqliteEventStore {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let conn = conn.blocking_lock();
-            let snapshot_data: Option<String> = conn
-                .query_row(
-                    "SELECT snapshot_data FROM eventcore_command_state_snapshots WHERE snapshot_id = ?1",
-                    params![snapshot_id.as_ref()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|e| {
-                    error!(error = %e, "[sqlite.snapshot.load] query failed");
-                    EventStoreError::StoreFailure {
-                        operation: Operation::ReadStream,
-                    }
-                })?;
-
-            snapshot_data
-                .map(|data| {
-                    serde_json::from_str(&data).map_err(|e| {
-                        error!(error = %e, "[sqlite.snapshot.load] snapshot deserialization failed");
-                        EventStoreError::StoreFailure {
-                            operation: Operation::ReadStream,
-                        }
-                    })
-                })
-                .transpose()
+            read_snapshot(&conn, &snapshot_id).map_err(|e| {
+                error!(error = %e, "[sqlite.snapshot.load] query failed");
+                EventStoreError::store_failure(Operation::LoadCommandStateSnapshot, e)
+            })
         })
         .await
-        .map_err(|e| map_join_error(e, Operation::ReadStream))?
+        .map_err(|e| map_join_error(e, Operation::LoadCommandStateSnapshot))?
     }
 
     /// Stores a snapshot under `snapshot_id` unless a newer one is already
     /// there.
     ///
-    /// In one transaction the store reads the existing row and replaces it only
-    /// when the new snapshot [covers](CommandStateSnapshot::covers) it, that
-    /// is, records every stream of the old one at the same or a later version.
-    /// Otherwise the call returns `Ok` and leaves the row alone.
+    /// In one transaction the store reserves the writer and reads the existing
+    /// row. It warns and replaces undecodable snapshot JSON. A readable snapshot
+    /// is replaced only if the new snapshot [covers](CommandStateSnapshot::covers)
+    /// it. Otherwise the call returns `Ok` and leaves the row alone.
     ///
     /// # Errors
     ///
-    /// Returns [`EventStoreError::StoreFailure`] if the snapshot cannot be
-    /// serialized, if the existing row is not a readable snapshot, or if SQLite
-    /// rejects a statement.
+    /// Returns [`EventStoreError::StoreFailure`] with
+    /// [`Operation::SaveCommandStateSnapshot`] if the snapshot cannot be
+    /// serialized, the blocking task fails, or SQLite rejects a statement,
+    /// including the transaction's begin or commit.
     #[instrument(name = "sqlite.snapshot.save", skip(self, snapshot))]
     async fn save_command_state_snapshot(
         &self,
@@ -992,48 +1077,22 @@ impl EventStore for SqliteEventStore {
     ) -> Result<(), EventStoreError> {
         let serialized_snapshot = serde_json::to_string(&snapshot).map_err(|e| {
             error!(error = %e, "[sqlite.snapshot.save] snapshot serialization failed");
-            EventStoreError::StoreFailure {
-                operation: Operation::AppendEvents,
-            }
+            EventStoreError::store_failure(Operation::SaveCommandStateSnapshot, e)
         })?;
         let conn = self.conn.clone();
 
         tokio::task::spawn_blocking(move || {
-            let conn = conn.blocking_lock();
-            let tx = conn.unchecked_transaction().map_err(|e| {
+            let mut conn = conn.blocking_lock();
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| {
                 error!(error = %e, "[sqlite.snapshot.save] begin transaction failed");
-                EventStoreError::StoreFailure {
-                    operation: Operation::BeginTransaction,
-                }
+                EventStoreError::store_failure(Operation::SaveCommandStateSnapshot, e)
             })?;
-            let current_data: Option<String> = tx
-                .query_row(
-                    "SELECT snapshot_data FROM eventcore_command_state_snapshots WHERE snapshot_id = ?1",
-                    params![snapshot_id.as_ref()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|e| {
-                    error!(error = %e, "[sqlite.snapshot.save] existing snapshot query failed");
-                    EventStoreError::StoreFailure {
-                        operation: Operation::AppendEvents,
-                    }
-                })?;
+            let current = read_snapshot(&tx, &snapshot_id).map_err(|e| {
+                error!(error = %e, "[sqlite.snapshot.save] existing snapshot query failed");
+                EventStoreError::store_failure(Operation::SaveCommandStateSnapshot, e)
+            })?;
 
-            let should_save = match current_data {
-                Some(data) => {
-                    let current: CommandStateSnapshot = serde_json::from_str(&data).map_err(|e| {
-                        error!(error = %e, "[sqlite.snapshot.save] existing snapshot deserialization failed");
-                        EventStoreError::StoreFailure {
-                            operation: Operation::AppendEvents,
-                        }
-                    })?;
-                    snapshot.covers(&current)
-                }
-                None => true,
-            };
-
-            if should_save {
+            if current.is_none_or(|current| snapshot.covers(&current)) {
                 let _ = tx
                     .execute(
                         "INSERT INTO eventcore_command_state_snapshots (snapshot_id, snapshot_data, updated_at)
@@ -1045,21 +1104,17 @@ impl EventStore for SqliteEventStore {
                     )
                     .map_err(|e| {
                         error!(error = %e, "[sqlite.snapshot.save] upsert failed");
-                        EventStoreError::StoreFailure {
-                            operation: Operation::AppendEvents,
-                        }
+                        EventStoreError::store_failure(Operation::SaveCommandStateSnapshot, e)
                     })?;
             }
 
             tx.commit().map_err(|e| {
                 error!(error = %e, "[sqlite.snapshot.save] commit failed");
-                EventStoreError::StoreFailure {
-                    operation: Operation::CommitTransaction,
-                }
+                EventStoreError::store_failure(Operation::SaveCommandStateSnapshot, e)
             })
         })
         .await
-        .map_err(|e| map_join_error(e, Operation::AppendEvents))?
+        .map_err(|e| map_join_error(e, Operation::SaveCommandStateSnapshot))?
     }
 }
 
@@ -1068,6 +1123,10 @@ impl EventStore for SqliteEventStore {
 /// Each event's identifier is a UUIDv7 generated when it was appended, and the
 /// same value is its [`StreamPosition`]. With the single connection this store
 /// requires, that order is the order of appends.
+///
+/// Both read methods report [`EventStoreError::StoreFailure`] with
+/// [`Operation::ReadEvents`] for global read failures. The source distinguishes
+/// a SQLite error from, for example, a [`uuid::Error`] parsing a position.
 impl EventReader for SqliteEventStore {
     type Error = EventStoreError;
 
@@ -1076,55 +1135,54 @@ impl EventReader for SqliteEventStore {
     ///
     /// The page starts after [`EventPage::after_position`], or at the first
     /// event when that is `None`. Events are selected in SQL by event type
-    /// name (the one set on the filter, or `E::event_type_name()` when the
-    /// filter sets none) and by stream, and the page limit counts selected
-    /// rows.
+    /// name (an explicit filter or the current and previous names of `E`)
+    /// and by stream, and the page limit counts selected rows.
     ///
-    /// A stream prefix is matched with SQL `LIKE`, so `_` and `%` in the prefix
-    /// are wildcards and ASCII letters match without regard to case
-    /// ([#104](https://github.com/jwilger/eventcore/issues/104)). A stream pattern is matched with SQLite's `GLOB`,
-    /// which negates a character class with `^` and not with `!`. A class
-    /// written `[!...]` therefore matches `!` and the listed characters
-    /// instead of excluding them ([#144](https://github.com/jwilger/eventcore/issues/144)). A filter
-    /// never carries both.
-    ///
-    /// A selected row whose JSON does not deserialize as `E` is dropped without
-    /// an error ([#66](https://github.com/jwilger/eventcore/issues/66)), so a page can hold fewer events than the
-    /// limit while more remain, and an empty page does not prove that the end
-    /// was reached.
+    /// A stream prefix is literal and case-sensitive, including `_` and `%`.
+    /// A stream pattern uses the same `glob` matcher as
+    /// [`StreamPattern::matches`](eventcore_types::StreamPattern::matches),
+    /// not SQLite's `GLOB` dialect. A connection-local scalar function runs
+    /// the compiled pattern before `LIMIT`.
     ///
     /// # Errors
     ///
-    /// Returns [`EventStoreError::StoreFailure`] if SQLite rejects the query,
-    /// which includes a database that was not migrated.
-    #[instrument(name = "sqlite.read_events", skip(self))]
+    /// Returns [`EventStoreError::StoreFailure`] if SQLite rejects the query
+    /// or a selected event ID is not a lowercase, hyphenated UUID,
+    /// and [`EventStoreError::DeserializationFailed`]
+    /// if a selected payload does not decode as `E`.
     async fn read_events<E: Event>(
         &self,
         filter: EventFilter,
         page: EventPage,
     ) -> Result<Vec<(E, StreamPosition)>, Self::Error> {
+        self.read_event_results(filter, page)
+            .await?
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .map_err(Into::into)
+    }
+
+    #[instrument(name = "sqlite.read_events", skip(self))]
+    async fn read_event_results<E: Event>(
+        &self,
+        filter: EventFilter,
+        page: EventPage,
+    ) -> Result<Vec<EventRead<E>>, Self::Error> {
         let conn = self.conn.clone();
         let after_event_id: Option<String> =
             page.after_position().map(|p| p.into_inner().to_string());
         let limit = page.limit().into_inner() as i64;
         let prefix = filter.stream_prefix().map(|p| p.as_ref().to_string());
-        // Glob pattern pushdown uses SQLite's native GLOB operator (ADR-0047).
-        let pattern = filter.stream_pattern().map(|p| p.as_ref().to_string());
-        let type_filter = filter
-            .event_type()
-            .unwrap_or_else(|| E::event_type_name())
-            .to_string();
-
         let rows = tokio::task::spawn_blocking(move || {
+            let names = filter.event_type_names::<E>();
             let conn = conn.blocking_lock();
 
             // Build the WHERE clause dynamically so prefix XOR pattern, the
             // optional cursor, and the event_type predicate compose without a
             // combinatorial explosion of hand-written query strings. Bound
             // values are appended in the same order the placeholders are
-            // emitted. UUIDv7 event IDs sort lexicographically in chronological
-            // order, so text comparison (`event_id > ?`) preserves insertion
-            // order for cursor-based pagination.
+            // emitted. The text comparison must use the same canonical UUID
+            // representation for event IDs and checkpoints.
             let mut conditions: Vec<String> = Vec::new();
             let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
 
@@ -1134,21 +1192,44 @@ impl EventReader for SqliteEventStore {
             }
 
             if let Some(pfx) = &prefix {
-                conditions.push(format!("stream_id LIKE ?{}", param_values.len() + 1));
-                param_values.push(Box::new(format!("{}%", pfx)));
-            } else if let Some(pat) = &pattern {
-                conditions.push(format!("stream_id GLOB ?{}", param_values.len() + 1));
-                param_values.push(Box::new(pat.clone()));
+                conditions.push(format!("instr(stream_id, ?{}) = 1", param_values.len() + 1));
+                param_values.push(Box::new(pfx.clone()));
+            } else if let Some(pattern) = filter.stream_pattern() {
+                // Own the connection through statement completion: no concurrent
+                // read can replace this predicate while it is in use.
+                use rusqlite::functions::FunctionFlags;
+                let compiled = glob::Pattern::new(pattern.as_ref()).map_err(|error| {
+                    error!(%error, "[sqlite.read_events] invalid stream pattern");
+                    EventStoreError::store_failure(Operation::ReadEvents, error)
+                })?;
+                conn.create_scalar_function(
+                    c"eventcore_stream_matches",
+                    1,
+                    FunctionFlags::SQLITE_UTF8.union(FunctionFlags::SQLITE_DIRECTONLY),
+                    move |ctx| {
+                        let id = ctx.get_raw(0).as_str()
+                            .map_err(|e| rusqlite::Error::UserFunctionError(e.into()))?;
+                        Ok(compiled.matches(id))
+                    },
+                ).map_err(|error| {
+                    error!(%error, "[sqlite.read_events] cannot register stream matcher");
+                    EventStoreError::store_failure(Operation::ReadEvents, error)
+                })?;
+                conditions.push("eventcore_stream_matches(stream_id)".into());
             }
 
-            conditions.push(format!("event_type = ?{}", param_values.len() + 1));
-            param_values.push(Box::new(type_filter.clone()));
+            let mut placeholders = Vec::with_capacity(names.len());
+            for name in names {
+                placeholders.push(format!("?{}", param_values.len() + 1));
+                param_values.push(Box::new(name.to_owned()));
+            }
+            conditions.push(format!("event_type IN ({})", placeholders.join(", ")));
 
             let limit_placeholder = format!("?{}", param_values.len() + 1);
             param_values.push(Box::new(limit));
 
             let sql = format!(
-                "SELECT event_id, event_data FROM eventcore_events WHERE {} ORDER BY event_id LIMIT {}",
+                "SELECT event_id, event_data, stream_id, event_type FROM eventcore_events WHERE {} ORDER BY event_id LIMIT {}",
                 conditions.join(" AND "),
                 limit_placeholder,
             );
@@ -1158,48 +1239,51 @@ impl EventReader for SqliteEventStore {
 
             let mut stmt = conn.prepare(&sql).map_err(|e| {
                 error!(error = %e, "[sqlite.read_events] prepare failed");
-                EventStoreError::StoreFailure {
-                    operation: Operation::ReadStream,
-                }
+                EventStoreError::store_failure(Operation::ReadEvents, e)
             })?;
 
-            let rows: Vec<(String, String)> = stmt
+            let rows: Vec<(String, String, String, String)> = stmt
                 .query_map(params_refs.as_slice(), |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
                 })
                 .map_err(|e| {
                     error!(error = %e, "[sqlite.read_events] query failed");
-                    EventStoreError::StoreFailure {
-                        operation: Operation::ReadStream,
-                    }
+                    EventStoreError::store_failure(Operation::ReadEvents, e)
                 })?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| {
                     error!(error = %e, "[sqlite.read_events] row extraction failed");
-                    EventStoreError::StoreFailure {
-                        operation: Operation::ReadStream,
-                    }
+                    EventStoreError::store_failure(Operation::ReadEvents, e)
                 })?;
 
-            Ok::<Vec<(String, String)>, EventStoreError>(rows)
+            Ok::<_, EventStoreError>(rows)
         })
         .await
-        .map_err(|e| map_join_error(e, Operation::ReadStream))??;
+        .map_err(|e| map_join_error(e, Operation::ReadEvents))??;
 
-        // Silently skip events that cannot be deserialized into the requested
-        // type E. This is intentional: EventReader serves polymorphic consumers
-        // that may only understand a subset of stored event types. This matches
-        // the behavior of the postgres and in-memory backends.
-        let events: Vec<(E, StreamPosition)> = rows
-            .into_iter()
-            .filter_map(|(event_id_str, event_data_str)| {
-                let uuid = Uuid::parse_str(&event_id_str).ok()?;
-                let event: E = serde_json::from_str(&event_data_str).ok()?;
-                Some((event, StreamPosition::new(uuid)))
+        rows.into_iter()
+            .map(|(event_id, payload, stream_id, event_type)| {
+                let uuid = Uuid::parse_str(&event_id)
+                    .map_err(|e| EventStoreError::store_failure(Operation::ReadEvents, e))?;
+                // A hyphenless ID sorts after its own hyphenated cursor. Never
+                // hand a caller a position that would select this row again.
+                let mut buffer = Uuid::encode_buffer();
+                let canonical: &str = uuid.hyphenated().encode_lower(&mut buffer);
+                if event_id != canonical {
+                    error!(%uuid, "[sqlite.read_events] noncanonical event ID");
+                    return Err(EventStoreError::store_failure(
+                        Operation::ReadEvents,
+                        "noncanonical event ID: expected a lowercase, hyphenated UUID",
+                    ));
+                }
+                EventDecodeError::at_position(
+                    StreamPosition::new(uuid),
+                    &stream_id,
+                    &event_type,
+                    serde_json::from_str(&payload),
+                )
             })
-            .collect();
-
-        Ok(events)
+            .collect()
     }
 }
 
@@ -1256,33 +1340,43 @@ impl CheckpointStore for SqliteEventStore {
     }
 }
 
-/// Grants leadership for a projector name to one caller per store value.
-///
-/// The leadership set lives in this store value's memory and not in the
-/// database. A second `SqliteEventStore` on the same file, in this process or
-/// another, grants leadership for the same name independently, so both run the
-/// projector ([#68](https://github.com/jwilger/eventcore/issues/68)).
+/// Grants leadership per projector name across processes opening the same
+/// canonical local database path. For temporary or in-memory databases, only
+/// callers sharing this store value participate. This includes connections to
+/// named shared-memory databases: share one store for those. A file path
+/// SQLite cannot report as UTF-8 (including non-UTF-8 Unix paths) fails
+/// acquisition with [`SqliteCoordinationError::Io`].
 impl ProjectorCoordinator for SqliteEventStore {
     type Error = SqliteCoordinationError;
     type Guard = SqliteCoordinationGuard;
 
-    /// Takes leadership for `subscription_name` if nobody holds it on this
-    /// store value, without waiting and without touching the database.
-    ///
-    /// Leadership lasts until the returned guard is dropped.
+    fn is_contention(error: &Self::Error) -> bool {
+        SqliteProjectorCoordinator::is_contention(error)
+    }
+
+    /// Tries once without waiting for another leader. File stores use Tokio's
+    /// blocking pool to open and lock a sidecar, not a SQLite transaction.
     ///
     /// # Errors
     ///
-    /// [`SqliteCoordinationError::LeadershipNotAcquired`] if a guard for the
-    /// same name is alive, and [`SqliteCoordinationError::LockPoisoned`] if a
-    /// thread panicked while holding the leadership set's lock.
+    /// [`SqliteCoordinationError::LeadershipNotAcquired`] on contention,
+    /// [`SqliteCoordinationError::Io`] if the file lock cannot be requested,
+    /// or [`SqliteCoordinationError::LockPoisoned`] for a poisoned local set.
     #[instrument(name = "sqlite.coordinator.try_acquire", skip(self))]
     async fn try_acquire(&self, subscription_name: &str) -> Result<Self::Guard, Self::Error> {
-        try_acquire_lock(&self.locks, subscription_name)?;
-        Ok(SqliteCoordinationGuard {
-            subscription_name: subscription_name.to_string(),
-            locks: Arc::clone(&self.locks),
-        })
+        match &self.coordination {
+            Coordination::Local(local) => local.try_acquire(subscription_name).await,
+            Coordination::File(database) => {
+                let path = database.clone();
+                let name = subscription_name.to_owned();
+                tokio::task::spawn_blocking(move || acquire_file_lock(path, name))
+                    .await
+                    .map_err(io::Error::other)?
+            }
+            Coordination::UnknownPath => {
+                Err(io::Error::other("SQLite did not provide a usable main database path").into())
+            }
+        }
     }
 }
 
@@ -1294,24 +1388,45 @@ impl ProjectorCoordinator for SqliteEventStore {
 /// [`ProjectorCoordinator::try_acquire`] implementations.
 ///
 /// Dropping the guard releases leadership synchronously, with no need for an
-/// async runtime. If the leadership set's lock is poisoned at that moment the
-/// release is skipped and logged as an error, and the name stays taken on that
-/// store or coordinator value.
+/// async runtime. The guard unlocks explicitly and leaves the empty file in
+/// place. An unlock failure is logged; OS cleanup on close or process death
+/// can take time. A poisoned local set prevents release and is logged.
 #[derive(Debug)]
 pub struct SqliteCoordinationGuard {
-    subscription_name: String,
-    locks: Arc<std::sync::RwLock<HashSet<String>>>,
+    _lock: Leadership,
 }
 
-impl Drop for SqliteCoordinationGuard {
+#[derive(Debug)]
+enum Leadership {
+    File(File),
+    Local {
+        subscription_name: String,
+        locks: Arc<std::sync::RwLock<HashSet<String>>>,
+    },
+}
+
+impl Drop for Leadership {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.locks.write() {
-            let _ = guard.remove(&self.subscription_name);
-        } else {
-            error!(
-                subscription = %self.subscription_name,
-                "[sqlite.coordination_guard] lock poisoned, cannot release leadership"
-            );
+        match self {
+            Self::File(file) => {
+                // Closing the handle alone can defer unlock on Windows.
+                if let Err(error) = fs4::FileExt::unlock(file) {
+                    error!(%error, "[sqlite.coordination_guard] failed to unlock projector file");
+                }
+            }
+            Self::Local {
+                subscription_name,
+                locks,
+            } => {
+                if let Ok(mut guard) = locks.write() {
+                    let _ = guard.remove(subscription_name);
+                } else {
+                    error!(
+                        subscription = %subscription_name,
+                        "[sqlite.coordination_guard] lock poisoned, cannot release leadership"
+                    );
+                }
+            }
         }
     }
 }
@@ -1369,8 +1484,8 @@ impl SqliteCheckpointStore {
     /// # Errors
     ///
     /// Returns [`SqliteEventStoreError::ConnectionFailed`] if the file cannot
-    /// be opened or created, if the key does not fit the file, or if the
-    /// journal mode cannot be changed.
+    /// be opened or created, if a key is supplied without SQLCipher or does
+    /// not fit the file, or if the journal mode cannot be changed.
     pub fn new(config: SqliteConfig) -> Result<Self, SqliteEventStoreError> {
         let conn = open_connection(&config.path, config.encryption_key.as_deref())?;
         Ok(Self {
@@ -1491,7 +1606,7 @@ impl CheckpointStore for SqliteCheckpointStore {
 /// coordinator of its own. Despite the name it never touches a database.
 /// Clones share one leadership set and so exclude each other. Separately
 /// created values, and other processes, do not see each other, so this type
-/// cannot keep a projector single across processes ([#68](https://github.com/jwilger/eventcore/issues/68)).
+/// cannot coordinate with the file locks taken by [`SqliteEventStore`].
 ///
 /// # Examples
 ///
@@ -1531,6 +1646,10 @@ impl ProjectorCoordinator for SqliteProjectorCoordinator {
     type Error = SqliteCoordinationError;
     type Guard = SqliteCoordinationGuard;
 
+    fn is_contention(error: &Self::Error) -> bool {
+        matches!(error, SqliteCoordinationError::LeadershipNotAcquired { .. })
+    }
+
     /// Takes leadership for `subscription_name` if nobody holds it, without
     /// waiting.
     ///
@@ -1545,8 +1664,10 @@ impl ProjectorCoordinator for SqliteProjectorCoordinator {
     async fn try_acquire(&self, subscription_name: &str) -> Result<Self::Guard, Self::Error> {
         try_acquire_lock(&self.locks, subscription_name)?;
         Ok(SqliteCoordinationGuard {
-            subscription_name: subscription_name.to_string(),
-            locks: Arc::clone(&self.locks),
+            _lock: Leadership::Local {
+                subscription_name: subscription_name.to_string(),
+                locks: Arc::clone(&self.locks),
+            },
         })
     }
 }

@@ -153,7 +153,7 @@ impl<E: Send + 'static> Projector for Collector<E> {
 }
 
 /// Every event of type `E` in the store, in the order a projector receives
-/// them (up to the 1,000 events one batch run delivers).
+/// them across all pages.
 pub(crate) async fn events_of<E>(store: &InMemoryEventStore) -> Vec<E>
 where
     E: Event,
@@ -220,8 +220,8 @@ impl<S: EventStore> EventStore for RacingStore<'_, S> {
         let rival = self
             .rival
             .lock()
-            .map_err(|_| EventStoreError::StoreFailure {
-                operation: Operation::AppendEvents,
+            .map_err(|_| {
+                EventStoreError::store_failure(Operation::AppendEvents, "rival mutex poisoned")
             })?
             .take();
         if let Some(rival) = rival {

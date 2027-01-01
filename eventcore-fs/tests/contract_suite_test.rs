@@ -72,6 +72,14 @@ mod fs_contract_suite {
         ) -> Result<Vec<(E, StreamPosition)>, Self::Error> {
             self.inner.read_events(filter, page).await
         }
+
+        async fn read_event_results<E: Event>(
+            &self,
+            filter: EventFilter,
+            page: EventPage,
+        ) -> Result<Vec<eventcore_types::EventRead<E>>, Self::Error> {
+            self.inner.read_event_results(filter, page).await
+        }
     }
 
     struct TempCheckpoint {
@@ -100,9 +108,20 @@ mod fs_contract_suite {
         type Error = <FileProjectorCoordinator as ProjectorCoordinator>::Error;
         type Guard = <FileProjectorCoordinator as ProjectorCoordinator>::Guard;
 
+        fn is_contention(error: &Self::Error) -> bool {
+            FileProjectorCoordinator::is_contention(error)
+        }
+
         async fn try_acquire(&self, subscription_name: &str) -> Result<Self::Guard, Self::Error> {
             self.inner.try_acquire(subscription_name).await
         }
+    }
+
+    #[test]
+    fn coordination_io_errors_are_not_contention() {
+        // Given an unavailable lock directory, the caller must not stand by.
+        let error = eventcore_fs::FsCoordinationError::Io(std::io::ErrorKind::NotFound.into());
+        assert!(!FileProjectorCoordinator::is_contention(&error));
     }
 
     fn make_store() -> TempStore {
@@ -121,6 +140,13 @@ mod fs_contract_suite {
         let dir = TempDir::new().expect("create temp dir");
         let inner = FileProjectorCoordinator::open(dir.path()).expect("open file coordinator");
         TempCoordinator { _dir: dir, inner }
+    }
+
+    #[tokio::test]
+    async fn positioned_decode_failure() {
+        eventcore_testing::contract::test_positioned_decode_failure(make_store)
+            .await
+            .expect("positioned decode failure");
     }
 
     backend_contract_tests! {

@@ -47,15 +47,34 @@ impl TaskMetrics {
 /// The measurements of all tasks in one scenario run, merged.
 pub struct StressMetrics {
     histogram: Histogram<u64>,
+    operations: u64,
     pub successes: u64,
     pub errors: u64,
     pub retries: u64,
 }
 
 impl StressMetrics {
-    /// Returns the number of operations, successful or not.
+    /// Only applied events are timed. Setup and runner errors are diagnostics,
+    /// not additional applications or latency samples.
+    pub fn projection(applied: u64, errors: u64) -> Self {
+        Self {
+            operations: applied,
+            successes: applied,
+            errors,
+            ..merge_task_metrics(Vec::new())
+        }
+    }
+
+    /// Commands attempted, or events applied for projection catch-up.
     pub fn total(&self) -> u64 {
-        self.successes + self.errors
+        self.operations
+    }
+
+    pub fn throughput(&self, elapsed: Duration) -> f64 {
+        if elapsed.is_zero() {
+            return 0.0;
+        }
+        self.total() as f64 / elapsed.as_secs_f64()
     }
 
     /// Returns the median latency in microseconds.
@@ -97,6 +116,7 @@ pub fn merge_task_metrics(tasks: Vec<TaskMetrics>) -> StressMetrics {
 
     StressMetrics {
         histogram: merged,
+        operations: successes + errors,
         successes,
         errors,
         retries,
@@ -119,11 +139,7 @@ pub struct MetricsReport {
 impl fmt::Display for MetricsReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let total = self.metrics.total();
-        let ops_per_sec = if self.elapsed.as_secs_f64() > 0.0 {
-            total as f64 / self.elapsed.as_secs_f64()
-        } else {
-            0.0
-        };
+        let ops_per_sec = self.metrics.throughput(self.elapsed);
         let retry_pct = if total > 0 {
             (self.metrics.retries as f64 / total as f64) * 100.0
         } else {

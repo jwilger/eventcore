@@ -102,6 +102,19 @@ Stream versions provide ordering invariants:
 - Version numbers never reused or reset
 - Enables deterministic event ordering within streams
 
+### Clarification: empty appends and refusals
+
+An empty append checks every expected version atomically and advances none.
+This applies to a successful no-op and, when the attempt read more than one
+distinct stream, to any error from `handle`. The extra store call prevents
+reporting a refusal based on a mix of stream states that never coexisted.
+Single-stream errors need no cross-stream check and return immediately.
+
+Both full replay and snapshot execution return the original typed error only
+if validation succeeds. A version conflict discards the decision and uses the
+same backoff and retry budget as an append with events. Exhaustion returns
+`ConcurrencyError`; another store failure replaces the unverified decision.
+
 ## Rationale
 
 **Why Optimistic Over Pessimistic Locking:**

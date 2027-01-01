@@ -83,15 +83,13 @@ first call comes after the first declared stream, before the others have been
 read, so the state is partial. A resolver must return what it can from a
 partial state and rely on being asked again.
 
-> **Warning:** Nothing limits discovery. Each call may name new streams, each
-> new stream is read, and each read triggers another call. A resolver that
-> never stops naming new streams keeps `execute` reading forever, with no
-> error and no timeout. This is a known defect
-> ([#69](https://github.com/jwilger/eventcore/issues/69)). Until it is fixed,
-> make sure the set of streams a resolver can name is finite for any history:
-> `ReturnCopy` can name one.
-> [Streams and consistency boundaries](../concepts/streams.md#discovering-streams-at-run-time)
-> states the semantics in full.
+By default, a command can use 1,024 distinct streams per attempt. Returning a
+borrowed copy uses two: the declared copy and the discovered member. Naming
+the member again does not count twice. With `RetryPolicy::new().max_streams(1)`,
+discovering the member would return `CommandError::ValidationError` without
+calling `handle` or writing either event. See
+[Streams and consistency boundaries](../concepts/streams.md#discovering-streams-at-run-time)
+for how the limit works.
 
 Discover a stream only when the caller cannot name it. Lending takes the
 member as input because the desk has the member's card in hand; a return

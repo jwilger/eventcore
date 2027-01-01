@@ -23,9 +23,8 @@ Most applications do not name this crate. They enable the `sqlite` feature of
 eventcore = { version = "3.1", features = ["sqlite"] }
 ```
 
-Add `eventcore-sqlite` as a direct dependency in two cases: to turn on
-encryption, which `eventcore` has no feature for, and to link a SQLite
-library other than the bundled one.
+Use `sqlite-encryption` instead for SQLCipher. To link a system SQLite
+library rather than the bundled one, depend on `eventcore-sqlite` directly.
 
 ## Usage
 
@@ -49,7 +48,7 @@ execute(&store, command, RetryPolicy::new()).await?;
 logging. `SqliteEventStore::in_memory()` opens a database that lives only as
 long as the store, which suits tests. The same store value serves
 `eventcore::run_projection`: it reads events, keeps checkpoints, and grants
-projector leadership within the process.
+projector leadership per database file or private in-memory store.
 
 ## Cargo features
 
@@ -58,33 +57,14 @@ projector leadership within the process.
 | `bundled`    | on      | Compiles SQLite from source and links it statically, so the target machine needs no SQLite library and the build machine needs a C compiler   |
 | `encryption` | off     | Compiles SQLCipher with a vendored OpenSSL, so that `SqliteConfig::encryption_key` takes effect. The build machine also needs `make` and Perl |
 
-To encrypt the database, enable `encryption` on a direct dependency. Cargo
-unifies it with the copy `eventcore` re-exports:
+To encrypt a new database, enable `sqlite-encryption` on `eventcore` (or
+`encryption` on this crate) and supply a key in `SqliteConfig`. Without a
+key the database remains plain even in a SQLCipher build.
 
-```toml
-[dependencies]
-eventcore = { version = "3.1", features = ["sqlite"] }
-eventcore-sqlite = { version = "3.1", features = ["encryption"] }
-```
-
-**Without the `encryption` feature an encryption key is ignored without an
-error**, a known defect
-([#78](https://github.com/jwilger/eventcore/issues/78)). The crate then links
-plain SQLite, which does not know `PRAGMA key`, and writes the database
-unencrypted. Check at startup that the binary links SQLCipher, and refuse to
-run with a key when it does not. `PRAGMA cipher_version` returns a row only
-under SQLCipher:
-
-```rust
-use eventcore::sqlite::rusqlite::{self, OptionalExtension};
-
-fn sqlcipher_version() -> rusqlite::Result<Option<String>> {
-    let probe = rusqlite::Connection::open_in_memory()?;
-    probe
-        .query_row("PRAGMA cipher_version", [], |row| row.get(0))
-        .optional()
-}
-```
+With a key, `SqliteEventStore::new` and `SqliteCheckpointStore::new` check
+`PRAGMA cipher_version` and fail with `SqliteEventStoreError::ConnectionFailed`
+if SQLCipher is absent. Opening an existing plain database with a key does
+not encrypt it in place.
 
 To link a system SQLite, depend on `eventcore-sqlite` without its default
 features, and do not enable the `sqlite` feature of `eventcore`, which would
@@ -126,15 +106,27 @@ included, must agree on the `libsqlite3-sys` version.
 
 ## What to know before you deploy
 
-- Open each database file once and share the store. Two processes, or two
-  `SqliteEventStore` values in one process, that open the same file each run
-  every projector
-  ([#68](https://github.com/jwilger/eventcore/issues/68)), and an append that
-  loses a race between them fails with `StoreFailure`, which `execute` does
-  not retry ([#88](https://github.com/jwilger/eventcore/issues/88)).
-- The schema has no triggers that refuse `UPDATE` or `DELETE` on stored events
-  ([#89](https://github.com/jwilger/eventcore/issues/89)). File permissions,
-  and encryption where it applies, are the only protection against edits.
+- SQLite serializes writers, including separate connections to the same file.
+  Unlike 3.1.0, appends with events use `BEGIN IMMEDIATE` before checking
+  versions. A stale writer gets `VersionConflict`, which `execute` retries.
+  A lock timeout is still `StoreFailure`. Timing out or dropping a call does
+  not cancel a write already submitted to the blocking pool.
+- Full and suffix reads capture the head in the first query. They fetch at
+  most 64 rows at a time and release the connection before yielding, so you
+  can pause a long read and use the store again. In 3.1.0 a paused reader
+  could block every other operation.
+- File-backed stores take an OS advisory lock per projector name across
+  processes using the same canonical database path on one machine. Keep
+  `<database>.eventcore-locks/` writable and its empty lock files in place.
+  The guard unlocks on drop; OS cleanup after process death may take time.
+  Use one UTF-8 path, not hard links or alternate mounts. Upgrade all runners before relying on
+  exclusion: 3.1.0 used only a local set. Exhaustive matches on
+  `SqliteCoordinationError` must now handle `Io` for lock setup failures.
+  The standalone `SqliteProjectorCoordinator` still coordinates only its clones.
+- Run `migrate()` on existing databases, including those created by 3.1.0,
+  to install triggers that reject updates, deletes and replacements of stored
+  events, even on other connections. They prevent accidental changes. Anyone
+  who can rewrite the file can remove them, so restrict file access too.
 
 [Run on SQLite](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/sqlite.md)
 covers write-ahead logging and the files on disk, key handling, the

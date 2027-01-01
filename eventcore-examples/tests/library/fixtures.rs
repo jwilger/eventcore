@@ -2,8 +2,7 @@
 //! Copies, members and loans for tests that start after the library opened.
 
 use chrono::NaiveDate;
-use eventcore::StreamId;
-use eventcore_types::EventStore;
+use eventcore::{EventStore, StreamId};
 
 use crate::acquire_copy::AcquireCopy;
 use crate::domain::{copy_stream, member_stream};

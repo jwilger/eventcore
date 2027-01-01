@@ -9,8 +9,8 @@ progress.
 
 Choose this backend for a service that runs as more than one process.
 Commands on different streams commit concurrently, commands on the same
-stream queue inside the server, and only one process at a time runs a given
-projector. Installing the transactional projection source changes the first
+stream queue inside the server, and only one session at a time holds the
+lock for a given projector. Installing the transactional projection source changes the first
 of these: every append then queues briefly on one shared row.
 [Choose a backend](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/choose-a-backend.md)
 compares it with the other stores.
@@ -31,11 +31,11 @@ the rest of `eventcore`, such as a binary whose one job is to run the
 migrations. The items are the same under either path. The crate defines no
 Cargo features.
 
-The backend uses [SQLx](https://docs.rs/sqlx) 0.8 on Tokio with rustls. SQLx
-types appear in its API and are not re-exported
-([#85](https://github.com/jwilger/eventcore/issues/85)), so add `sqlx` 0.8 to
-your own dependencies if you build the connection pool yourself or name a
-SQLx error type.
+The backend uses [SQLx](https://docs.rs/sqlx) 0.8 on Tokio with rustls.
+On `main` since 3.1.0, both paths re-export `Pool`, `PgPool`, `Postgres`,
+`Transaction`, `Error` and `MigrateError`. You can name a pool or match a
+startup error without depending on SQLx directly. Add `sqlx` 0.8 for query
+functions, `PgPoolOptions`, or to name these types on 3.1.0.
 
 ## Usage
 
@@ -57,9 +57,25 @@ run it after every EventCore upgrade, before the new code serves traffic.
 `migrate()` and `ping()` are the same operations, and panic on an error. The
 store is `Clone`, and a clone shares the pool.
 
-The same store value serves `eventcore::run_projection`: it reads events,
-keeps checkpoints in the table `eventcore_subscription_versions`, and grants
-projector leadership through a session-scoped advisory lock.
+**`eventcore::run_projection` is deprecated on PostgreSQL.** Its UUID
+checkpoint in `eventcore_subscription_versions` can permanently miss events
+when writes overlap or writers' clocks differ, even on one stream. It warns
+at startup, not when an event is missed. Use [transactional projections](#transactional-projections)
+and [replay into an empty model](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres-transactional-projections.md#move-from-run_projection)
+instead of copying a legacy checkpoint.
+
+Stop legacy 3.1.0 runners before upgrading: they use a different advisory
+lock. Both runners now exclude each other for a given projector name when
+legacy coordination uses the transactional **destination** database and
+the leader session is alive. The legacy runner checks that session after
+reads, checkpoint operations and sleeps, and writes checkpoints only on it.
+`LeadershipLost` stops the run, but cannot undo a callback's external effects.
+On startup, retry `LeadershipBusy` as a standby; `CoordinationFailed` is an
+operational error, not evidence of another leader.
+Use direct connections or session pooling. Checkpoints remain independent.
+If you acquire leadership yourself, await `guard.release()` for a confirmed
+handoff. Dropping the guard closes the session; a successor may have to
+retry until PostgreSQL notices the disconnect.
 
 ## Configuration
 
@@ -78,16 +94,25 @@ queries, build the pool yourself and pass it to
 
 ## What to know before you deploy
 
-- EventCore's migrator cannot share the `_sqlx_migrations` table with another
-  SQLx migrator ([#86](https://github.com/jwilger/eventcore/issues/86)). Give
-  EventCore a database or a schema of its own.
-- Triggers refuse every `UPDATE` and `DELETE` of a stored event, but not
-  `TRUNCATE` ([#79](https://github.com/jwilger/eventcore/issues/79)). Connect
-  the application as a role that does not own the tables and holds no
-  `TRUNCATE` privilege.
-- That restricted role needs `UPDATE` on `eventcore_events` as well as
-  `SELECT` and `INSERT`, although appends update nothing
-  ([#106](https://github.com/jwilger/eventcore/issues/106)).
+- EventCore uses `eventcore_schema_versions` for event-store migrations and
+  `eventcore_projection_schema_versions` for projections. Your application's
+  SQLx migrations can use the same schema. On a current schema, startup
+  checks need schema `USAGE` and `SELECT` on the corresponding ledger, not
+  `CREATE`. Transaction-scoped advisory locks release on rollback as well as
+  commit.
+- **Upgrading from 3.1.0:** `PostgresCheckpointStore::new` and `with_config`
+  no longer migrate. Call `try_migrate` explicitly on either store as the
+  owner before serving traffic. Stop old migrators and back up first. In the
+  schema containing `eventcore_events`, EventCore adopts matching legacy
+  versions 1–7 without deleting them from `_sqlx_migrations`. Follow the
+  [upgrade steps](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres.md#upgrade-a-310-database)
+  before reusing that ledger for application migrations.
+- After migrating from 3.1.0, triggers reject `TRUNCATE` as well as updates
+  and deletes of stored events. They protect against mistakes, not a table
+  owner who can disable them. Give the application a non-owner role with
+  only `SELECT` and `INSERT` on `eventcore_events`. Revoke any old `UPDATE`,
+  `DELETE` and `TRUNCATE` grants on that table. The version trigger no longer
+  takes a row lock, so appending needs no `UPDATE` privilege.
 
 [Run on PostgreSQL](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres.md)
 gives the exact grants, explains how to size the pool, and lists the errors

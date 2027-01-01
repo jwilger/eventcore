@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted. [ADR-0053](ADR-0053-explicit-file-store-decisions.md) amends the header format for written streams and explicit decisions. Its decision identity amendment supersedes the UUID7, replica and timestamp rules below for resolutions only: UUIDv8 IDs and parent-derived time make matching decisions byte-identical.
 
 ## Date
 
@@ -143,7 +143,7 @@ one event envelope per line**, in entry order.
   one.
 - `event_type` — the static event-type name, mirroring the value backends
   already persist for filtering.
-- `event_data` — the serialized event payload (`serde_json::Value`).
+- `event_data` — the serialized event payload, embedded as JSON, not a quoted string. Implementation update (#209): retain the raw JSON rather than converting through `serde_json::Value`, which could round wide integers. Literal line breaks in JSON whitespace are removed to maintain one record per line. The format and the integrity check over the stored bytes are unchanged.
 - `metadata` — `{}` in Layer 1, mirroring the sqlite backend's current
   behavior; present in the schema for forward compatibility.
 
@@ -154,13 +154,25 @@ sequence so that `events/` never observes a partial file:
 
 1. Serialize the complete header line plus all event lines into an in-memory
    buffer.
-2. Write the buffer to `tmp/<transaction_id>.jsonl.tmp`.
+2. Write the buffer to `tmp/<fresh-attempt-uuid>.jsonl.tmp`. A retry must
+   not reuse an abandoned staging path, even for a deterministic decision.
 3. `fsync` the tmp file (`File::sync_all`) so its bytes are durable before it is
    linked into the committed directory.
 4. `fs::rename` the tmp file to `events/<transaction_id>.jsonl`. Rename is
    atomic on the same filesystem, so the committed file appears whole or not at
    all.
 5. `fsync` the `events/` directory so the new directory entry is durable.
+
+**Implementation clarification (after 3.1.0):** The steps above describe
+`FsyncPolicy::Full`, which requires Unix directory sync, checked on open.
+Opening also flushes the parents of newly created directories. `None` omits
+syncs explicitly. The rename publishes the transaction. If step 5 fails,
+the writer reports uncertain durability but still updates the live index.
+Cancellation of the waiting caller does not cancel a queued writer or
+release its locks. Failure to record local ingestion order after a commit
+blocks global reads until recovery; it does not turn the commit into an
+append failure. Checkpoints and snapshots use the same staged replacement
+and sync protocol in their own directories.
 
 This makes one transaction file an **all-or-nothing multi-stream write**,
 satisfying ADR-001's atomicity guarantee with no transaction manager beyond the
@@ -193,7 +205,7 @@ machine-local and is gitignored:
   events/                    # ONLY committed source of truth
     <transaction_id>.jsonl   # one file per append_events
   tmp/                       # atomic-write staging (gitignored)
-  index/                     # rebuildable derived cache (gitignored)
+  index/                     # local ingestion order (gitignored; ADR-0055)
   checkpoints/               # projection progress (gitignored)
   locks/                     # coordinator advisory locks (gitignored)
   .eventcore/replica_id      # this clone's identity, lazily on write (gitignored)

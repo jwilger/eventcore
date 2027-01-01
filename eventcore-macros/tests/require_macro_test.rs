@@ -153,6 +153,60 @@ fn developer_formats_error_messages_inside_command_logic() {
 }
 
 #[test]
+fn a_literal_without_extra_arguments_captures_values_and_escapes_braces() {
+    // Given a literal with inline arguments and a trailing comma
+    fn check(balance: u64) -> Result<(), CommandError> {
+        require!(balance > 10, "have {balance:03} {{available}}",);
+        Ok(())
+    }
+
+    // When the rule refuses, then it formats the message just like format!.
+    assert_eq!(check(1).unwrap_err().to_string(), "have 001 {available}");
+}
+
+#[test]
+fn named_and_positional_arguments_are_only_evaluated_on_refusal() {
+    // Given a format string with positional, inline and named arguments
+    let calls = std::cell::Cell::new(0);
+    let check = |balance: u64| -> Result<(), CommandError> {
+        require!(
+            balance >= 10,
+            "{}: have {balance}, need {min}",
+            "funds",
+            min = {
+                calls.set(calls.get() + 1);
+                10
+            },
+        );
+        Ok(())
+    };
+
+    // When the first check succeeds and the second refuses
+    check(10).unwrap();
+    assert_eq!(calls.get(), 0);
+    let error = check(2).unwrap_err();
+
+    // Then formatting happens exactly once, including the named argument.
+    assert_eq!(calls.get(), 1);
+    assert_eq!(error.to_string(), "funds: have 2, need 10");
+}
+
+#[test]
+fn an_expression_is_not_treated_as_a_format_string() {
+    // Given a message already constructed by the caller
+    fn check(message: &str) -> Result<(), CommandError> {
+        require!(false, message,);
+        Ok(())
+    }
+
+    // When the rule refuses, then braces in that message are just text.
+    assert_eq!(
+        check("have {balance}").unwrap_err().to_string(),
+        "have {balance}"
+    );
+}
+
+#[test]
 fn developer_migrates_manual_validation_to_require_without_behavior_changes() {
     // Given: developer maintains both manual and macro-backed commands referencing the same stream.
     let withdrawal_amount = 50u64;

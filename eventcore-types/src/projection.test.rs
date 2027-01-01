@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn backoff_multiplier_rejects_non_finite_values() {
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(BackoffMultiplier::try_new(value).is_err(), "{value}");
+    }
+}
+
+#[test]
+fn backoff_multiplier_accepts_finite_values_at_or_above_one() {
+    assert!(BackoffMultiplier::try_new(0.5).is_err());
+    assert!(BackoffMultiplier::try_new(1.0).is_ok());
+    assert!(BackoffMultiplier::try_new(f64::MAX).is_ok());
+}
+
+#[test]
 fn event_page_first_has_no_after_position() {
     let page = EventPage::first(BatchSize::new(100));
     assert_eq!(page.after_position(), None);

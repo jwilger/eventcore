@@ -2,10 +2,9 @@
 //! slices of `library.teml.yaml`, compared with the document and run against
 //! its scenarios.
 //!
-//! The model follows the tutorial's (`tests/library`) with two differences
-//! that the checker forces: each command has its own refusal enum, because
-//! every variant of a bound refusal type counts as a refusal of that command,
-//! and only the events these three commands need are declared.
+//! The model follows the tutorial's (`tests/library`) with only the events
+//! these three commands need. It uses separate refusal enums; applications
+//! with a shared enum can instead select variants via `Binding::with_rejections`.
 
 use std::collections::BTreeSet;
 
@@ -353,6 +352,21 @@ async fn one_example_runs_against_the_real_command_and_reports_what_it_read() ->
     assert_eq!(streams, ["copy-7", "member-12"]);
     assert_eq!(execution.trace.applied, [1, 0]);
     // ANCHOR_END: single_example
+    Ok(())
+}
+
+#[test]
+fn the_loan_period_is_a_declared_derivation_not_a_copy() -> Result<(), String> {
+    // Given both due dates depend on the day the command supplies,
+    let source = LIBRARY_TEML.replace(
+        "  - LendCopy:",
+        "  - LendCopy:\n      x-eventcore-derived:\n        CopyLent: {due: [today]}\n        LoanOpened: {due: [today]}",
+    );
+    // When checking the revised design without executing it,
+    let workflow = Workflow::parse(&source)?;
+    // Then no questions remain, but the old review no longer covers this model.
+    assert_eq!(workflow.check(), []);
+    assert_ne!(workflow.revision(), REVIEWED);
     Ok(())
 }
 

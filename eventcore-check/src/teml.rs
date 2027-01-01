@@ -24,7 +24,8 @@
 //! The reader accepts TEML version beta-001: the document must declare
 //! `apiVersion: teml.org/v-beta-001`. It reads `systems`, `screens`,
 //! `automations`, `views`, `types`, `slices` and `include`, and ignores the
-//! rest of the root file, including `metadata` and keys that start with `x-`.
+//! rest of the root file, including `metadata`. Within slices it also reads
+//! the experimental EventCore extensions described below.
 //! It is not a TEML validator, so run the official one as well.
 //!
 //! A slice with a `view` key is a view slice. Any other slice must list
@@ -56,10 +57,10 @@
 //! YAML anchors, aliases, merge keys, custom tags and duplicate keys are
 //! rejected.
 //!
-//! The design check reports at most 500 findings, followed by one finding that
-//! says the limit was exceeded, and lists at most 500 sources. When its
-//! comparison budget runs out it adds a finding that says the analysis is
-//! incomplete. Either finding means the check did not finish.
+//! The design check reports at most 500 ordinary findings and lists at most
+//! 500 sources. Two additional findings can appear together: one if findings
+//! were omitted and one if the comparison budget ran out before analysis
+//! finished.
 //!
 //! # Example
 //!
@@ -218,18 +219,23 @@
 //! handlers. A view scenario replays a projector in memory and does not
 //! exercise the read model's storage.
 //!
-//! # Tracked limits
+//! # EventCore extensions
 //!
-//! A finding cannot be marked as reviewed, so a model with a value the command
-//! computes reports it on every run
-//! ([#110](https://github.com/jwilger/eventcore/issues/110)): assert that the
-//! list of findings stays the same instead of asserting that it is empty. A
-//! command with properties that is triggered by a screen always raises a
-//! design finding ([#98](https://github.com/jwilger/eventcore/issues/98)), and
-//! so does every event that an automation slice lists
-//! ([#134](https://github.com/jwilger/eventcore/issues/134)). The
-//! comparison asks for a scenario of every variant of a bound refusal type
-//! ([#111](https://github.com/jwilger/eventcore/issues/111)).
+//! - On each screen trigger, `x-eventcore-origins: {title: entered}` names
+//!   the command fields that are `entered`, `observed` or `displayed`.
+//!   Unspecified fields remain open questions on that screen.
+//! - On a change slice, `x-eventcore-derived: {LoanOpened: {due: [today]}}`
+//!   identifies When inputs for a computed event property. Each example
+//!   asserting it must supply those inputs. This checks presence, not the formula.
+//! - On an automation slice, `x-eventcore-handler` contains a unique `name`,
+//!   change `specs` and optionally `x-eventcore-derived`. The handler inherits
+//!   the command, trigger, events and view updates and has its own binding,
+//!   examples and coverage. Grounding an event requires a grounded selection
+//!   of the command and a grounded decision, not selection alone.
+//!
+//! The design check does not verify declarations against code. Compare and run
+//! the model separately. For shared error types, use [`crate::Binding::with_rejections`]
+//! to select the refusals each command must cover.
 //!
 //! [Checking scenarios with eventcore-check](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/experimental/eventcore-check.md)
 //! walks through a larger model and explains how to read the findings.
@@ -300,6 +306,9 @@ struct Slice {
     readers: Names,
     updates: BTreeMap<String, Option<Names>>,
     scenarios: Vec<Scenario>,
+    origins: BTreeMap<String, BTreeMap<String, String>>,
+    derived: BTreeMap<String, BTreeMap<String, Names>>,
+    handler: Option<String>,
 }
 
 /// A TEML document loaded for checking, fixed to the exact bytes it was read
@@ -395,6 +404,9 @@ fn references(value: Option<&Value>, reader: bool) -> Result<Names, String> {
             .iter()
             .filter_map(|kind| item.get(kind).map(|v| (*kind, v)));
         let (kind, name) = refs.next().ok_or("missing trigger or reader kind")?;
+        if (reader || kind != "screen") && item.get("x-eventcore-origins").is_some() {
+            return Err("x-eventcore-origins requires a screen trigger".into());
+        }
         if reader && kind == "system" {
             return Err("a system cannot read a view".into());
         }
@@ -512,21 +524,7 @@ fn parse_slice(name: &str, at: &str, body: &Value) -> Result<Slice, String> {
             return Err(format!("duplicate update: {view}"));
         }
     }
-    let mut scenarios = Vec::new();
-    for (index, spec) in list(body, "specs")?.iter().enumerate() {
-        let label = text(&spec["name"]).map_err(|e| format!("specs[{index}]: {e}"))?;
-        scenarios.push(
-            scenario(
-                spec,
-                format!("{at}.specs[{index}] {label}"),
-                kind,
-                subject,
-                &events,
-            )
-            .map_err(|e| format!("specs[{index}]: {e}"))?,
-        );
-    }
-    Ok(Slice {
+    let mut slice = Slice {
         at: at.into(),
         kind,
         subject: subject.into(),
@@ -535,8 +533,137 @@ fn parse_slice(name: &str, at: &str, body: &Value) -> Result<Slice, String> {
         triggers,
         readers,
         updates,
-        scenarios,
-    })
+        scenarios: Vec::new(),
+        origins: BTreeMap::new(),
+        derived: BTreeMap::new(),
+        handler: None,
+    };
+    slice.scenarios = slice.read_specs(body)?;
+    if let Some(trigger) = body.get("trigger") {
+        for item in trigger
+            .as_array()
+            .map_or(std::slice::from_ref(trigger), Vec::as_slice)
+        {
+            if let Some(origins) = item.get("x-eventcore-origins") {
+                let screen = text(&item["screen"])?;
+                let origins = fields(origins)?;
+                for (field, origin) in &origins {
+                    slice.require_input(field)?;
+                    if !matches!(origin.as_str(), "entered" | "observed" | "displayed") {
+                        return Err(format!("unknown screen origin for {field}"));
+                    }
+                }
+                let _ = slice.origins.insert(format!("screen:{screen}"), origins);
+            }
+        }
+    }
+    slice.read_derivations(body)?;
+    Ok(slice)
+}
+
+impl Slice {
+    fn require_input(&self, field: &str) -> Result<(), String> {
+        if self
+            .command
+            .as_ref()
+            .is_some_and(|fields| fields.contains_key(field))
+        {
+            Ok(())
+        } else {
+            Err(format!("unknown command property: {field}"))
+        }
+    }
+
+    fn read_derivations(&mut self, body: &Value) -> Result<(), String> {
+        let Some(value) = body.get("x-eventcore-derived") else {
+            return Ok(());
+        };
+        if self.kind != Kind::Change {
+            return Err("x-eventcore-derived requires a command decision".into());
+        }
+        for (event, fields) in value.as_object().ok_or("expected derived event map")? {
+            let schema = self.events.get(event).ok_or("unknown derived event")?;
+            let mut derived = BTreeMap::new();
+            for (key, inputs) in fields.as_object().ok_or("expected derived property map")? {
+                if !schema.contains_key(key) {
+                    return Err(format!("unknown derived property: {event}.{key}"));
+                }
+                let mut names = Names::new();
+                for input in inputs
+                    .as_array()
+                    .ok_or("expected list of input properties")?
+                {
+                    let name = text(input)?;
+                    self.require_input(name)?;
+                    if !names.insert(name.to_owned()) {
+                        return Err(format!("duplicate derivation input: {name}"));
+                    }
+                }
+                if names.is_empty() {
+                    return Err("a derivation needs at least one command input".into());
+                }
+                let _ = derived.insert(key.clone(), names);
+            }
+            let _ = self.derived.insert(event.clone(), derived);
+        }
+        Ok(())
+    }
+
+    fn read_specs(&self, body: &Value) -> Result<Vec<Scenario>, String> {
+        let mut scenarios = Vec::new();
+        for (index, spec) in list(body, "specs")?.iter().enumerate() {
+            let label = text(&spec["name"]).map_err(|e| format!("specs[{index}]: {e}"))?;
+            scenarios.push(
+                scenario(
+                    spec,
+                    format!("{}.specs[{index}] {label}", self.at),
+                    self.kind,
+                    &self.subject,
+                    &self.events,
+                )
+                .map_err(|e| format!("specs[{index}]: {e}"))?,
+            );
+        }
+        Ok(scenarios)
+    }
+
+    // Give the selected command its own ordinary decision slice. Only the
+    // handler owns committed events and updates; selection never emits them.
+    fn split_handler(&mut self, body: &Value) -> Result<(String, Self), String> {
+        if self.kind != Kind::Automation {
+            return Err("x-eventcore-handler requires an automation slice".into());
+        }
+        let name = text(&body["name"])?;
+        if body
+            .as_object()
+            .ok_or("expected handler map")?
+            .keys()
+            .any(|k| !matches!(k.as_str(), "name" | "specs" | "x-eventcore-derived"))
+        {
+            return Err(
+                "unknown handler key; declare the command, events and views on the automation"
+                    .into(),
+            );
+        }
+        let mut handler = Self {
+            at: format!("{}.x-eventcore-handler", self.at),
+            kind: Kind::Change,
+            subject: self.subject.clone(),
+            command: self.command.clone(),
+            events: std::mem::take(&mut self.events),
+            triggers: self.triggers.clone(),
+            readers: Names::new(),
+            updates: std::mem::take(&mut self.updates),
+            scenarios: Vec::new(),
+            origins: BTreeMap::new(),
+            derived: BTreeMap::new(),
+            handler: None,
+        };
+        handler.scenarios = handler.read_specs(body)?;
+        handler.read_derivations(body)?;
+        self.handler = Some(name.to_owned());
+        Ok((name.to_owned(), handler))
+    }
 }
 
 impl Workflow {
@@ -587,7 +714,7 @@ impl Workflow {
     pub fn revision(&self) -> &str {
         &self.revision
     }
-    /// Returns the number of scenarios in all slices.
+    /// Returns the number of scenarios in all slices, including handler examples.
     pub fn scenario_count(&self) -> usize {
         self.slices.values().map(|s| s.scenarios.len()).sum()
     }
@@ -600,7 +727,8 @@ impl Workflow {
     }
 
     /// Returns the scenarios of one slice, in document order, to run through
-    /// an adapter of your own.
+    /// an adapter of your own. For a handler decision use the `name` from
+    /// `x-eventcore-handler`, not the name of the selecting slice.
     ///
     /// Use this for a command that cannot be bound with
     /// [`Binding`](crate::Binding). No binding is consulted and no code runs.
@@ -650,6 +778,23 @@ impl Workflow {
         Ok(())
     }
 
+    fn add_slice(&mut self, name: &str, slice: Slice) -> Result<(), String> {
+        if self.slices.contains_key(name) {
+            return Err(format!("{}: duplicate slice", slice.at));
+        }
+        for event in slice.events.keys() {
+            if self
+                .producers
+                .insert(event.clone(), name.to_owned())
+                .is_some()
+            {
+                return Err(format!("{}: duplicate producer for {event}", slice.at));
+            }
+        }
+        let _ = self.slices.insert(name.to_owned(), slice);
+        Ok(())
+    }
+
     fn build(source: Source) -> Result<Self, String> {
         if source.documents[0].1["apiVersion"] != "teml.org/v-beta-001" {
             return Err("expected teml.org/v-beta-001".into());
@@ -692,19 +837,14 @@ impl Workflow {
             for entry in list(&doc, "slices")? {
                 let (name, body) = named(entry)?;
                 let at = format!("{file}:slices.{name}");
-                let slice = parse_slice(name, &at, body).map_err(|e| format!("{at}: {e}"))?;
-                for event in slice.events.keys() {
-                    if model
-                        .producers
-                        .insert(event.clone(), name.to_owned())
-                        .is_some()
-                    {
-                        return Err(format!("{at}: duplicate producer for {event}"));
-                    }
+                let mut slice = parse_slice(name, &at, body).map_err(|e| format!("{at}: {e}"))?;
+                if let Some(handler) = body.get("x-eventcore-handler") {
+                    let (binding, decision) = slice
+                        .split_handler(handler)
+                        .map_err(|e| format!("{at}.x-eventcore-handler: {e}"))?;
+                    model.add_slice(&binding, decision)?;
                 }
-                if model.slices.insert(name.to_owned(), slice).is_some() {
-                    return Err(format!("{at}: duplicate slice"));
-                }
+                model.add_slice(name, slice)?;
             }
         }
         if model.slices.is_empty() {

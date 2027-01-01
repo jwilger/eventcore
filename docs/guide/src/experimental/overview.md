@@ -22,15 +22,18 @@ fixes what that means:
 3. **It ships in ordinary releases.** Experimental APIs are published in the
    same `X.Y.Z` versions as everything else, with no prerelease channel.
 
-Declaring one of these APIs stable requires a new ADR. Until then, pin the
-exact EventCore version (`=3.1.0`) in any project that enables an experimental
-flag, and read the changelog before you upgrade.
+Declaring one of these APIs stable requires a new ADR. Until then, pin an
+exact release or Git revision and review changes before upgrading. The
+examples use the development branch after 3.1.0. Use the same Git source for
+every EventCore dependency and commit `Cargo.lock` to pin the revision.
+Mixing Git and crates.io copies can give you two incompatible `CommandLogic`
+traits even when the version numbers match.
 
 ## The experimental features
 
 | Crate | Flag | Also enables | What it adds |
 | --- | --- | --- | --- |
-| `eventcore` | `experimental-modeling` | `macros` | The modeling layer: the `eventcore::model` module, the `Model*` and `StreamIdentity` derives, and the `mapping!` macro |
+| `eventcore` | `experimental-modeling` | `macros` | The modeling layer: the `eventcore::model` module, the `Model*` derives, and the `mapping!` macro |
 | `eventcore` | `experimental-model-check` | `experimental-modeling` | The model check: `eventcore::model::check` and its report types. Adds the `inventory` dependency |
 | `eventcore-check` | `experimental-check` | | The library API: bind real commands and projectors, inspect their contracts, and run Given/When/Then examples against them |
 | `eventcore-check` | `experimental-teml` | `experimental-check` | Reading and checking TEML event model documents, comparing them with a bound application, and the `eventcore-check` command-line program |
@@ -39,10 +42,8 @@ flag, and read the changelog before you upgrade.
 `eventcore` flag of the same name turns on; you never name it yourself.
 `eventcore-check` has no default features: without a flag the crate is empty.
 
-docs.rs renders the `eventcore-check` API but not `eventcore::model`, a known
-defect ([#100](https://github.com/jwilger/eventcore/issues/100)); the
-[modeling chapter](modeling.md#enable-the-features) gives the command that
-builds those pages locally.
+The docs.rs configuration includes both experimental APIs. To read the
+pages for the revision and features in your project, [build them locally](modeling.md#enable-the-features).
 
 ## Two independent tools
 

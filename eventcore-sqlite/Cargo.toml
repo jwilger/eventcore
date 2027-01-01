@@ -2,6 +2,7 @@
 name = "eventcore-sqlite"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "SQLite event store adapter for EventCore event sourcing library"
 license.workspace = true
 repository.workspace = true
@@ -25,10 +26,13 @@ encryption = ["rusqlite/bundled-sqlcipher-vendored-openssl"]
 [dependencies]
 async-stream = "0.3.6"
 eventcore-types = { version = "3.1.0", path = "../eventcore-types" }
+fs4 = { version = "1.1.0", default-features = false, features = ["sync"] }
 futures = "0.3.32"
+glob = "0.3.3"
 # Stream versions use the checked usize ↔ SQLite INTEGER conversions.
-rusqlite = { version = "0.44", default-features = false, features = ["fallible_uint"] }
+rusqlite = { version = "0.44", default-features = false, features = ["fallible_uint", "functions"] }
 serde_json = "1.0"
+sha2 = "0.10"
 thiserror = "2.0.17"
 tokio = { version = "1.52.1", default-features = false, features = ["sync", "rt"] }
 tracing = "0.1"
@@ -37,4 +41,6 @@ uuid = { version = "1.23.1", features = ["serde", "v7"] }
 [dev-dependencies]
 eventcore-testing = { path = "../eventcore-testing" }
 serde = { version = "1.0", features = ["derive"] }
-tokio = { version = "1.52.1", default-features = false, features = ["macros", "rt-multi-thread"] }
+tempfile = "3"
+tokio = { version = "1.52.1", default-features = false, features = ["macros", "rt-multi-thread", "time"] }
+wait-timeout = "0.2"

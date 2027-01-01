@@ -69,7 +69,7 @@ impl Event for BankEvent {
 }
 
 fn source_stream(source: &TransferSource) -> StreamId {
-    eventcore::model::StreamIdentity::as_stream_id(source).clone()
+    source.as_stream_id().clone()
 }
 
 mapping! {
@@ -98,9 +98,7 @@ impl ModelCommandLogic for Transfer {
         &self,
         _state: Modeled<Self::State>,
     ) -> Result<ModeledEvents<Self::Event>, eventcore::CommandError> {
-        if eventcore::model::StreamIdentity::as_stream_id(&self.source)
-            == eventcore::model::StreamIdentity::as_stream_id(&self.target)
-        {
+        if self.source.as_stream_id() == self.target.as_stream_id() {
             return Err("transfer source and target must differ".into());
         }
         let _event_stream = TransferSourceToEvent::apply(self);

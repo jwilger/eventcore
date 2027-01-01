@@ -106,20 +106,22 @@ and error propagation are all preserved.
   `Arc` internally) is cloned into the stream so it is `'static`. A per-row
   deserialization failure is yielded as an `Err` item (preserving the
   `read_stream_errors_on_type_mismatch` contract).
-- **SQLite**: rusqlite is synchronous. A `spawn_blocking` task reads rows and
-  sends each row's JSON over a bounded `tokio::sync::mpsc` channel (capacity 64);
-  the returned async stream consumes the channel and deserializes each row into
-  `E`. This is genuinely incremental with backpressure. Deserialization happens
-  on the async side so a type mismatch surfaces as an `Err` item.
-- **In-memory**: events are stored type-erased behind a lock. The downcast +
-  clone to produce owned `E` per item still happens (expected — see #363), so
-  the per-event results are materialized while the lock is held, then the lock
-  is released and the items are yielded one at a time via
-  `futures::stream::iter`. The win here is API uniformity, not memory: the data
-  already lives in memory.
-- **File store**: same shape as in-memory — deserialize each indexed event
-  while holding the `RwLock` read guard (preserving read-time linearization
-  order), release the lock, and yield the per-event results incrementally.
+- **SQLite** (amended for #121): a blocking producer sending rows into a
+  full channel held the only connection while waiting for the consumer. A
+  consumer awaiting another store call could deadlock. Instead, the first
+  query captures the last version, and each `spawn_blocking` task fetches up
+  to 64 rows after the preceding version through that fixed end. Stored rows
+  are immutable, so these pages need no long-lived transaction. The reader
+  releases the connection before decoding and yielding any row. Backpressure
+  delays the next query rather than blocking a worker or the connection.
+- **In-memory and file stores** (amended for #62, #101 and #107): capture
+  the end of the append-only stream when opening a full or suffix read.
+  Each poll copies one shared payload handle out of the index under the
+  lock, then deserializes it after unlocking. Reopening the file store
+  creates a separate index; a merge cannot reorder a read already in flight.
+  In memory the stream index shares the global log's serialized JSON rather
+  than downcasting the writer's Rust value as in 3.1.0. On every backend
+  the payload, not the routing name, decides whether a reader is compatible.
 
 The cross-backend `eventcore-testing` contract suite is the behavioral safety
 net: order, isolation, missing-stream, atomicity, and type-mismatch contracts
@@ -146,14 +148,13 @@ incremental via `EventPage`/limit and is unchanged.
 
 - Breaking change to the public `EventStore` trait (acceptable pre-1.0). All
   backends, mocks, and call sites were migrated in lockstep.
-- The in-memory and file backends do not gain a memory benefit — they still
-  read their local data up front before yielding. This is acceptable: they are
-  in-process stores whose data already resides in memory, and the issue targets
-  not materializing a _second_ copy of the whole stream at the read boundary.
+- Local reads retain the underlying index and take a short lock per item.
+  This trades lock traffic for bounded additional memory and avoids the
+  second copy of the whole stream previously allocated at the read boundary.
 - One `Box::pin` allocation per `read_stream` call (negligible vs. I/O).
 
 ## Related
 
 - Issue #364: streaming reads for large event streams
 - ADR-0035: event schema evolution via enum variants (decode failures)
-- #363: per-event clone in the in-memory downcast path (separate concern)
+- #363: the in-memory downcast and clone path has been removed

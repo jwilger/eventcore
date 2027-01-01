@@ -10,11 +10,13 @@ runtime.
 ## Enable the backend
 
 The backend is the `eventcore-sqlite` crate. The `sqlite` feature of
-`eventcore` re-exports it as `eventcore::sqlite`.
+`eventcore` re-exports it as `eventcore::sqlite`. This guide uses the
+development branch after 3.1.0. Use the same Git revision for all EventCore
+crates and commit `Cargo.lock`.
 
 ```toml
 [dependencies]
-eventcore = { version = "3.1", features = ["sqlite"] }
+eventcore = { git = "https://github.com/jwilger/eventcore", branch = "main", features = ["sqlite"] }
 ```
 
 The crate compiles SQLite from source and links it statically, so the target
@@ -25,21 +27,41 @@ machine needs no SQLite library and the build machine needs a C compiler.
 [`SqliteEventStore::new`][store] takes a [`SqliteConfig`][config] with two
 fields: the `path` of the database file and an optional `encryption_key`. It
 creates the file if it does not exist and switches it to write-ahead logging.
-`migrate` then creates EventCore's tables.
+`migrate` then sets up the schema.
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_backends/sqlite.rs:open_file}}
 ```
 
-`migrate` runs only `CREATE TABLE IF NOT EXISTS` and `CREATE INDEX IF NOT
-EXISTS` statements, so call it on every start. It creates `eventcore_events`
-with a unique index on `(stream_id, stream_version)`,
-`eventcore_subscription_versions` for projector checkpoints and
-`eventcore_command_state_snapshots`. A store you have not migrated fails its
-first command with a `StoreFailure`.
+Call `SqliteEventStore::migrate` on every start. It creates missing tables,
+indexes and triggers. The tables are `eventcore_events`, with a unique index
+on `(stream_id, stream_version)`, `eventcore_subscription_versions` for
+projector checkpoints, `eventcore_command_state_snapshots` and the
+`eventcore_event_rowids` guard described below. A fresh store
+you have not migrated fails its first command with a `StoreFailure`.
 
-`SqliteEventStore` is not `Clone`. `execute` and `run_projection` take the
-store by reference, so wrap it in an `Arc` to share it between tasks.
+`SqliteEventStore` is not `Clone`. To share one connection between tasks,
+wrap the store in an `Arc` and clone the handle for each task. After 3.1.0,
+you can pass that handle directly to `execute` and borrow it as `&store`
+for `run_projection`.
+
+### Protect stored events
+
+The development version after 3.1.0 installs triggers on `eventcore_events`.
+They reject direct `UPDATE` and `DELETE` of event rows. SQLite can also
+delete an existing row during `INSERT OR REPLACE`, so the triggers reject
+replacements that collide on `event_id`, on the pair
+`(stream_id, stream_version)` or on `rowid`. The first migration records
+existing row IDs in `eventcore_event_rowids`. Each insert adds one integer
+to that table after SQLite assigns the row ID. Reusing an occupied ID aborts
+the whole statement. Do not clear the table or omit it from a backup.
+Checkpoints and snapshots remain writable.
+
+**Upgrading from 3.1.0:** That release did not install these triggers.
+Run the new `SqliteEventStore::migrate`
+even if the tables already exist. Migrating just the checkpoint store is not
+enough. The triggers guard against accidental edits, not someone who can
+change the schema or replace the database file. Restrict file access too.
 
 ### Write-ahead logging and the files on disk
 
@@ -48,12 +70,17 @@ and `library.db-shm`. Committed events may live only in the `-wal` file until
 SQLite checkpoints them into the main file.
 
 > **Warning:** Copying `library.db` alone while the application runs can give
-> you a backup without the most recent events. Back up with SQLite's own
-> tools, such as `VACUUM INTO` or the `.backup` command of the `sqlite3`
-> shell, or stop the application and copy all three files.
+> you a backup without the most recent events. Use the `.backup` command
+> of the `sqlite3` shell, or stop the application and copy all three files.
+
+For a logical backup use `.dump --preserve-rowids`. A plain `.dump` can
+renumber rows on restore, leaving `eventcore_event_rowids` out of sync with
+`eventcore_events`. A later append may then be rejected as a replacement.
+Avoid tools that renumber implicit row IDs, including `VACUUM INTO`.
 
 The write-ahead log does not work on a network file system, so keep the
-database on a local disk.
+database on a local disk. When you run a projector, EventCore also uses a
+[lock directory](#projector-leadership) next to the database.
 
 ## Use an in-memory database
 
@@ -64,9 +91,9 @@ store is dropped. It still needs `migrate`.
 {{#include ../../../../eventcore-examples/tests/guide_backends/sqlite.rs:open_in_memory}}
 ```
 
-Unlike `InMemoryEventStore`, this store writes your events as JSON and reads
-them back through SQL, which makes it the better choice for tests of an
-application that ships on SQLite.
+Both this store and `InMemoryEventStore` decode stored JSON on reads. Use
+`SqliteEventStore::in_memory()` to test SQLite migrations and queries too,
+without creating a database file.
 
 ## Bring your own connection
 
@@ -87,47 +114,33 @@ with: a second version in your build is an unrelated type, and two crates
 that each link a native SQLite library do not build together. Use the
 re-export `eventcore::sqlite::rusqlite`, as the example does, and do not add
 `rusqlite` to your `Cargo.toml`. The version is the one EventCore depends on,
-0.44 in this release, and it can change with an EventCore upgrade.
+currently 0.44, and it can change with an EventCore upgrade.
 
 ## Encrypt the database
 
 The backend can encrypt the database file at rest with
-[SQLCipher](https://www.zetetic.net/sqlcipher/). That takes a key in the
-configuration and a build that links SQLCipher, and the second is easy to
-miss.
+[SQLCipher](https://www.zetetic.net/sqlcipher/). Enable `sqlite-encryption`
+on `eventcore` instead of `sqlite`. This enables both `sqlite` and the
+`encryption` feature of `eventcore-sqlite`. Supply a key from your secret
+manager when opening the store:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_backends/sqlite.rs:encrypted}}
-```
-
-The `encryption` feature belongs to `eventcore-sqlite`, and `eventcore` has
-no feature that forwards to it. Add the backend crate as a direct dependency
-with the feature enabled; Cargo unifies it with the one `eventcore`
-re-exports.
-
-```toml
-[dependencies]
-eventcore = { version = "3.1", features = ["sqlite"] }
-eventcore-sqlite = { version = "3.1", features = ["encryption"] }
 ```
 
 The feature replaces the bundled SQLite with a bundled SQLCipher and a
 vendored OpenSSL, both compiled from source, for which the build machine
 needs a C compiler, `make` and Perl.
 
-> **Warning:** Without the `encryption` feature the key is silently ignored,
-> a known defect ([#78]). The crate links plain SQLite, which does not know
-> `PRAGMA key`, reports no error, and writes the database unencrypted. The
-> snippet above compiles, runs and passes its tests either way. Verify at
-> startup that the binary links SQLCipher, and refuse to run when it does
-> not.
+When a key is configured, `SqliteEventStore::new` and `SqliteCheckpointStore::new`
+check `PRAGMA cipher_version` before reading the schema or enabling write-ahead
+logging. If the linked library is plain SQLite, opening the store fails with
+`SqliteEventStoreError::ConnectionFailed`. With `encryption_key: None`, new
+databases are unencrypted even when SQLCipher is linked.
 
-```rust,ignore
-{{#include ../../../../eventcore-examples/tests/guide_backends/sqlite.rs:cipher_check}}
-```
-
-`PRAGMA cipher_version` returns a row only under SQLCipher, so stop when
-this function returns `None` and a key is configured.
+> **Upgrading from 3.1.0:** That release accepted keys on plain SQLite
+> ([#78]). If you previously ran that combination, treat the file and its
+> backups as unencrypted. Supplying a key does not encrypt an existing file.
 
 With SQLCipher linked, `new` applies the key before anything else and then
 reads the schema table to prove the key fits. A wrong key, or a key given for
@@ -141,34 +154,58 @@ keychain or a secret manager, not from a file next to the database or a
 constant in the source. EventCore offers no key rotation; SQLCipher's
 `PRAGMA rekey` is available through a connection of your own.
 
-## Concurrency: one process, one store value
+## How writers share a file
 
-The store owns a single connection behind an asynchronous mutex. Reads,
-appends, checkpoint saves and projection polls all take that mutex in turn,
-so within one process and one store value everything is correct and nothing
-runs in parallel. Two commands on unrelated streams commit one after the
-other. Throughput is bounded by how fast one connection commits, which with
-the default `synchronous = FULL` means a sync to disk per command. A long
-operation delays all others: a projector reading a large page of events holds
-the mutex while it reads, and commands wait. `read_stream` holds it until
-the stream it returned is drained or dropped, so a stream of more than 64
-events that you keep without polling blocks every other call on the store, a
-known defect ([#121]).
+Share one `SqliteEventStore` between tasks when you can. Each store owns
+one connection behind a mutex. Separate connections, even in separate
+processes, can append to the same file, but SQLite allows only one writer
+at a time, even on unrelated streams. Opening more connections does not
+remove that limit. With the default `synchronous = FULL`, each write
+commit also waits for a disk sync. Projector leadership is a separate lock.
+The write lock protects stream versions; it does not guarantee that UUID
+[projection positions](../concepts/streams.md#versions-and-positions) from
+different processes sort in commit order.
 
-> **Warning:** Do not open one database file from two processes, or through
-> two `SqliteEventStore` values in one process. SQLite's file locking keeps
-> the database itself intact, but two known defects follow. An append that
-> loses a race between connections fails on the unique index or on SQLite's
-> busy error, and the store reports both as `StoreFailure`, which `execute`
-> does not retry, where a `VersionConflict` would have been retried ([#88]).
-> And projector leadership is a set in the store's memory, invisible to any
-> other store value, so each one runs every projector ([#68]). Open the file
-> once and share the store.
+For an append with events, `BEGIN IMMEDIATE` takes SQLite's write lock
+**before** the store compares any versions. If two connections both expect
+version 7 and the first commits one event, the second sees version 8 when
+it gets the lock. It writes nothing and returns `VersionConflict` with
+expected 7 and actual 8. `execute` can then reread and retry. An empty
+append needs only a deferred read transaction: it checks every expected
+version against one database snapshot without reserving the writer.
 
-The SQLite schema has no triggers that refuse `UPDATE` or `DELETE` on stored
-events, another known defect ([#89]). Anyone who can open the file can
-rewrite history, so file permissions, and encryption where it applies, are
-the only protection.
+A busy database, a lock wait that times out or an unrelated constraint
+failure is not evidence of a stale version. These remain `StoreFailure`,
+which `execute` does not retry. Follow the [source chain](observability.md#diagnose-a-store-failure)
+to the `rusqlite::Error` to see what failed.
+
+> **Upgrading from 3.1.0:** Upgrade all writers before relying on conflict
+> retries across connections. Older writers could report a lost race as
+> `StoreFailure` ([#88]). Remove any workaround that treats every busy error
+> as a version conflict.
+
+## Read a stream without holding the connection
+
+Import `eventcore::EventStore` for `read_stream` and `read_stream_after`.
+Both fetch pages of at most 64 rows on demand. The first poll starts a query that fixes the last version to read.
+An append before the query captures that version can be included; one
+after that cutoff cannot, even on a later page. Start a new read to see
+newer events.
+
+The store releases the connection before yielding any item from a page.
+You can pause after one event and await an append or a checkpoint load on
+the same store, even with more pages to read. Other calls can still wait
+while a query runs. Dropping the stream prevents further page requests.
+
+> **Upgrading from 3.1.0:** You no longer need to drain or drop a long
+> stream before using the store again ([#121]). To establish the cutoff,
+> await the first item or end of stream. A poll that returns `Pending`
+> does not give you that guarantee.
+
+Dropping or timing out a store call does **not** cancel work already sent
+to Tokio's blocking pool. A queued write can still commit after the caller
+stops waiting. Make the command [safe to repeat](web-handlers.md#make-retried-requests-harmless)
+if you plan to retry after a timeout.
 
 ## Projections and checkpoints
 
@@ -179,26 +216,74 @@ the only protection.
 ```
 
 It behaves as [Projections](../concepts/projections.md) describes for every
-backend: delivery is at least once, and a batch-mode run stops after one page
-of 1,000 events ([#56]), so drain a longer backlog in continuous mode, as
-[Run projections in production](projections-in-production.md) shows.
+backend: delivery is at least once, and batch mode reads pages of up to
+1,000 events until it sees an empty page. You do not need continuous mode
+to drain a large backlog. Use it to [keep following new writes](projections-in-production.md#start-the-projector-as-a-task)
+after catching up.
+
+For direct `EventReader` calls, `EventFilter::pattern` reserves the
+one-argument function `eventcore_stream_matches` on the connection, including
+one you supply. It runs the Rust matcher before the page limit, not native
+SQLite `GLOB`. For example, `copy-[!0]` includes `copy-1` but not `copy-0`.
+
+> **Upgrading from 3.1.0:** If you kept progress for a pattern with a character
+> class or `**`, compare the intended matches with `StreamPattern::matches`.
+> Rebuild affected read models from the beginning: resuming cannot recover
+> earlier omissions or undo unwanted matches ([#144](https://github.com/jwilger/eventcore/issues/144)).
+
+If importing a log, use lowercase, hyphenated UUIDs for `event_id`, just as
+EventCore does. SQLite compares IDs as text. Without hyphens, an ID can sort
+after its own checkpoint and be delivered repeatedly. The reader now rejects
+selected rows with noncanonical IDs as `StoreFailure` with
+`Operation::ReadEvents` instead. Check the source of the import and rebuild
+from a corrected copy before resuming.
 
 Checkpoints are rows in `eventcore_subscription_versions`, in the same file
-as the events, so the same backup covers them. Leadership stops you from
-starting the same projector twice on one store value, and no further: the
-second `run_projection` returns `ProjectionError::LeadershipError` while the
-first is running.
+as the events, so the same backup covers them. The crate also exports
+`SqliteCheckpointStore` if you keep checkpoints in a different file. If you
+restore the database without the matching read model, [rebuild in place](projections-in-production.md#rebuild-in-place)
+with `from_beginning()` instead of resuming from the restored checkpoint.
 
-The crate also exports `SqliteCheckpointStore` and
-`SqliteProjectorCoordinator` for code that calls those traits directly or
-keeps checkpoints in a different file from the events.
+### Projector leadership
+
+For a database file, `SqliteEventStore` takes an exclusive advisory file
+lock for each projector name, whether you opened the store with `new` or
+`from_connection`. On one machine, all store values and processes that open
+the same canonical database path on a shared local filesystem compete for
+that lock. Use the same path everywhere: hard links and alternate mounts can
+lead runners to different lock files.
+
+For `/data/library.db`, the lock file is
+`/data/library.db.eventcore-locks/<hash>.lock`. EventCore appends
+`.eventcore-locks` to the canonical database path. The hash is the SHA-256
+of the projector name's UTF-8 bytes, written in lowercase hexadecimal.
+Keep the directory writable and never remove or replace it or its files
+while the store is in use. The guard unlocks the file on drop. After a crash,
+the OS releases it, possibly after a delay. The empty file stays behind; its presence
+does not mean a projector is running.
+
+`try_acquire` does not wait. If another runner holds the lock it returns
+`SqliteCoordinationError::LeadershipNotAcquired`. Other file lock failures
+return `SqliteCoordinationError::Io`; the store never falls back to a lock
+in memory. Use a database path SQLite can report as UTF-8. A non-UTF-8
+Unix path can work for writes but fails leadership acquisition with `Io`.
+`run_projection` reports `LeadershipNotAcquired` as
+`ProjectionError::LeadershipBusy`. It returns `ProjectionError::CoordinationFailed`
+for `Io`, preserving the coordinator error as the source.
+
+Private in-memory and temporary databases keep a set of names in the store
+value instead. The standalone `SqliteProjectorCoordinator::new()` also
+uses memory only: its clones share the set, but a second call to `new`
+creates an independent one.
+
+> **Upgrading from 3.1.0:** Upgrade every runner before relying on the file
+> lock. Older runners check only their own store value ([#68]) and can run
+> alongside a new leader.
 
 [store]: https://docs.rs/eventcore-sqlite/latest/eventcore_sqlite/struct.SqliteEventStore.html
 [config]: https://docs.rs/eventcore-sqlite/latest/eventcore_sqlite/struct.SqliteConfig.html
 [run-projection]: https://docs.rs/eventcore/latest/eventcore/fn.run_projection.html
-[#56]: https://github.com/jwilger/eventcore/issues/56
 [#68]: https://github.com/jwilger/eventcore/issues/68
 [#78]: https://github.com/jwilger/eventcore/issues/78
 [#88]: https://github.com/jwilger/eventcore/issues/88
 [#121]: https://github.com/jwilger/eventcore/issues/121
-[#89]: https://github.com/jwilger/eventcore/issues/89

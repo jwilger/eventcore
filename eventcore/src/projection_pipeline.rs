@@ -1,11 +1,13 @@
 use std::time::Duration;
 
 use eventcore_types::{
-    BatchSize, Event, EventFilter, EventPage, FailureContext, FailureStrategy, Projector,
-    RetryCount, StreamPosition,
+    BatchSize, DecodeFailureStrategy, Event, EventFilter, EventPage, EventRead, FailureContext,
+    FailureStrategy, Projector, RetryCount, StreamPosition,
 };
 
 use crate::projection::{EventRetryConfig, PollConfig, PollMode, ProjectionError};
+
+const PAGE_SIZE: usize = 1_000;
 
 /// Effects yielded by the projection pipeline state machine.
 #[derive(Debug)]
@@ -22,6 +24,8 @@ pub(crate) enum ProjectionEffect {
         name: String,
         position: StreamPosition,
     },
+    /// Let other tasks run between pages without waiting on a timer.
+    YieldToScheduler,
     /// Sleep for a given duration.
     Sleep { duration: Duration },
 }
@@ -29,13 +33,13 @@ pub(crate) enum ProjectionEffect {
 /// Results from dispatching a `ProjectionEffect`.
 pub(crate) enum ProjectionEffectResult<E: Event> {
     /// Events read from the store.
-    EventsRead(Result<Vec<(E, StreamPosition)>, String>),
+    EventsRead(Result<Vec<EventRead<E>>, String>),
     /// Checkpoint loaded.
     CheckpointLoaded(Result<Option<StreamPosition>, String>),
     /// Checkpoint saved.
     CheckpointSaved(Result<(), String>),
-    /// Sleep completed.
-    Slept,
+    /// Sleep or cooperative yield completed.
+    Resumed,
 }
 
 /// Step yielded by the projection pipeline.
@@ -53,7 +57,6 @@ pub(crate) enum ProjectionStep {
 /// and checkpoint management. Yields `ProjectionEffect` values for all I/O.
 pub(crate) struct ProjectionPipeline<P: Projector> {
     projector: P,
-    has_checkpoint_store: bool,
     poll_mode: PollMode,
     poll_config: PollConfig,
     event_retry_config: EventRetryConfig,
@@ -77,31 +80,17 @@ enum ProjectionPhase<P: Projector> {
         ctx: P::Context,
         consecutive_failures: u32,
     },
-    /// Processing events one at a time.
     ProcessingEvents {
-        events: Vec<(P::Event, StreamPosition)>,
+        events: Vec<EventRead<P::Event>>,
         event_index: usize,
         retry_count: u32,
         last_checkpoint: Option<StreamPosition>,
         ctx: P::Context,
     },
-    /// Waiting for checkpoint save after successful event.
-    AwaitingCheckpointSave {
-        events: Vec<(P::Event, StreamPosition)>,
-        event_index: usize,
-        last_checkpoint: Option<StreamPosition>,
-        ctx: P::Context,
-    },
-    /// Waiting for checkpoint save after skip.
-    AwaitingSkipCheckpointSave {
-        events: Vec<(P::Event, StreamPosition)>,
-        event_index: usize,
-        last_checkpoint: Option<StreamPosition>,
-        ctx: P::Context,
-    },
-    /// Waiting for retry sleep.
+    AwaitingCheckpointSave(PendingSave<P>),
+    AwaitingSaveRetrySleep(PendingSave<P>),
     AwaitingEventRetrySleep {
-        events: Vec<(P::Event, StreamPosition)>,
+        events: Vec<EventRead<P::Event>>,
         event_index: usize,
         retry_count: u32,
         last_checkpoint: Option<StreamPosition>,
@@ -113,13 +102,41 @@ enum ProjectionPhase<P: Projector> {
         ctx: P::Context,
         consecutive_failures: u32,
     },
-    /// Waiting for poll interval sleep.
+    /// Waiting for the next poll after a sleep or cooperative yield.
     AwaitingPollSleep {
         last_checkpoint: Option<StreamPosition>,
         ctx: P::Context,
     },
     /// Terminal state.
     Done,
+}
+
+/// An applied or explicitly skipped event. Retry only its save, never its effects.
+struct PendingSave<P: Projector> {
+    events: Vec<EventRead<P::Event>>,
+    event_index: usize,
+    position: StreamPosition,
+    retries: u32,
+    ctx: P::Context,
+}
+
+impl EventRetryConfig {
+    fn delay_after(&self, retries: u32) -> Duration {
+        // The previous count is the exponent. Every u32 fits exactly in f64.
+        // Casting the product to u128 truncates milliseconds and saturates
+        // infinity. Handle a zero base explicitly rather than computing 0 × ∞.
+        let base = self.retry_delay.as_millis();
+        if base == 0 {
+            return Duration::ZERO;
+        }
+        let factor = self.retry_backoff_multiplier.into_inner();
+        let millis = (base as f64 * factor.powf(f64::from(retries))) as u128;
+        if millis > self.max_retry_delay.as_millis() {
+            return self.max_retry_delay;
+        }
+        // Within the cap, whole seconds fit even for Duration::MAX.
+        Duration::from_secs((millis / 1000) as u64) + Duration::from_millis((millis % 1000) as u64)
+    }
 }
 
 impl<P: Projector> ProjectionPipeline<P>
@@ -130,29 +147,39 @@ where
 {
     pub(crate) fn new(
         projector: P,
-        has_checkpoint_store: bool,
         poll_mode: PollMode,
         poll_config: PollConfig,
         event_retry_config: EventRetryConfig,
     ) -> Self {
-        let phase = if has_checkpoint_store {
-            ProjectionPhase::LoadCheckpoint
-        } else {
-            ProjectionPhase::PollEvents {
-                last_checkpoint: None,
-                ctx: P::Context::default(),
-                consecutive_failures: 0,
-            }
-        };
-
         Self {
             projector,
-            has_checkpoint_store,
             poll_mode,
             poll_config,
             event_retry_config,
-            phase,
+            phase: ProjectionPhase::LoadCheckpoint,
         }
+    }
+
+    fn save(&mut self, pending: PendingSave<P>) -> ProjectionStep {
+        let position = pending.position;
+        self.phase = ProjectionPhase::AwaitingCheckpointSave(pending);
+        ProjectionStep::Yield(ProjectionEffect::SaveCheckpoint {
+            name: self.projector.name().to_owned(),
+            position,
+        })
+    }
+
+    fn apply_failed(
+        &self,
+        reason: &str,
+        position: StreamPosition,
+        error: &P::Error,
+    ) -> ProjectionStep {
+        let projector = self.projector.name();
+        tracing::error!(projector, %position, ?error, "{reason}");
+        ProjectionStep::Done(Err(ProjectionError::Failed(format!(
+            "{reason} for projector '{projector}' at {position}: {error:?}"
+        ))))
     }
 
     /// Advance the pipeline by one step.
@@ -174,11 +201,11 @@ where
                 ctx,
                 consecutive_failures,
             } => {
-                let filter = EventFilter::all()
-                    .with_event_type(<P::Event as Event>::event_type_name().to_string());
+                // Let the reader select all routing keys for P::Event in one page.
+                let filter = EventFilter::all();
                 let page = match last_checkpoint {
-                    Some(position) => EventPage::after(position, BatchSize::new(1000)),
-                    None => EventPage::first(BatchSize::new(1000)),
+                    Some(position) => EventPage::after(position, BatchSize::new(PAGE_SIZE)),
+                    None => EventPage::first(BatchSize::new(PAGE_SIZE)),
                 };
 
                 self.phase = ProjectionPhase::AwaitingEvents {
@@ -193,141 +220,112 @@ where
                 events,
                 event_index,
                 retry_count,
-                mut last_checkpoint,
+                last_checkpoint,
                 mut ctx,
             } => {
                 if event_index >= events.len() {
                     // All events processed — decide next action
                     let found_events = !events.is_empty();
-                    if self.poll_mode == PollMode::Batch {
+                    if self.poll_mode == PollMode::Batch && !found_events {
                         return ProjectionStep::Done(Ok(()));
                     }
-
-                    let delay = if found_events {
-                        self.poll_config.poll_interval
-                    } else {
-                        self.poll_config.empty_poll_backoff
-                    };
-
                     self.phase = ProjectionPhase::AwaitingPollSleep {
                         last_checkpoint,
                         ctx,
                     };
-                    return ProjectionStep::Yield(ProjectionEffect::Sleep { duration: delay });
+                    if self.poll_mode == PollMode::Batch || events.len() == PAGE_SIZE {
+                        return ProjectionStep::Yield(ProjectionEffect::YieldToScheduler);
+                    }
+                    let duration = if found_events {
+                        self.poll_config.poll_interval
+                    } else {
+                        self.poll_config.empty_poll_backoff
+                    };
+                    return ProjectionStep::Yield(ProjectionEffect::Sleep { duration });
                 }
 
-                let (ref event, position) = events[event_index];
-
-                match self.projector.apply(event.clone(), position, &mut ctx) {
-                    Ok(()) => {
-                        last_checkpoint = Some(position);
-                        if self.has_checkpoint_store {
-                            self.phase = ProjectionPhase::AwaitingCheckpointSave {
-                                events,
-                                event_index,
-                                last_checkpoint,
-                                ctx,
-                            };
-                            ProjectionStep::Yield(ProjectionEffect::SaveCheckpoint {
-                                name: self.projector.name().to_string(),
-                                position,
-                            })
-                        } else {
-                            // No checkpoint store — move to next event
-                            self.phase = ProjectionPhase::ProcessingEvents {
-                                events,
-                                event_index: event_index + 1,
-                                retry_count: 0,
-                                last_checkpoint,
-                                ctx,
-                            };
-                            self.step()
-                        }
-                    }
+                let (event, position) = match &events[event_index] {
+                    Ok((event, position)) => (event, *position),
                     Err(error) => {
-                        let failure_ctx = FailureContext {
-                            error: &error,
-                            position,
-                            retry_count: RetryCount::new(retry_count),
-                        };
-                        let strategy = self.projector.on_error(failure_ctx);
-
-                        match strategy {
-                            FailureStrategy::Fatal => ProjectionStep::Done(Err(
-                                ProjectionError::Failed("projector apply failed".to_string()),
-                            )),
-                            FailureStrategy::Skip => {
-                                tracing::warn!(
-                                    projector = self.projector.name(),
-                                    position = %position,
-                                    error = ?error,
-                                    "Skipping failed event"
-                                );
-                                last_checkpoint = Some(position);
-                                if self.has_checkpoint_store {
-                                    self.phase = ProjectionPhase::AwaitingSkipCheckpointSave {
-                                        events,
-                                        event_index,
-                                        last_checkpoint,
-                                        ctx,
-                                    };
-                                    ProjectionStep::Yield(ProjectionEffect::SaveCheckpoint {
-                                        name: self.projector.name().to_string(),
-                                        position,
-                                    })
-                                } else {
-                                    self.phase = ProjectionPhase::ProcessingEvents {
-                                        events,
-                                        event_index: event_index + 1,
-                                        retry_count: 0,
-                                        last_checkpoint,
-                                        ctx,
-                                    };
-                                    self.step()
-                                }
+                        let projector = self.projector.name().to_owned();
+                        match self.projector.on_decode_error(error) {
+                            DecodeFailureStrategy::Fatal => {
+                                tracing::error!(projector, position = %error.position, stream_id = %error.stream_id, event_type = %error.event_type, "Cannot decode selected event");
+                                return ProjectionStep::Done(Err(ProjectionError::Failed(
+                                    format!("projector '{projector}': {error}"),
+                                )));
                             }
-                            FailureStrategy::Retry => {
-                                if retry_count
-                                    >= self.event_retry_config.max_retry_attempts.into_inner()
-                                {
-                                    return ProjectionStep::Done(Err(ProjectionError::Failed(
-                                        "projector apply failed after max retries".to_string(),
-                                    )));
-                                }
-
-                                let new_retry_count = retry_count + 1;
-                                let base_delay_ms =
-                                    self.event_retry_config.retry_delay.as_millis() as f64;
-                                let multiplier = self
-                                    .event_retry_config
-                                    .retry_backoff_multiplier
-                                    .into_inner();
-                                let delay_ms =
-                                    base_delay_ms * multiplier.powi(new_retry_count as i32 - 1);
-                                let delay = Duration::from_millis(delay_ms as u64);
-                                let capped_delay =
-                                    delay.min(self.event_retry_config.max_retry_delay);
-
-                                self.phase = ProjectionPhase::AwaitingEventRetrySleep {
+                            DecodeFailureStrategy::Skip => {
+                                tracing::warn!(projector, position = %error.position, stream_id = %error.stream_id, event_type = %error.event_type, "Skipping undecodable event");
+                                return self.save(PendingSave {
+                                    position: error.position,
                                     events,
                                     event_index,
-                                    retry_count: new_retry_count,
-                                    last_checkpoint,
+                                    retries: 0,
                                     ctx,
-                                };
-                                ProjectionStep::Yield(ProjectionEffect::Sleep {
-                                    duration: capped_delay,
-                                })
+                                });
                             }
                         }
                     }
+                };
+
+                if let Err(error) = self.projector.apply(event.clone(), position, &mut ctx) {
+                    let failure_ctx = FailureContext {
+                        error: &error,
+                        position,
+                        retry_count: RetryCount::new(retry_count),
+                    };
+                    let strategy = self.projector.on_error(failure_ctx);
+
+                    match strategy {
+                        FailureStrategy::Fatal => {
+                            return self.apply_failed("projector apply failed", position, &error);
+                        }
+                        FailureStrategy::Skip => {
+                            tracing::warn!(
+                                projector = self.projector.name(),
+                                position = %position,
+                                error = ?error,
+                                "Skipping failed event"
+                            );
+                        }
+                        FailureStrategy::Retry => {
+                            if retry_count
+                                >= self.event_retry_config.max_retry_attempts.into_inner()
+                            {
+                                return self.apply_failed(
+                                    "projector apply failed after max retries",
+                                    position,
+                                    &error,
+                                );
+                            }
+
+                            self.phase = ProjectionPhase::AwaitingEventRetrySleep {
+                                events,
+                                event_index,
+                                retry_count: retry_count + 1,
+                                last_checkpoint,
+                                ctx,
+                            };
+                            return ProjectionStep::Yield(ProjectionEffect::Sleep {
+                                duration: self.event_retry_config.delay_after(retry_count),
+                            });
+                        }
+                    }
                 }
+                self.save(PendingSave {
+                    events,
+                    event_index,
+                    position,
+                    retries: 0,
+                    ctx,
+                })
             }
 
             ProjectionPhase::AwaitingCheckpoint
             | ProjectionPhase::AwaitingEvents { .. }
-            | ProjectionPhase::AwaitingCheckpointSave { .. }
-            | ProjectionPhase::AwaitingSkipCheckpointSave { .. }
+            | ProjectionPhase::AwaitingCheckpointSave(_)
+            | ProjectionPhase::AwaitingSaveRetrySleep(_)
             | ProjectionPhase::AwaitingEventRetrySleep { .. }
             | ProjectionPhase::AwaitingPollFailureSleep { .. }
             | ProjectionPhase::AwaitingPollSleep { .. } => {
@@ -378,7 +376,7 @@ where
                         tracing::warn!(
                             projector = self.projector.name(),
                             error = %e,
-                            consecutive_failures = consecutive_failures + 1,
+                            consecutive_failures = u64::from(consecutive_failures) + 1,
                             max_failures = max_failures.get(),
                             "Poll failure reading events"
                         );
@@ -413,63 +411,39 @@ where
                 self.step()
             }
 
-            ProjectionPhase::AwaitingCheckpointSave {
-                events,
-                event_index,
-                last_checkpoint,
-                ctx,
-            } => {
-                // Log checkpoint save errors but don't stop processing
-                if let (ProjectionEffectResult::CheckpointSaved(Err(e)), Some(pos)) =
-                    (&result, last_checkpoint)
-                {
-                    tracing::warn!(
-                        projector = self.projector.name(),
-                        position = %pos,
-                        error = %e,
-                        "Failed to save checkpoint after successful event processing"
-                    );
+            ProjectionPhase::AwaitingCheckpointSave(mut pending) => {
+                let ProjectionEffectResult::CheckpointSaved(saved) = result else {
+                    panic!("expected CheckpointSaved result");
+                };
+                if let Err(error) = saved {
+                    let projector = self.projector.name();
+                    let position = pending.position;
+                    let max: std::num::NonZeroU32 =
+                        self.poll_config.max_consecutive_poll_failures.into();
+                    if pending.retries >= max.get() {
+                        tracing::error!(projector, %position, %error, "Checkpoint save retries exhausted");
+                        return ProjectionStep::Done(Err(ProjectionError::Failed(format!(
+                            "failed to save checkpoint for projector '{projector}' at {position}: {error}"
+                        ))));
+                    }
+                    pending.retries += 1;
+                    tracing::warn!(projector, %position, %error, retry = pending.retries, "Retrying checkpoint save");
+                    self.phase = ProjectionPhase::AwaitingSaveRetrySleep(pending);
+                    return ProjectionStep::Yield(ProjectionEffect::Sleep {
+                        duration: self.poll_config.poll_failure_backoff,
+                    });
                 }
-
-                // Move to next event
                 self.phase = ProjectionPhase::ProcessingEvents {
-                    events,
-                    event_index: event_index + 1,
+                    events: pending.events,
+                    event_index: pending.event_index + 1,
                     retry_count: 0,
-                    last_checkpoint,
-                    ctx,
+                    last_checkpoint: Some(pending.position),
+                    ctx: pending.ctx,
                 };
                 self.step()
             }
 
-            ProjectionPhase::AwaitingSkipCheckpointSave {
-                events,
-                event_index,
-                last_checkpoint,
-                ctx,
-            } => {
-                // Log checkpoint save errors but don't stop processing
-                if let (ProjectionEffectResult::CheckpointSaved(Err(e)), Some(pos)) =
-                    (&result, last_checkpoint)
-                {
-                    tracing::warn!(
-                        projector = self.projector.name(),
-                        position = %pos,
-                        error = %e,
-                        "Failed to save checkpoint after skipping event"
-                    );
-                }
-
-                // Move to next event
-                self.phase = ProjectionPhase::ProcessingEvents {
-                    events,
-                    event_index: event_index + 1,
-                    retry_count: 0,
-                    last_checkpoint,
-                    ctx,
-                };
-                self.step()
-            }
+            ProjectionPhase::AwaitingSaveRetrySleep(pending) => self.save(pending),
 
             ProjectionPhase::AwaitingEventRetrySleep {
                 events,
@@ -520,3 +494,7 @@ where
         }
     }
 }
+
+#[cfg(test)]
+#[path = "projection_pipeline.test.rs"]
+mod tests;

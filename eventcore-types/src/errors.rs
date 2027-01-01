@@ -7,8 +7,8 @@ use crate::store::EventStoreError;
 ///
 /// `CommandError::from` wraps a `String` or `&str` in this type, which is what
 /// `Err("message".into())` and the string forms of the `require!` macro in the
-/// `eventcore` crate produce. It displays as the message and offers nothing
-/// else: there is no constructor and no accessor. Code that must tell one
+/// `eventcore` crate produce. Use [`Self::as_str`] to borrow the original
+/// message without formatting it. Code that must tell one
 /// refusal from another should return a typed error through
 /// [`CommandError::business_rule_violated`] and downcast to that type, not
 /// match on this type's text.
@@ -23,12 +23,20 @@ use crate::store::EventStoreError;
 /// let CommandError::BusinessRuleViolation(source) = &error else {
 ///     unreachable!("a string converts into a business rule violation");
 /// };
-/// assert!(source.downcast_ref::<BusinessRuleMessage>().is_some());
+/// let message = source.downcast_ref::<BusinessRuleMessage>().unwrap();
+/// assert_eq!(message.as_str(), "the copy is not on the shelf");
 /// assert_eq!(error.to_string(), "the copy is not on the shelf");
 /// ```
 #[derive(Debug, Error)]
 #[error("{0}")]
 pub struct BusinessRuleMessage(String);
+
+impl BusinessRuleMessage {
+    /// Borrows the message supplied when the command refused the request.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 /// Why a command did not complete.
 ///
@@ -42,8 +50,9 @@ pub struct BusinessRuleMessage(String);
 ///
 /// The executor retries one condition only, a version conflict reported by
 /// the append, and reports it as `ConcurrencyError` once the retry policy is
-/// exhausted. Every other error ends the execution at once. When the error
-/// arose before the append, nothing was written.
+/// exhausted. An empty append checks a no-op or a multi-stream refusal;
+/// a conflict there also discards the decision. Other store errors end
+/// execution immediately.
 ///
 /// The guide chapter
 /// [Errors](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/errors.md)
@@ -91,8 +100,9 @@ pub enum CommandError {
     /// [`handle`](crate::CommandLogic::handle) to say no. The boxed value is
     /// the application's own error, or a [`BusinessRuleMessage`] when the
     /// refusal was built from a string, and the variant displays as that
-    /// error's message with no prefix. The executor returns it without a
-    /// retry and nothing is written. Show the reason to whoever issued the
+    /// error's message with no prefix. A refusal records no events. For a
+    /// multi-stream decision the executor returns it only after validating
+    /// the versions it read. Show the reason to whoever issued the
     /// command, and use `downcast_ref` on the box to recover a typed error.
     #[error(transparent)]
     BusinessRuleViolation(Box<dyn std::error::Error + Send + Sync>),
@@ -106,10 +116,6 @@ pub enum CommandError {
     /// resolved is never reported. Nothing was written, so the command can be
     /// executed again later, or the caller can report that the system is
     /// busy.
-    ///
-    /// The PostgreSQL backend also reports unrelated unique-constraint
-    /// violations and raised exceptions as version conflicts, which end up
-    /// here ([#105](https://github.com/jwilger/eventcore/issues/105)).
     #[error("concurrency conflict after {0} retry attempts")]
     ConcurrencyError(u32),
 
@@ -122,18 +128,22 @@ pub enum CommandError {
     /// [`DeserializationFailed`](EventStoreError::DeserializationFailed),
     /// [`SerializationFailed`](EventStoreError::SerializationFailed) and
     /// [`UndeclaredStream`](EventStoreError::UndeclaredStream) are defects in
-    /// the application that recur until the code changes. Log the error and
-    /// report a generic failure to the user.
+    /// the application that recur until the code changes. Follow
+    /// [`std::error::Error::source`] to the store error and then its backend
+    /// cause, if present. Keep those diagnostics private and report a generic
+    /// failure to the user.
     ///
     /// A `StoreFailure` raised while the append was committing leaves the
     /// outcome unknown: the events may or may not have been stored, so
     /// executing the command again is safe only if the command is idempotent.
     #[error("event store error: {0}")]
-    EventStoreError(EventStoreError),
+    EventStoreError(#[source] EventStoreError),
 
-    /// A command or a command-state snapshot was malformed.
+    /// A command exceeded its stream budget or failed validation.
     ///
-    /// EventCore produces this variant in one place: the default
+    /// When a command exceeds `RetryPolicy::max_streams`, the message names
+    /// the limit and the first excess stream. The executor does not call
+    /// `handle` or append. This variant also comes from the default
     /// implementations of
     /// [`serialize_command_state_snapshot`](crate::CommandLogic::serialize_command_state_snapshot)
     /// and
@@ -141,8 +151,9 @@ pub enum CommandError {
     /// which a command reaches by declaring a snapshot ID without overriding
     /// them. Application code may return it from those methods when stored
     /// state cannot be read, and from `handle` for a command that should never
-    /// have been constructed. The executor does not retry it. The string is a
-    /// description for a log, and the remedy is a code change.
+    /// have been constructed. A snapshot deserialization error triggers a
+    /// full replay instead of failing the command. A serialization error
+    /// stops execution. The string is a description for a log.
     #[error("validation error: {0}")]
     ValidationError(String),
 }

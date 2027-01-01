@@ -89,8 +89,9 @@ delivery_identity!(
     "The identity of a transactional projector.\n\n\
      A transactional runner stores the projector's progress and takes its leadership lock under \
      this name, as the polling runner does with \
-     [`Projector::name`](crate::Projector::name). Two projectors with the same name share \
-     progress and exclude each other."
+     [`Projector::name`](crate::Projector::name). Transactional runners using the same name \
+     and progress table share progress. PostgreSQL legacy and transactional runners share \
+     the leadership lock in the same destination database, but not progress."
 );
 delivery_identity!(
     ProjectionSelectionId,
@@ -408,12 +409,10 @@ impl PersistedEventEnvelope {
 /// transactional projection runner.
 ///
 /// `ProjectionSource` is the stricter counterpart of
-/// [`EventReader`](crate::EventReader). The shipped readers drop an event
-/// they cannot decode
-/// ([#66](https://github.com/jwilger/eventcore/issues/66)), and the
-/// PostgreSQL reader can let an event appear behind a projector's checkpoint
-/// ([#67](https://github.com/jwilger/eventcore/issues/67)). A source
-/// may do neither, which is what allows a runner to
+/// [`EventReader`](crate::EventReader). Both must account for every selected
+/// row. The PostgreSQL reader can let an event appear behind a projector's
+/// checkpoint ([#67](https://github.com/jwilger/eventcore/issues/67)).
+/// A source must also prevent that gap, which allows a transactional runner to
 /// promise that every selected event changes a read model exactly once. The
 /// shipped implementation is `PostgresProjectionSource` in
 /// `eventcore-postgres`, and the guide chapter

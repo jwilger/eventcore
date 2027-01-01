@@ -34,14 +34,15 @@ reports every field that no arrow reaches.
 ## Enable the features
 
 The modeling layer is the `experimental-modeling` feature of `eventcore`, and
-the model check is `experimental-model-check`. Enable the check only for tests:
+the model check is `experimental-model-check`. [Pin the same revision](overview.md#the-rule)
+for both entries and enable the check only for tests:
 
 ```toml
 [dependencies]
-eventcore = { version = "=3.1.0", features = ["experimental-modeling"] }
+eventcore = { git = "https://github.com/jwilger/eventcore", branch = "main", features = ["experimental-modeling"] }
 
 [dev-dependencies]
-eventcore = { version = "=3.1.0", features = ["experimental-model-check"] }
+eventcore = { git = "https://github.com/jwilger/eventcore", branch = "main", features = ["experimental-model-check"] }
 ```
 
 Cargo's version 2 feature resolver keeps dev-dependency features, and so the
@@ -49,9 +50,9 @@ check code and its `inventory` dependency, out of a release build. In a virtual 
 `resolver = "2"` (or later) in the root `[workspace]` table; the edition
 default does not apply there.
 
-docs.rs does not show `eventcore::model`, a known defect
-([#100](https://github.com/jwilger/eventcore/issues/100)). Build the pages in
-your own project:
+The docs.rs build enables `experimental-model-check` for this revision.
+The published 3.1.0 pages omit `eventcore::model`. To see the API for the
+revision you use, build the pages in your own project:
 
 ```sh
 cargo doc -p eventcore --open
@@ -73,7 +74,9 @@ The example is the library's acquisition slice: the desk enters a barcode and a
 title, and the library records that it owns the copy.
 
 A modeled command's `#[stream]` fields may be any type that implements
-`eventcore::model::StreamIdentity`. `StreamId` implements it; a newtype per
+`eventcore::StreamIdentity`, the same trait as for `#[derive(Command)]`.
+The earlier `eventcore::model::StreamIdentity` path still works.
+`StreamId` implements it; a newtype per
 kind of stream makes a copy's stream and a member's stream different Rust
 types. Derive the trait on a single-field struct that wraps a `StreamId` or
 another `StreamIdentity`:

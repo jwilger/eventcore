@@ -4,19 +4,19 @@
 //! [`Projector`], [`ProjectionConfig`] holds its
 //! settings, and [`ProjectionError`] is what it returns when a run ends in
 //! failure. The crate root re-exports all three. The private
-//! `ProjectionRunner` connects the pure state machine in
+//! `run_as_leader` connects the pure state machine in
 //! `projection_pipeline` to the backend traits.
 
 use eventcore_types::{
     BackoffMultiplier, CheckpointStore, Event, EventReader, MaxConsecutiveFailures,
-    MaxRetryAttempts, Projector, StreamPosition,
+    MaxRetryAttempts, Projector, ProjectorCoordinator,
 };
 use std::time::Duration;
 
 /// Polling settings of a projection run, taken from [`ProjectionConfig`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PollConfig {
-    /// Sleep after a page that contained events. Continuous mode only.
+    /// Sleep after a nonempty short page. Continuous mode only.
     pub(crate) poll_interval: Duration,
     /// Sleep after an empty page. Used in place of `poll_interval`, not added
     /// to it. Continuous mode only.
@@ -31,7 +31,7 @@ impl Default for PollConfig {
     fn default() -> Self {
         Self {
             poll_interval: Duration::from_millis(100),
-            empty_poll_backoff: Duration::from_millis(50),
+            empty_poll_backoff: Duration::from_secs(1),
             poll_failure_backoff: Duration::from_millis(100),
             max_consecutive_poll_failures: MaxConsecutiveFailures::new(
                 std::num::NonZeroU32::new(5).expect("5 is non-zero"),
@@ -70,192 +70,101 @@ impl Default for EventRetryConfig {
     }
 }
 
-/// Whether a run ends after one page or keeps polling.
+/// Whether a run ends on an empty page or keeps polling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PollMode {
-    /// Read one page, apply it, and stop.
+    /// Drain pages until a read returns no selected events.
     Batch,
     /// Keep polling until an error ends the run.
     Continuous,
 }
 
-/// Drives a `ProjectionPipeline` for one projector, dispatching the effects it
-/// yields to an event reader and an optional checkpoint store.
-///
-/// [`run_projection`] is the public entry point. It acquires leadership and
-/// then builds and runs one of these.
-pub(crate) struct ProjectionRunner<E, R, P, C>
-where
-    E: Event,
-    R: EventReader,
-    P: Projector<Event = E>,
-    C: CheckpointStore,
-{
+/// Keep the guard with the backend that owns both the lock and the checkpoint.
+async fn run_as_leader<P, B>(
     projector: P,
-    store: R,
-    checkpoint_store: Option<C>,
-    poll_mode: PollMode,
-    poll_config: PollConfig,
-    event_retry_config: EventRetryConfig,
-    _event: std::marker::PhantomData<E>,
-}
-
-/// A checkpoint store that loads nothing and saves nothing.
-///
-/// It is the type parameter of a runner built without a checkpoint store.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct NoCheckpointStore;
-
-/// The error type of [`NoCheckpointStore`], which never returns it.
-#[derive(Debug, Clone, Copy, thiserror::Error)]
-#[error("no checkpoint store configured")]
-pub(crate) struct NoCheckpointError;
-
-impl CheckpointStore for NoCheckpointStore {
-    type Error = NoCheckpointError;
-
-    async fn load(&self, _name: &str) -> Result<Option<StreamPosition>, Self::Error> {
-        Ok(None)
-    }
-
-    async fn save(&self, _name: &str, _position: StreamPosition) -> Result<(), Self::Error> {
-        Ok(())
-    }
-}
-
-impl<P, R> ProjectionRunner<P::Event, R, P, NoCheckpointStore>
+    backend: &B,
+    guard: &mut B::Guard,
+    config: ProjectionConfig,
+) -> Result<(), ProjectionError>
 where
     P: Projector,
     P::Event: Event + Clone,
     P::Context: Default,
-    R: EventReader,
+    P::Error: std::fmt::Debug,
+    B: EventReader + CheckpointStore + ProjectorCoordinator,
+    <B as EventReader>::Error: std::fmt::Display,
 {
-    /// Creates a batch-mode runner with default settings and no checkpoint
-    /// store.
-    pub(crate) fn new(projector: P, store: R) -> Self {
-        Self {
-            projector,
-            store,
-            checkpoint_store: None,
-            poll_mode: PollMode::Batch,
-            poll_config: PollConfig::default(),
-            event_retry_config: EventRetryConfig::default(),
-            _event: std::marker::PhantomData,
-        }
-    }
+    use crate::projection_pipeline::{
+        ProjectionEffect, ProjectionEffectResult, ProjectionPipeline, ProjectionStep,
+    };
 
-    /// Adds a checkpoint store, so the run resumes after the stored position
-    /// and saves a position after each event.
-    pub(crate) fn with_checkpoint_store<C: CheckpointStore>(
-        self,
-        checkpoint_store: C,
-    ) -> ProjectionRunner<P::Event, R, P, C> {
-        ProjectionRunner {
-            projector: self.projector,
-            store: self.store,
-            checkpoint_store: Some(checkpoint_store),
-            poll_mode: self.poll_mode,
-            poll_config: self.poll_config,
-            event_retry_config: self.event_retry_config,
-            _event: std::marker::PhantomData,
-        }
-    }
-}
-
-impl<E, R, P, C> ProjectionRunner<E, R, P, C>
-where
-    E: Event + Clone,
-    R: EventReader,
-    P: Projector<Event = E>,
-    P::Context: Default,
-    C: CheckpointStore,
-{
-    /// Sets whether the run ends after one page or keeps polling.
-    pub(crate) fn with_poll_mode(mut self, mode: PollMode) -> Self {
-        self.poll_mode = mode;
-        self
-    }
-
-    /// Sets the polling delays and the tolerance for failed reads.
-    pub(crate) fn with_poll_config(mut self, config: PollConfig) -> Self {
-        self.poll_config = config;
-        self
-    }
-
-    /// Sets how an event is retried after the projector answers `Retry`.
-    pub(crate) fn with_event_retry_config(mut self, config: EventRetryConfig) -> Self {
-        self.event_retry_config = config;
-        self
-    }
-
-    /// Runs the projection until the pipeline finishes.
-    ///
-    /// The pipeline yields effects (load or save a checkpoint, read a page,
-    /// sleep) and this loop performs them. [`run_projection`] documents the
-    /// behavior and the errors.
-    pub(crate) async fn run(self) -> Result<(), ProjectionError>
-    where
-        P::Error: std::fmt::Debug,
-        R::Error: std::fmt::Display,
-    {
-        use crate::projection_pipeline::{
-            ProjectionEffect, ProjectionEffectResult, ProjectionPipeline, ProjectionStep,
-        };
-
-        let has_checkpoint_store = self.checkpoint_store.is_some();
-        let mut pipeline = ProjectionPipeline::new(
-            self.projector,
-            has_checkpoint_store,
-            self.poll_mode,
-            self.poll_config,
-            self.event_retry_config,
-        );
-        let mut step = pipeline.step();
-
-        loop {
-            match step {
-                ProjectionStep::Done(result) => return result,
-                ProjectionStep::Yield(ProjectionEffect::LoadCheckpoint { name }) => {
-                    let result = match &self.checkpoint_store {
-                        Some(cs) => cs.load(&name).await.map_err(|e| e.to_string()),
-                        None => Ok(None),
-                    };
-                    step = pipeline.resume(ProjectionEffectResult::CheckpointLoaded(result));
-                }
-                ProjectionStep::Yield(ProjectionEffect::ReadEvents { filter, page }) => {
-                    let result = self
-                        .store
-                        .read_events(filter, page)
-                        .await
-                        .map_err(|e| e.to_string());
-                    step = pipeline.resume(ProjectionEffectResult::EventsRead(result));
-                }
-                ProjectionStep::Yield(ProjectionEffect::SaveCheckpoint { name, position }) => {
-                    let result = match &self.checkpoint_store {
-                        Some(cs) => cs.save(&name, position).await.map_err(|e| e.to_string()),
-                        None => Ok(()),
-                    };
-                    step = pipeline.resume(ProjectionEffectResult::CheckpointSaved(result));
-                }
-                ProjectionStep::Yield(ProjectionEffect::Sleep { duration }) => {
-                    tokio::time::sleep(duration).await;
-                    step = pipeline.resume(ProjectionEffectResult::Slept);
-                }
+    let mut pipeline = ProjectionPipeline::new(
+        projector,
+        config.to_poll_mode(),
+        config.to_poll_config(),
+        config.to_event_retry_config(),
+    );
+    let mut step = pipeline.step();
+    loop {
+        let result = match step {
+            ProjectionStep::Done(result) => return result,
+            ProjectionStep::Yield(ProjectionEffect::LoadCheckpoint { name }) => {
+                let checkpoint = if config.from_beginning {
+                    Ok(None)
+                } else {
+                    backend.load(&name).await.map_err(|e| e.to_string())
+                };
+                ProjectionEffectResult::CheckpointLoaded(checkpoint)
             }
-        }
+            ProjectionStep::Yield(ProjectionEffect::ReadEvents { filter, page }) => {
+                ProjectionEffectResult::EventsRead(
+                    backend
+                        .read_event_results(filter, page)
+                        .await
+                        .map_err(|e| e.to_string()),
+                )
+            }
+            ProjectionStep::Yield(ProjectionEffect::SaveCheckpoint { name, position }) => {
+                let saved = match backend
+                    .save_checkpoint_on_session(guard, &name, position)
+                    .await
+                {
+                    Some(result) => result.map_err(|e| e.to_string()),
+                    None => backend
+                        .save(&name, position)
+                        .await
+                        .map_err(|e| e.to_string()),
+                };
+                ProjectionEffectResult::CheckpointSaved(saved)
+            }
+            ProjectionStep::Yield(ProjectionEffect::YieldToScheduler) => {
+                tokio::task::yield_now().await;
+                ProjectionEffectResult::Resumed
+            }
+            ProjectionStep::Yield(ProjectionEffect::Sleep { duration }) => {
+                tokio::time::sleep(duration).await;
+                ProjectionEffectResult::Resumed
+            }
+        };
+        // Resuming can synchronously apply the next event (including retries).
+        backend
+            .check_leadership(guard)
+            .await
+            .map_err(|e| ProjectionError::LeadershipLost(Box::new(e)))?;
+        step = pipeline.resume(result);
     }
 }
 
 /// Why a call to [`run_projection`] ended in failure.
 ///
-/// Both variants carry a message for a person to read. Neither carries a
-/// structured cause, so a caller that must tell causes apart has only the
-/// variant and the message text.
+/// When upgrading from 3.1.0, replace `LeadershipError` matches with
+/// [`LeadershipBusy`](Self::LeadershipBusy) for standby retries. Report
+/// coordination failures and lost leadership separately.
 #[derive(thiserror::Error, Debug)]
 pub enum ProjectionError {
     /// The run stopped after leadership was acquired.
     ///
-    /// The message identifies which of four causes applied:
+    /// The message identifies the cause:
     ///
     /// - `projector apply failed`: the projector answered
     ///   [`FailureStrategy::Fatal`](eventcore_types::FailureStrategy::Fatal)
@@ -272,29 +181,31 @@ pub enum ProjectionError {
     ///   failed more times in a row than
     ///   [`ProjectionConfig::max_consecutive_poll_failures`] allows.
     ///
-    /// In the first two cases the projector's own error and the event's
-    /// position are not included and nothing is logged
-    /// ([#59](https://github.com/jwilger/eventcore/issues/59)), so log them
-    /// in [`Projector::on_error`]. The checkpoint is still before the failed
-    /// event, so a restart without a fix fails at the same event. The last
-    /// two are usually an unreachable store, and running again later is
-    /// reasonable.
+    /// - `cannot decode`: the projector did not opt to skip a selected row.
+    ///   The message identifies the projector, stream, event type and position.
+    /// - `failed to save checkpoint`: retries were exhausted for a position
+    ///   after applying or explicitly skipping the event.
+    ///
+    /// Both `apply` failures include the projector name, position and `Debug`
+    /// error in the message and error log. Keep secrets out of that rendering.
+    /// A restart resumes after the last stored checkpoint.
     #[error("projection failed: {0}")]
     Failed(String),
 
-    /// Leadership for the projector's name was not acquired, so nothing was
-    /// read or applied.
-    ///
-    /// Usually another runner with the same name holds the lock, which is
-    /// the expected result for a standby instance: exit and let a supervisor
-    /// restart the process, or sleep and call [`run_projection`] again. A
-    /// lock request that failed for another reason, such as a database
-    /// error, is reported as this variant too, with only the message to tell
-    /// them apart
-    /// ([#94](https://github.com/jwilger/eventcore/issues/94)). Do not treat
-    /// it as proof that a leader exists.
+    /// Another runner held the lock. No events were read or applied.
+    #[error("another runner leads projector '{projector}'")]
+    LeadershipBusy {
+        /// The name requested by the standby.
+        projector: String,
+    },
+
+    /// The lock request failed before reading or applying any events.
     #[error("failed to acquire leadership: {0}")]
-    LeadershipError(String),
+    CoordinationFailed(#[source] Box<dyn std::error::Error + Send + Sync>),
+
+    /// Leadership could no longer be confirmed. An event may be replayed.
+    #[error("lost projection leadership: {0}")]
+    LeadershipLost(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 /// Settings for one call to [`run_projection`]: the mode, the polling delays,
@@ -305,9 +216,10 @@ pub enum ProjectionError {
 ///
 /// | Setting | Default |
 /// | --- | --- |
-/// | Mode | Batch: one page, then return |
+/// | Mode | Batch: read until an empty page |
+/// | Starting position | Resume the named checkpoint unless [`from_beginning`](Self::from_beginning) is set |
 /// | [`poll_interval`](Self::poll_interval) | 100 ms |
-/// | [`empty_poll_backoff`](Self::empty_poll_backoff) | 50 ms |
+/// | [`empty_poll_backoff`](Self::empty_poll_backoff) | 1 s |
 /// | [`poll_failure_backoff`](Self::poll_failure_backoff) | 100 ms |
 /// | [`max_consecutive_poll_failures`](Self::max_consecutive_poll_failures) | 5 |
 /// | [`event_retry_max_attempts`](Self::event_retry_max_attempts) | 3 |
@@ -318,23 +230,18 @@ pub enum ProjectionError {
 /// The page size of 1,000 events and the selection of events by type name
 /// are fixed and cannot be configured.
 ///
-/// Three setters take value types that this crate does not re-export
-/// ([#64](https://github.com/jwilger/eventcore/issues/64)), so calling them
-/// needs a direct dependency on `eventcore-types`.
-///
 /// # Examples
 ///
 /// ```
 /// use std::num::NonZeroU32;
 /// use std::time::Duration;
 ///
-/// use eventcore::ProjectionConfig;
-/// use eventcore_types::{MaxConsecutiveFailures, MaxRetryAttempts};
+/// use eventcore::{MaxConsecutiveFailures, MaxRetryAttempts, ProjectionConfig};
 ///
-/// // One page of at most 1,000 events, then return.
+/// // Drain all available pages, then return.
 /// let batch = ProjectionConfig::default();
 ///
-/// // Follow the store: poll every 250 ms whether or not events arrived,
+/// // Follow the store: wait 250 ms after each less-than-full page,
 /// // tolerate ten failed reads in a row, and retry a failing event twice.
 /// let follow = ProjectionConfig::default()
 ///     .continuous()
@@ -349,6 +256,7 @@ pub enum ProjectionError {
 #[derive(Debug, Clone)]
 pub struct ProjectionConfig {
     continuous: bool,
+    from_beginning: bool,
     poll_interval: Duration,
     empty_poll_backoff: Duration,
     poll_failure_backoff: Duration,
@@ -365,6 +273,7 @@ impl Default for ProjectionConfig {
         let retry_defaults = EventRetryConfig::default();
         Self {
             continuous: false,
+            from_beginning: false,
             poll_interval: poll_defaults.poll_interval,
             empty_poll_backoff: poll_defaults.empty_poll_backoff,
             poll_failure_backoff: poll_defaults.poll_failure_backoff,
@@ -381,41 +290,50 @@ impl ProjectionConfig {
     /// Selects continuous mode, in which [`run_projection`] keeps polling for
     /// new events and returns only when an error ends the run.
     ///
-    /// The default is batch mode, which reads one page of at most 1,000
-    /// events, applies it and returns `Ok`, whether or not more events remain
-    /// ([#56](https://github.com/jwilger/eventcore/issues/56)). There is no
-    /// setter that selects batch mode again.
+    /// The default is batch mode, which reads pages of up to 1,000 events
+    /// until a page is empty. There is no setter that selects batch mode again.
     pub fn continuous(mut self) -> Self {
         self.continuous = true;
         self
     }
 
-    /// Sets how long a continuous run sleeps after a page that contained
-    /// events. The default is 100 ms.
+    /// Replays from the first selected event instead of loading the saved
+    /// checkpoint. Works in batch and continuous mode. Each call with this
+    /// configuration starts over, under the same leadership lock.
     ///
-    /// The sleep happens even when the page was full, so a continuous run
-    /// applies at most 1,000 events per interval plus the time `apply`
-    /// takes. Lower it, to zero if need be, when rebuilding a large read
-    /// model. Batch mode does not use it.
+    /// Stop other writers and clear or replace the read model first. Use this
+    /// on every restart if the model is in memory but its checkpoint is durable.
+    /// Suppress or deduplicate external effects during replay.
+    ///
+    /// This does not delete the checkpoint. Each successful apply or explicit
+    /// skip saves progress as usual, replacing any old position. If nothing is
+    /// saved (including on an empty read), the old checkpoint remains. Do not
+    /// resume normally until the stored position matches the rebuilt model.
+    pub fn from_beginning(mut self) -> Self {
+        self.from_beginning = true;
+        self
+    }
+
+    /// Sets the delay after a continuous run reads 1 to 999 events. The
+    /// default is 100 ms. A full page prompts another read immediately.
+    /// Batch mode does not use this delay.
     pub fn poll_interval(mut self, interval: Duration) -> Self {
         self.poll_interval = interval;
         self
     }
 
     /// Sets how long a continuous run sleeps after a page that contained no
-    /// events. The default is 50 ms.
+    /// events. The default is 1 second (50 ms in 3.1.0).
     ///
-    /// This delay is used in place of [`poll_interval`](Self::poll_interval)
-    /// and is not added to it, so with the defaults an idle projector polls
-    /// twice as often as a busy one
-    /// ([#96](https://github.com/jwilger/eventcore/issues/96)). Set both
-    /// values deliberately. Batch mode does not use it.
+    /// This delay replaces [`poll_interval`](Self::poll_interval) for that
+    /// poll. Zero requests no delay and can overload an idle store. Batch
+    /// mode does not use it.
     pub fn empty_poll_backoff(mut self, backoff: Duration) -> Self {
         self.empty_poll_backoff = backoff;
         self
     }
 
-    /// Sets how long a run sleeps after a failed read before it reads again.
+    /// Sets the wait before retrying a page read or checkpoint save.
     /// The default is 100 ms.
     ///
     /// The delay is the same for every failure in a row; it does not grow.
@@ -425,12 +343,11 @@ impl ProjectionConfig {
         self
     }
 
-    /// Sets how many failed reads in a row a run tolerates. The default is 5.
+    /// Sets the retry limit for a page read or checkpoint save. The default is 5.
     ///
-    /// The run ends with [`ProjectionError::Failed`] on the failed read that
-    /// follows this many consecutive failures: with 5, on the sixth. A
-    /// successful read resets the count. The value is at least 1, so a run
-    /// always survives one failed read.
+    /// The run ends with [`ProjectionError::Failed`] on the next consecutive
+    /// failure: with 5, on the sixth. Each operation gets its own budget.
+    /// Retrying a save does not call `apply` again.
     ///
     /// The argument type is
     /// [`eventcore_types::MaxConsecutiveFailures`].
@@ -455,11 +372,12 @@ impl ProjectionConfig {
     /// Sets the delay before the first retry of a failed event. The default
     /// is 100 ms.
     ///
-    /// The delay before retry *n*, counting from 1, is this value multiplied
-    /// by the [backoff multiplier](Self::event_retry_backoff_multiplier)
+    /// The delay before retry *n*, counting from 1, is this value in whole
+    /// milliseconds multiplied by the
+    /// [backoff multiplier](Self::event_retry_backoff_multiplier)
     /// raised to *n* − 1, truncated to whole milliseconds and limited by
-    /// [`event_retry_max_delay`](Self::event_retry_max_delay). There is no
-    /// jitter.
+    /// [`event_retry_max_delay`](Self::event_retry_max_delay). A zero base
+    /// stays zero even at the maximum retry count. There is no jitter.
     pub fn event_retry_delay(mut self, delay: Duration) -> Self {
         self.event_retry_delay = delay;
         self
@@ -469,10 +387,8 @@ impl ProjectionConfig {
     /// retry of the same event. The default is 2.0, which with the other
     /// defaults gives delays of 100, 200 and 400 ms.
     ///
-    /// The argument type, [`eventcore_types::BackoffMultiplier`], accepts
-    /// 1.0 or more, and 1.0 keeps the delay constant. It also accepts NaN
-    /// ([#116](https://github.com/jwilger/eventcore/issues/116)), which
-    /// removes the wait from every retry after the first.
+    /// [`eventcore_types::BackoffMultiplier`] accepts only finite values of
+    /// 1.0 or more. A multiplier of 1.0 keeps the delay constant.
     pub fn event_retry_backoff_multiplier(mut self, multiplier: BackoffMultiplier) -> Self {
         self.event_retry_backoff_multiplier = multiplier;
         self
@@ -512,15 +428,19 @@ impl ProjectionConfig {
     }
 }
 
-/// Feeds stored events to a projector, in position order, resuming from the
-/// projector's checkpoint.
+/// Feeds stored events to a projector in position order. By default the run
+/// resumes from the projector's checkpoint.
 ///
 /// A projector builds a read model from events that commands have recorded.
-/// `run_projection` is the polling runner that works with every backend. It
-/// takes the projector by value and borrows a backend that can read events
+/// **Deprecated on PostgreSQL only.** This runner can permanently miss events
+/// there. Use `eventcore::postgres::projections::run_transactional_projection`
+/// and [replay into an empty read model](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres-transactional-projections.md#move-from-run_projection).
+/// A PostgreSQL UUID checkpoint cannot be converted safely.
+///
+/// This polling runner takes the projector by value and borrows a backend that can read events
 /// across streams ([`EventReader`]), store checkpoints ([`CheckpointStore`])
 /// and grant leadership
-/// ([`ProjectorCoordinator`](eventcore_types::ProjectorCoordinator)). The
+/// ([`ProjectorCoordinator`]). The
 /// in-memory, SQLite and PostgreSQL stores each provide all three, so the
 /// store itself is the backend. The filesystem backend splits them across
 /// three types, which an application wraps in one struct that forwards to
@@ -531,87 +451,86 @@ impl ProjectionConfig {
 /// # One run
 ///
 /// 1. **Acquire leadership.** The backend is asked for the lock named by
-///    [`Projector::name`]. If it is not granted, the function returns
-///    [`ProjectionError::LeadershipError`] at once; it does not wait. The
-///    lock is held until the function returns or its future is dropped, so
-///    at most one runner per name applies events at a time. How far the lock
-///    reaches (one store value, one machine, or every process on a database)
-///    depends on the backend.
-/// 2. **Load the checkpoint** stored under the projector's name. With no
-///    checkpoint the run starts before the first event. The projector's
+///    [`Projector::name`]. The runner does not wait for another leader to
+///    finish. The lock's scope depends on the backend. The runner checks
+///    leadership after every read, checkpoint operation and sleep. PostgreSQL
+///    uses the lock session for these checks and checkpoint writes. A lost
+///    session cannot write progress through another connection, but the check
+///    cannot fence application code or undo effects already in flight.
+/// 2. **Choose the starting position.** Load the named checkpoint unless
+///    [`ProjectionConfig::from_beginning`] was set. With no checkpoint or
+///    on explicit replay the run starts before the first event. The projector's
 ///    `Context` is created with `Default::default()` here and the same value
 ///    is passed to every `apply` call of the run.
-/// 3. **Read a page** of at most 1,000 events that come after the
-///    checkpoint.
+/// 3. **Read a page** of at most 1,000 selected events from that point.
 /// 4. **Apply the page.** Each event is passed to [`Projector::apply`] with
 ///    its position, one at a time and in increasing position. After each
 ///    successful `apply` the event's position is saved as the new
 ///    checkpoint.
-/// 5. **Finish or poll again**, depending on the mode.
+/// 5. **Finish or poll again**, depending on the mode. After acquiring
+///    leadership the runner awaits [`release`](eventcore_types::ProjectorCoordinator::release) before
+///    returning success or failure. A release error is logged as a warning
+///    and does not change the outcome.
 ///
 /// # Batch and continuous mode
 ///
-/// In batch mode, which is the default, the function returns `Ok(())` after
-/// one page. It does not process all available events: a run applies at most
-/// 1,000, and `Ok` does not say whether more remain
-/// ([#56](https://github.com/jwilger/eventcore/issues/56)). To catch up with
-/// batch runs, call it repeatedly until a run applies nothing, counting in
-/// the projector.
+/// During catch-up, both modes yield to the executor between pages without
+/// waiting for a timer. In batch mode, the default, the runner reads again
+/// after each nonempty page. It returns `Ok(())` on the first empty page.
+/// This is not a snapshot: events appended during the run may be included,
+/// and sustained writes can keep the run busy indefinitely.
 ///
 /// In continuous mode, selected with [`ProjectionConfig::continuous`], step 5
-/// sleeps and returns to step 3. The sleep is
-/// [`poll_interval`](ProjectionConfig::poll_interval) after a page that
-/// contained events and
+/// returns to step 3 immediately after a full page. The runner sleeps for
+/// [`poll_interval`](ProjectionConfig::poll_interval) after a short,
+/// nonempty page and
 /// [`empty_poll_backoff`](ProjectionConfig::empty_poll_backoff) after an
 /// empty one. A continuous run never returns `Ok`. It ends only with an
 /// error, and it has no shutdown signal: to stop one, drop or abort its
-/// future, which releases leadership. An event whose `apply` had returned
+/// future, which drops the guard. A remote store may need time to notice
+/// the disconnect and release leadership. An event whose `apply` had returned
 /// when the future was dropped may be applied again by the next run.
 ///
 /// # Which events are delivered
 ///
-/// The projector receives every stored event whose type name equals
-/// `<P::Event as Event>::event_type_name()`, from every stream. Streams play
-/// no part in the selection, so a projector that cares about some streams
-/// ignores the other events in `apply`. Changing what `event_type_name`
-/// returns cuts the projector off from events stored under the old name
-/// ([#73](https://github.com/jwilger/eventcore/issues/73)).
+/// The projector receives events from every stream under the current and
+/// [previous routing names](eventcore_types::Event::PREVIOUS_EVENT_TYPE_NAMES)
+/// of `P::Event`. Ignore unwanted streams in `apply`. Keep `event_type_name`
+/// stable. If it already changed, declare the old names and rebuild affected
+/// models from the beginning: existing checkpoints do not rewind.
 ///
-/// Each selected event is decoded from its stored JSON into `P::Event`. An
-/// event that fails to decode is left out of the page with no error and no
-/// log line, and the checkpoint moves past it when a later event is applied
-/// ([#66](https://github.com/jwilger/eventcore/issues/66)). If a whole page
-/// of 1,000 selected events fails to decode, the page is empty, the
-/// checkpoint cannot advance, and the projector reads the same page forever
-/// while the run reports nothing
-/// ([#57](https://github.com/jwilger/eventcore/issues/57)).
+/// The shipped stores report a selected row that cannot decode into
+/// `P::Event` to [`Projector::on_decode_error`]. By default the run fails
+/// before advancing past it. Only return [`DecodeFailureStrategy::Skip`](eventcore_types::DecodeFailureStrategy::Skip)
+/// if the model is correct without that event. The runner warns and saves
+/// its position, so even an entire page of skips makes progress.
 ///
-/// The meaning of position order is set by the backend. On PostgreSQL, a
-/// transaction that commits late can leave its events behind the checkpoint,
-/// where this runner never reads them
-/// ([#67](https://github.com/jwilger/eventcore/issues/67)); the
-/// transactional runner in `eventcore::postgres::projections` reads in commit
-/// order and does not have that problem.
+/// PostgreSQL orders by writer-generated UUID, not commit order. Overlapping
+/// appends to disjoint streams can put a new event behind the checkpoint.
+/// With clock skew, even sequential appends to one stream can do this.
+/// This runner never reads the missed event
+/// ([#67](https://github.com/jwilger/eventcore/issues/67)). It warns once at
+/// startup with `PostgresEventStore`; it does not detect individual omissions.
 ///
 /// # Checkpoints and at-least-once delivery
 ///
 /// The checkpoint is saved after every event, as a separate operation from
-/// `apply`. The two are not atomic, so delivery is at least once: an event is
+/// `apply`. With a reader that meets the [`EventReader`] ordering contract
+/// (not the legacy PostgreSQL reader), delivery is at least once: an event is
 /// passed to `apply` until `apply` succeeds for it, and it can be applied
 /// again when the process stops between `apply` and the save. Write `apply`
 /// so that applying an event twice leaves the read model as it was after the
 /// first time.
 ///
-/// A failed checkpoint save is logged as a warning and the run carries on,
-/// returning `Ok` in batch mode
-/// ([#60](https://github.com/jwilger/eventcore/issues/60)). The events
-/// applied since the last successful save are applied again by the next run.
+/// If saving fails after an apply or skip, the runner retries only the save
+/// at that position, using the same delay and retry limit as for page reads.
+/// It never processes a later event until the save succeeds. Exhaustion
+/// ends the run; the next run may see the same event again.
 ///
-/// The checkpoint and the read model must share a lifetime. A projector
-/// whose read model was lost but whose checkpoint survived resumes after the
-/// checkpoint and never sees the earlier events. No API resets a checkpoint
-/// ([#74](https://github.com/jwilger/eventcore/issues/74)); to rebuild a
-/// read model, run a projector with a new name against an empty one.
+/// If the read model was lost but its checkpoint survived, use
+/// [`ProjectionConfig::from_beginning`] to rebuild an empty model under the
+/// same name. For a side-by-side rebuild, use a fresh name and a separate
+/// model. Neither approach resets the model or undoes external effects.
 ///
 /// # When `apply` fails
 ///
@@ -621,8 +540,9 @@ impl ProjectionConfig {
 /// decides what happens:
 ///
 /// - `Fatal`, the default, ends the run with [`ProjectionError::Failed`].
-///   The checkpoint stays before the event, so every later run meets it
-///   again first.
+///   Ordinary resume encounters the event again. If replay fails before its
+///   first save, the old checkpoint may still be ahead of the event; restart
+///   that rebuild with [`ProjectionConfig::from_beginning`].
 /// - `Skip` logs a warning, saves the event's position as the checkpoint and
 ///   moves on. The event is never applied.
 /// - `Retry` sleeps and calls `apply` again with the same event. The delays
@@ -636,11 +556,10 @@ impl ProjectionConfig {
 ///
 /// # Errors
 ///
-/// Returns [`ProjectionError::LeadershipError`] when leadership was not
-/// acquired. Nothing was read or applied. The cause is usually another
-/// runner with the same name, but any failure of the lock request is
-/// reported the same way
-/// ([#94](https://github.com/jwilger/eventcore/issues/94)).
+/// Returns [`ProjectionError::LeadershipBusy`] for confirmed contention or
+/// [`ProjectionError::CoordinationFailed`] for any other acquisition error.
+/// Neither reads nor applies events. [`ProjectionError::LeadershipLost`]
+/// stops an active run as soon as a leadership check fails.
 ///
 /// Returns [`ProjectionError::Failed`] when:
 ///
@@ -650,13 +569,12 @@ impl ProjectionConfig {
 ///   allows (each failed read is logged as a warning and retried after
 ///   [`poll_failure_backoff`](ProjectionConfig::poll_failure_backoff), in
 ///   both modes);
+/// - saving the checkpoint exceeded the same retry limit;
+/// - the projector did not opt to skip an undecodable row;
 /// - the projector answered `Fatal` for a failed event;
 /// - the projector answered `Retry` after the last permitted retry.
 ///
-/// [`ProjectionError::Failed`] lists the message for each cause. For the
-/// last two it is a fixed text, and the projector's own error is neither
-/// returned nor logged
-/// ([#59](https://github.com/jwilger/eventcore/issues/59)).
+/// [`ProjectionError::Failed`] describes the diagnostics for each cause.
 ///
 /// # Examples
 ///
@@ -750,7 +668,7 @@ impl ProjectionConfig {
 ///     titles: Arc::clone(&titles),
 /// };
 ///
-/// // Batch mode applies one page and returns.
+/// // Batch mode drains all available pages.
 /// run_projection(catalog, &store, ProjectionConfig::default()).await?;
 /// assert_eq!(*titles.lock().expect("catalog lock"), ["Dune", "Emma"]);
 ///
@@ -779,21 +697,28 @@ where
     P::Event: Event + Clone,
     P::Context: Default,
     P::Error: std::fmt::Debug,
-    B: EventReader + CheckpointStore + eventcore_types::ProjectorCoordinator,
+    B: EventReader + CheckpointStore + ProjectorCoordinator,
     <B as EventReader>::Error: std::fmt::Display,
 {
-    // Acquire leadership for this projector
-    let _guard = backend
+    if let Some(warning) = B::PROJECTION_DEPRECATION {
+        tracing::warn!(projector = projector.name(), "{warning}");
+    }
+
+    let mut guard = backend
         .try_acquire(projector.name())
         .await
-        .map_err(|e| ProjectionError::LeadershipError(e.to_string()))?;
-
-    // Build and run the projection using the internal ProjectionRunner
-    let runner = ProjectionRunner::new(projector, backend)
-        .with_checkpoint_store(backend)
-        .with_poll_mode(config.to_poll_mode())
-        .with_poll_config(config.to_poll_config())
-        .with_event_retry_config(config.to_event_retry_config());
-
-    runner.run().await
+        .map_err(|error| {
+            if B::is_contention(&error) {
+                ProjectionError::LeadershipBusy {
+                    projector: projector.name().to_owned(),
+                }
+            } else {
+                ProjectionError::CoordinationFailed(Box::new(error))
+            }
+        })?;
+    let outcome = run_as_leader(projector, backend, &mut guard, config).await;
+    if let Err(error) = backend.release(guard).await {
+        tracing::warn!(error = %error, "failed to release projection leadership");
+    }
+    outcome
 }

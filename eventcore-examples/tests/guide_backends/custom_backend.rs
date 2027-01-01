@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use eventcore::{ProjectionConfig, RetryPolicy, execute, run_projection};
 use eventcore_types::{
-    CheckpointStore, CommandStateSnapshot, CommandStateSnapshotId, Event, EventFilter, EventPage,
-    EventReader, EventStore, EventStoreError, EventStream, EventStreamSlice, ProjectorCoordinator,
-    StreamId, StreamPosition, StreamVersion, StreamWrites,
+    CheckpointStore, CommandStateSnapshot, CommandStateSnapshotId, Event, EventDecodeError,
+    EventFilter, EventPage, EventRead, EventReader, EventStore, EventStoreError, EventStream,
+    EventStreamSlice, ProjectorCoordinator, StreamId, StreamPosition, StreamVersion, StreamWrites,
 };
 use tokio::sync::Barrier;
 use tokio::task::JoinSet;
@@ -151,9 +151,20 @@ impl EventReader for LedgerStore {
         filter: EventFilter,
         page: EventPage,
     ) -> Result<Vec<(E, StreamPosition)>, Self::Error> {
-        let wanted_type = filter.event_type().unwrap_or_else(|| E::event_type_name());
-        let events = self
-            .lock()
+        self.read_event_results(filter, page)
+            .await?
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .map_err(Into::into)
+    }
+
+    async fn read_event_results<E: Event>(
+        &self,
+        filter: EventFilter,
+        page: EventPage,
+    ) -> Result<Vec<EventRead<E>>, Self::Error> {
+        let names = filter.event_type_names::<E>();
+        self.lock()
             .log
             .iter()
             .enumerate()
@@ -169,14 +180,17 @@ impl EventReader for LedgerStore {
                     .stream_pattern()
                     .is_none_or(|pattern| pattern.matches(&stored.stream_id))
             })
-            .filter(|(_, stored)| stored.event_type == wanted_type)
+            .filter(|(_, stored)| names.contains(&stored.event_type))
             .take(page.limit().into_inner())
-            .filter_map(|(position, stored)| {
-                let event = serde_json::from_str(&stored.json).ok()?;
-                Some((event, position))
+            .map(|(position, stored)| {
+                EventDecodeError::at_position(
+                    position,
+                    &stored.stream_id,
+                    stored.event_type,
+                    serde_json::from_str(&stored.json),
+                )
             })
-            .collect();
-        Ok(events)
+            .collect()
     }
 }
 // ANCHOR_END: event_reader
@@ -217,6 +231,10 @@ impl ProjectorCoordinator for LedgerStore {
     type Error = LeadershipTaken;
     type Guard = Leadership;
 
+    fn is_contention(_: &LeadershipTaken) -> bool {
+        true // This coordinator can only fail because another runner leads.
+    }
+
     async fn try_acquire(&self, subscription_name: &str) -> Result<Self::Guard, Self::Error> {
         if !self.lock().leaders.insert(subscription_name.to_string()) {
             return Err(LeadershipTaken(subscription_name.to_string()));
@@ -233,11 +251,21 @@ impl ProjectorCoordinator for LedgerStore {
 mod contract {
     use eventcore_testing::contract::backend_contract_tests;
 
+    use super::LedgerStore;
+
     backend_contract_tests! {
         suite = ledger_store,
-        make_store = crate::custom_backend::LedgerStore::default,
-        make_checkpoint_store = crate::custom_backend::LedgerStore::default,
-        make_coordinator = crate::custom_backend::LedgerStore::default,
+        make_store = LedgerStore::default,
+        make_checkpoint_store = LedgerStore::default,
+        make_coordinator = LedgerStore::default,
+        snapshots = persistent,
+    }
+
+    #[tokio::test]
+    async fn positioned_decode_failure() {
+        eventcore_testing::contract::test_positioned_decode_failure(LedgerStore::default)
+            .await
+            .expect("positioned decode failure");
     }
 }
 // ANCHOR_END: contract_suite

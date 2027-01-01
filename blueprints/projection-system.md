@@ -16,7 +16,7 @@ Builds read models by consuming the global event stream. Projections are poll-ba
 
 ## Overview
 
-The projection system implements the "Q" side of CQRS. Projectors consume events from the global stream, apply them to read models, and checkpoint their progress. A coordination layer ensures only one instance of each projector runs at a time in distributed deployments.
+The projection system implements the "Q" side of CQRS. Projectors consume events from the global stream, apply them to read models, and checkpoint their progress. A coordinator grants one leader per projector name within its lock scope. Session loss can overlap an in-flight callback with a successor; external effects must tolerate replay.
 
 ## Architecture
 
@@ -26,20 +26,22 @@ The projection system implements the "Q" side of CQRS. Projectors consume events
 run_projection(projector, &backend, config)
   │
   ├── try_acquire(projector.name()) → leadership guard
-  ├── load checkpoint → Option<StreamPosition>
+  ├── load checkpoint → Option<StreamPosition> (skip load on explicit replay)
   │
   └── Poll loop:
-      ├── read_events(filter, page_after_checkpoint)
-      ├── For each (event, position):
+      ├── read_event_results(filter, page_after_checkpoint)
+      ├── For each selected row in order:
+      │   ├── Decode error: on_decode_error → stop or explicitly skip and save
       │   ├── projector.apply(event, position, context)
       │   ├── On success: save checkpoint
       │   ├── On error: projector.on_error(FailureContext)
       │   │   ├── Fatal → stop, return error
       │   │   ├── Skip → log, save checkpoint, continue
       │   │   └── Retry → backoff, retry event
-      │   └── Continue
-      ├── If Batch mode: exit after one poll
-      └── If Continuous mode: sleep (poll_interval or empty_poll_backoff)
+      │   └── Failed save: retry only the save; stop on exhaustion
+      ├── If Batch mode: repeat immediately until an empty page
+      └── If Continuous mode: immediately read again after a full page;
+          otherwise wait poll_interval (short page) or empty_poll_backoff (empty page)
 ```
 
 ### Key Traits
@@ -49,6 +51,7 @@ run_projection(projector, &backend, config)
 - `apply(event, position, context)` — Process single event
 - `name()` — Unique identifier for checkpointing and coordination
 - `on_error(FailureContext)` — Decide failure strategy (Fatal/Skip/Retry)
+- `on_decode_error(&EventDecodeError)` — Stop by default or explicitly skip a selected row
 
 **CheckpointStore** — Progress tracking:
 
@@ -58,19 +61,20 @@ run_projection(projector, &backend, config)
 **ProjectorCoordinator** — Leader election:
 
 - `try_acquire(subscription_name)` → Guard or error
-- Non-blocking (ADR-028): returns immediately, caller decides what to do on failure
-- Guard released on drop
+- Non-blocking (ADR-028): `is_contention` distinguishes `LeadershipBusy` from `CoordinationFailed`. Only contention is normal for a standby.
+- `check_leadership` after each read, checkpoint operation or sleep; stop with `LeadershipLost` on failure. PostgreSQL checks and `save_checkpoint_on_session` use the session that owns the lock. Only `None` from this hook selects ordinary checkpoint storage, never a failed session write.
+- `release(guard).await` before returning success or error; a release failure warns without replacing the result. Guard drop is the cancellation fallback and can take time to reach a remote server.
 
 ### Subscription Filtering (EventFilter)
 
 `EventReader::read_events(filter, page)` selects which events a projection sees.
 `EventFilter` narrows the global stream by stream identity and event type:
 
-- `EventFilter::all()` — every event
+- `EventFilter::all()` — all streams, matching the current and previous names of the event type being read
 - `EventFilter::prefix(StreamPrefix)` — literal "starts with" match on the stream id
-- `EventFilter::pattern(StreamPattern)` — POSIX glob match on the whole stream id
-  (`*`, `?`, `[...]`; `*` matches across `/`) — see ADR-0047
-- `.with_event_type(name)` — narrow either of the above to a single event type
+- `EventFilter::pattern(StreamPattern)` — `glob` crate match on the whole stream id
+  (`*`, `?`, `[...]`, `[!...]`, recursive `**`; `*` matches across `/`) — see ADR-0047
+- `.with_event_type(name)` — override the default names with exactly one stored name
 
 Stream identity is selected by **either** a prefix **or** a glob pattern (mutually
 exclusive). `StreamPrefix` rejects glob metacharacters and `StreamPattern` requires
@@ -80,8 +84,8 @@ valid glob syntax, so the literal-vs-pattern boundary is enforced at constructio
 All three predicates are pushed down to the backend and applied **before** the
 pagination `LIMIT`, so non-matching events never consume batch slots and matches are
 never skipped across page boundaries. Backends push down as follows: PostgreSQL uses
-`LIKE`/`~` (glob translated to an anchored, injection-safe POSIX regex), SQLite uses
-`LIKE`/native `GLOB`, and the in-memory and file stores filter in-process via
+`starts_with`/`~` (glob translated to an anchored, injection-safe POSIX regex), SQLite uses
+`instr(stream_id, ?) = 1`/a connection-local Rust glob function, and the in-memory and file stores filter in-process via
 `StreamPattern::matches`. See `store-backends.md` for backend detail.
 
 ### Configuration
@@ -89,10 +93,11 @@ never skipped across page boundaries. Backends push down as follows: PostgreSQL 
 **ProjectionConfig** (public builder):
 
 - `continuous()` — Switch to continuous polling mode (default: batch)
-- `poll_interval(Duration)` — Delay between polls when events were found
-- `empty_poll_backoff(Duration)` — Delay when no events found (longer to reduce load)
-- `poll_failure_backoff(Duration)` — Delay after poll failure
-- `max_consecutive_poll_failures(MaxConsecutiveFailures)` — Infrastructure failure threshold
+- `from_beginning()` — Replay into an empty model under normal leadership, bypassing the saved position but not deleting it. Each guarded save replaces the prior position. Repeat on every restart with a fresh model and durable checkpoints.
+- `poll_interval(Duration)` — Delay after a nonempty page of fewer than 1,000 events (100 ms)
+- `empty_poll_backoff(Duration)` — Wait after an empty page instead of the poll interval (1 second)
+- `poll_failure_backoff(Duration)` — Delay before retrying a read or save
+- `max_consecutive_poll_failures(MaxConsecutiveFailures)` — Retry limit per page read or checkpoint save
 - `event_retry_max_attempts(MaxRetryAttempts)` — Per-event retry limit
 - `event_retry_delay(Duration)` — Initial backoff delay
 - `event_retry_backoff_multiplier(BackoffMultiplier)` — Exponential growth factor (≥ 1.0)
@@ -122,10 +127,7 @@ Internal types (`PollConfig`, `EventRetryConfig`, `PollMode`) are not exposed;
 
 ```rust
 use std::time::Duration;
-use eventcore::{ProjectionConfig, run_projection};
-// MaxRetryAttempts is not re-exported from the eventcore facade; import it
-// from eventcore-types (add eventcore-types as a dependency).
-use eventcore_types::MaxRetryAttempts;
+use eventcore::{MaxRetryAttempts, ProjectionConfig, run_projection};
 
 // Batch mode with defaults
 run_projection(my_projector, &backend, ProjectionConfig::default()).await?;
@@ -143,10 +145,9 @@ run_projection(my_projector, &backend, config).await?;
 Handles leadership acquisition automatically. Both batch and continuous
 modes are supported.
 
-**Internal implementation**: `ProjectionRunner` is a crate-internal struct
-used by `run_projection()`. It is not part of the public API.
-`PollConfig`, `PollMode`, `EventRetryConfig`, and `NoCheckpointStore` are
-also internal types.
+**Internal implementation**: `run_as_leader` dispatches `ProjectionPipeline`
+effects with the acquired guard. `PollConfig`, `PollMode` and
+`EventRetryConfig` are internal types.
 
 ## Related Systems
 

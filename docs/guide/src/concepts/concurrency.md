@@ -35,9 +35,9 @@ and in your metrics.
 
 ## What conflicts and what does not
 
-Two commands conflict when one of them commits an event to a stream that the
-other has read and not yet appended against. The stream does not have to be
-one the second command writes to. Reading it is enough, as
+An append conflicts if any stream the command read has changed since that
+read. This holds even for an empty append. The stream does not have to be
+one the command writes to. Reading it is enough, as
 [the `PlaceHold` example](streams.md#the-consistency-boundary) shows.
 
 The following do not conflict:
@@ -60,11 +60,11 @@ this stream to be at version 12". If a decision must depend on what the user
 saw, send what they saw as a field of the command and compare it with the
 state in `handle`.
 
-On SQLite one kind of lost race is not reported as a conflict. When two
-processes, or two store values in one process, write to the same file, the
-writer that loses SQLite's own lock race receives a store failure, which
-`execute` does not retry, a known defect ([#88]).
-[Errors](errors.md#eventstoreerror) gives the workaround.
+On [SQLite](../how-to/sqlite.md#how-writers-share-a-file), an append with
+events takes the database write lock before checking versions. A second
+connection that gets the lock after the first commits sees the new versions.
+A stale expectation triggers the usual retry. If the lock wait itself times
+out, the result is `StoreFailure`, which `execute` does not retry.
 
 With the default policy a contended command may run `handle` five times and
 discard all but the last result, so your code has to be safe to run again;
@@ -78,27 +78,31 @@ controls how many times `execute` tries again after a version conflict and how
 long it waits between attempts. `RetryPolicy::new()` and
 `RetryPolicy::default()` are the same policy: up to 4 retries after the first
 attempt, which is at most 5 attempts, with exponential backoff from a 10 ms
-base and no metrics hook.
+base and no metrics hook. The policy also limits each attempt to
+[1,024 distinct streams](streams.md#discovering-streams-at-run-time) by
+default, even when retries are disabled.
 
-Only version conflicts are retried. A refusal from `handle` and any other
-store failure end execution on the attempt where they occur.
+Only a version conflict at append triggers a retry. The same policy applies
+when `handle` returns no events and when `execute` checks an error from
+`handle` after reading more than one distinct stream. In both cases the
+append is empty. A conflict discards the decision; any other store failure
+ends execution. A single-stream refusal needs no append and returns at once.
 
-`BackoffStrategy::Exponential { base_ms }` doubles the delay each time: it
-waits `base_ms` before the first retry, twice that before the second, and so
-on. The default policy therefore waits about 10, 20, 40 and 80 milliseconds.
-Each delay is multiplied by a random factor between 0.8 and 1.2. This jitter
-keeps a crowd of commands that conflicted together from retrying in step and
-conflicting again.
+`BackoffStrategy::Exponential { base_ms }` starts at `base_ms` and doubles
+that base for each further retry. EventCore multiplies each delay by a
+random factor between 0.8 and 1.2 to keep commands that conflicted together
+from retrying in step. With the defaults, the four waits are about 10, 20,
+40 and 80 milliseconds.
 
-The exponential delay has no upper limit, a known defect ([#70]). With a
-10 ms base the tenth retry waits about 5 seconds and the twentieth about 87
-minutes, during which the call to `execute` does not return.
-Until a cap exists, keep `max_retries` small when you use exponential backoff,
-or use fixed backoff where you need many retries.
+`RetryPolicy::max_delay(DelayMilliseconds)` caps each exponential wait
+**after** this jitter. With the default cap of 5,000 ms, a 4,500 ms delay
+multiplied by 1.2 results in a 5,000 ms wait, not 5,400 ms. A cap of zero
+removes the wait without disabling retries. The cap is not a deadline for
+the command.
 
 `BackoffStrategy::Fixed { delay_ms }` waits exactly `delay_ms` every time,
-with no jitter. It suits tests and cases where you want a predictable bound:
-the worst-case added latency is `max_retries × delay_ms`.
+with no jitter and no `max_delay` cap. It suits tests and cases where you
+want a predictable bound: the total wait is at most `max_retries × delay_ms`.
 
 `max_retries(0)` disables retrying. The first version conflict is returned to
 the caller as a `ConcurrencyError`, which is the right choice when the caller
@@ -119,10 +123,10 @@ be made (starting at 1), and the delay about to be slept.
 The hook runs on the executing task, so it should record and return. It is not
 called for the first attempt or when retries are exhausted, and it is not told
 which stream conflicted. EventCore also emits a `tracing` warning for each
-retry and an error when retries run out, though that error event has fields
-and no message ([#93]). [Observe execution](../how-to/observability.md) covers
-both. Commands that use snapshots report less, a known defect ([#63]) that
-[Snapshots](snapshots.md#what-the-snapshot-path-does-not-report) describes.
+retry and `command failed after exhausting retries` at ERROR when retries
+run out. Both events and the hook list the streams read in order, including
+discovered streams, whether or not the command uses snapshots.
+[Observe execution](../how-to/observability.md) lists the fields.
 
 ### When retries run out
 
@@ -138,8 +142,6 @@ versions involved; the PostgreSQL and SQLite backends log those as `tracing`
 warnings when they detect the conflict. Nothing was written, and
 [Errors](errors.md#concurrencyerror) covers what a caller can do next. A
 steady rate of this error means some stream is in too many boundaries at once.
-On PostgreSQL it can also be a database error that is not a conflict at all, a
-known defect ([#105]) described in the same section.
 
 ## Stream design decides contention
 
@@ -161,12 +163,12 @@ one copy sees little traffic.
 
 A stream that many commands read and none of them write follows the same
 arithmetic. Reading it costs almost nothing while it is rarely written. Every
-write to it conflicts with every command that is in flight with the stream in
-its boundary, so a shared stream that is written often becomes a point of
-contention for the whole system. A `settings` stream that every command reads
-for the loan period is cheap if settings change twice a year and expensive if
-something appends to it every second. A value of that kind can also be passed
-in as a command field, which takes the stream out of the boundary altogether.
+write to it invalidates the expected version of every command that has read
+it but not yet appended, so a shared stream that is written often becomes a
+point of contention for the whole system. A `settings` stream that every
+command reads for the loan period is cheap if settings change twice a year
+and expensive if something appends to it every second. You can also pass the
+value as a command field, taking the stream out of the boundary altogether.
 
 Fairness is not guaranteed. Under sustained contention on one stream, a given
 command can lose every race and exhaust its retries while others succeed.
@@ -231,14 +233,10 @@ involved.
 
 **Timeouts or cancellation.** `execute` runs until it succeeds or fails. You
 may wrap it in a timeout, but dropping the future during the append leaves the
-outcome unknown to the caller: the events may or may not have been stored. An
-[idempotent](#idempotency) command makes the retry safe.
+outcome unknown to the caller. On SQLite a write submitted to the blocking
+pool can still commit after the timeout. An [idempotent](#idempotency)
+command makes the retry safe.
 
-**An order among concurrent commands.** When two commands race, whichever
-append reaches the store first wins. There is no queue and no priority.
-
-[#63]: https://github.com/jwilger/eventcore/issues/63
-[#70]: https://github.com/jwilger/eventcore/issues/70
-[#88]: https://github.com/jwilger/eventcore/issues/88
-[#105]: https://github.com/jwilger/eventcore/issues/105
-[#93]: https://github.com/jwilger/eventcore/issues/93
+**An order among concurrent commands.** When two commands race to advance
+the same version, the first to commit wins. EventCore does not guarantee
+that this is the first caller.

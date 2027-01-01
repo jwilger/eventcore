@@ -1,8 +1,7 @@
 // ANCHOR: imports
 //! Chapter 8: a durable store.
 
-use eventcore::{ProjectionConfig, StreamId, run_projection};
-use eventcore_types::EventStore;
+use eventcore::{EventStore, ProjectionConfig, StreamId, run_projection};
 
 use crate::errors::{LibraryError, refusal};
 use crate::events::LibraryEvent;

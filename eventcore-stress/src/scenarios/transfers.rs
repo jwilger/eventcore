@@ -1,29 +1,28 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use eventcore::{RetryPolicy, StreamId, execute};
+use eventcore::StreamId;
 use eventcore_types::EventStore;
-use rand::RngExt;
+use rand::seq::IndexedRandom;
 
+use super::{execute_counting_retries, read_for_check};
 use crate::config::{BackendChoice, StressConfig};
 use crate::domain::{TransferEvent, TransferMoney, new_stream_id, test_amount};
-use crate::metrics::{MetricsReport, RetryCounter};
-use crate::runner::{OperationResult, run_stress_with_correctness};
+use crate::metrics::MetricsReport;
+use crate::runner::run_stress_with_correctness;
 
 /// Runs the transfers scenario: each task moves one cent between two
 /// different accounts picked at random from a pool of `num_accounts`, writing
 /// to both streams in one command.
 ///
-/// Each command may retry up to 20 times. Afterwards every account's stream
-/// is read back, and the scenario passes if credits and debits sum to zero,
-/// which fails if one half of a transfer was stored without the other.
-///
-/// `num_accounts` must be at least 2, and nothing checks it. With 1 the tasks
-/// loop forever looking for a second account, and with 0 they panic and the
-/// scenario reports a pass over zero operations
-/// ([#126](https://github.com/jwilger/eventcore/issues/126)).
-pub async fn run(config: &StressConfig, num_accounts: u32) -> MetricsReport {
-    match config.backend {
+/// Each command may retry up to 20 times. The report counts every retry once,
+/// even if the command ultimately fails. Across all account streams, the
+/// credit and debit counts must each match the number of successful transfers,
+/// and the amounts must sum to a net balance of zero.
+pub async fn run(
+    config: &StressConfig,
+    num_accounts: u32,
+) -> Result<MetricsReport, Box<dyn std::error::Error>> {
+    Ok(match config.backend {
         BackendChoice::Memory => {
             let store = Arc::new(eventcore_memory::InMemoryEventStore::new());
             run_inner(config, store, num_accounts).await
@@ -37,133 +36,89 @@ pub async fn run(config: &StressConfig, num_accounts: u32) -> MetricsReport {
             run_inner(config, store, num_accounts).await
         }
         BackendChoice::Postgres => {
-            let conn = crate::backends::postgres_connection_string();
-            let store = Arc::new(
-                eventcore_postgres::PostgresEventStore::new(conn)
-                    .await
-                    .expect("failed to connect to PostgreSQL"),
-            );
-            store.migrate().await;
-            run_inner(config, store, num_accounts).await
+            let config = config.clone();
+            crate::backends::run_postgres(
+                sqlx::postgres::PgPoolOptions::new(),
+                move |store| async move { run_inner(&config, store, num_accounts).await },
+            )
+            .await?
         }
-    }
+    })
 }
 
 async fn run_inner<S>(config: &StressConfig, store: Arc<S>, num_accounts: u32) -> MetricsReport
 where
     S: EventStore + Sync + Send + 'static,
 {
-    // Create N account stream IDs
-    let accounts: Arc<Vec<StreamId>> =
-        Arc::new((0..num_accounts).map(|_| new_stream_id()).collect());
-
-    let retry_counter = RetryCounter::new();
-    let total_successes = Arc::new(AtomicU64::new(0));
-
+    let accounts: Arc<[StreamId]> = (0..num_accounts).map(|_| new_stream_id()).collect();
     let store_ref = Arc::clone(&store);
     let accounts_ref = Arc::clone(&accounts);
-    let counter_ref = retry_counter.clone();
-    let success_ref = Arc::clone(&total_successes);
 
     run_stress_with_correctness(
         config,
         "Transfers (multi-stream)",
         move |_task_idx| {
             let store = Arc::clone(&store_ref);
-            let accounts = Arc::clone(&accounts_ref);
-            let counter = counter_ref.clone();
-            let successes = Arc::clone(&success_ref);
-            async move {
-                let (from_idx, to_idx) = {
-                    let mut rng = rand::rng();
-                    let n = accounts.len();
-                    let from_idx = rng.random_range(0..n);
-                    let mut to_idx = rng.random_range(0..n);
-                    while to_idx == from_idx {
-                        to_idx = rng.random_range(0..n);
-                    }
-                    (from_idx, to_idx)
-                };
-
-                let cmd = TransferMoney {
-                    from: accounts[from_idx].clone(),
-                    to: accounts[to_idx].clone(),
-                    amount: test_amount(1),
-                };
-                let policy = RetryPolicy::new()
-                    .max_retries(20)
-                    .with_metrics_hook(counter.clone());
-                let retries_before = counter.count();
-                let result = execute(store.as_ref(), cmd, policy).await;
-                let retries_after = counter.count();
-                let op_retries = retries_after.saturating_sub(retries_before);
-
-                match result {
-                    Ok(_) => {
-                        successes.fetch_add(1, Ordering::Relaxed);
-                        OperationResult {
-                            success: true,
-                            retries: op_retries,
-                        }
-                    }
-                    Err(_) => OperationResult {
-                        success: false,
-                        retries: op_retries,
-                    },
-                }
-            }
+            let [from, to] = accounts_ref
+                .sample_array(&mut rand::rng())
+                .expect("at least two accounts");
+            let cmd = TransferMoney {
+                from,
+                to,
+                amount: test_amount(1),
+            };
+            async move { execute_counting_retries(store.as_ref(), cmd).await }
         },
-        {
-            let store = Arc::clone(&store);
-            let accounts = Arc::clone(&accounts);
-            move |_| async move {
-                // Correctness: conservation of money.
-                // Every successful transfer debits 1 from one account and credits 1 to
-                // another, so the sum across all accounts should be 0.
-                let mut total_balance: i64 = 0;
-                for account_id in accounts.iter() {
-                    let stream = store.read_stream::<TransferEvent>(account_id.clone()).await;
-                    match stream {
-                        Ok(stream) => match eventcore::collect_events(stream).await {
-                            Ok(events) => {
-                                for event in events {
-                                    match event {
-                                        TransferEvent::Credited { amount, .. } => {
-                                            let amt: u16 = amount.into();
-                                            total_balance += amt as i64;
-                                        }
-                                        TransferEvent::Debited { amount, .. } => {
-                                            let amt: u16 = amount.into();
-                                            total_balance -= amt as i64;
-                                        }
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!(
-                                    "Failed to read stream {} for correctness: {e}",
-                                    account_id
-                                );
-                                return false;
-                            }
-                        },
-                        Err(e) => {
-                            eprintln!("Failed to read stream {} for correctness: {e}", account_id);
-                            return false;
-                        }
-                    }
-                }
-
-                if total_balance != 0 {
-                    eprintln!(
-                        "CORRECTNESS FAILURE: money not conserved, net balance = {total_balance}"
-                    );
-                    false
-                } else {
-                    true
-                }
-            }
+        move |successes| async move {
+            check_transfers(store.as_ref(), &accounts, successes, &config.backend).await
         },
     )
     .await
 }
+
+async fn check_transfers(
+    store: &impl EventStore,
+    accounts: &[StreamId],
+    successes: u64,
+    backend: &BackendChoice,
+) -> bool {
+    let mut credits = 0u64;
+    let mut debits = 0u64;
+    let mut total_balance = 0i64;
+    for account_id in accounts {
+        let events = match read_for_check::<TransferEvent>(store, account_id.clone()).await {
+            Ok(events) => events,
+            Err(e) => {
+                let detail = crate::backends::error_detail(backend, e);
+                eprintln!("Failed to read stream {account_id} for correctness: {detail}");
+                return false;
+            }
+        };
+        for event in events {
+            match event {
+                TransferEvent::Credited { amount, .. } => {
+                    credits += 1;
+                    let cents: u16 = amount.into();
+                    total_balance += i64::from(cents);
+                }
+                TransferEvent::Debited { amount, .. } => {
+                    debits += 1;
+                    let cents: u16 = amount.into();
+                    total_balance -= i64::from(cents);
+                }
+            }
+        }
+    }
+
+    if credits != successes || debits != successes || total_balance != 0 {
+        eprintln!(
+            "CORRECTNESS FAILURE: {successes} successful transfers, {credits} credits, {debits} debits, net balance = {total_balance}"
+        );
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+#[path = "transfers.test.rs"]
+mod tests;

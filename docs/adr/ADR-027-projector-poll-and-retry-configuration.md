@@ -76,10 +76,10 @@ EventCore's projection runner accepts per-projector configuration for two distin
 
 Configuration for the polling loop itself:
 
-- **poll_interval**: Duration between successful polls that returned events (default: 100ms)
-- **empty_poll_backoff**: Duration to wait when poll returns no events (default: 1 second)
-- **poll_failure_backoff**: Backoff strategy when `read_events_after()` fails (default: exponential, 100ms base, 30s max)
-- **max_consecutive_poll_failures**: After this many failures, projector gives up and exits (default: 10, or "infinite" for never give up)
+- **poll_interval**: Wait after a nonempty short page (default: 100 ms). A full page signals possible backlog, so the continuous runner immediately reads again.
+- **empty_poll_backoff**: Entire wait after an empty page, not added to the poll interval (default: 1 second; corrected from 50 ms in 3.1.0 to avoid polling faster when idle).
+- **poll_failure_backoff**: Fixed wait before retrying a failed page read or checkpoint save (default: 100 ms).
+- **max_consecutive_poll_failures**: Retries allowed for a page read or checkpoint save (default: five retries after the initial attempt).
 
 These parameters control how the projector interacts with the event store when there are no events to process or when infrastructure is degraded.
 
@@ -129,9 +129,9 @@ Combining them into one struct suggests they're related when they're not. A chan
 
 Consider a system with three projectors:
 
-1. **UserNotificationProjector**: Needs sub-second latency for email triggers. poll_interval=50ms.
+1. **UserNotificationProjector**: Needs sub-second latency for email triggers. poll_interval=50ms, empty_poll_backoff=50ms.
 
-2. **AnalyticsSummaryProjector**: Batches updates every minute. poll_interval=60s.
+2. **AnalyticsSummaryProjector**: Checks for updates every minute when caught up. poll_interval=60s, empty_poll_backoff=60s.
 
 3. **AuditLogProjector**: Must never lose events. max_retry_attempts=10, retry_delay=1s.
 
@@ -141,7 +141,7 @@ Global configuration cannot serve all three. Per-projector configuration lets ea
 
 A projector that cannot reach the event store indefinitely is not useful. At some point, it should exit and let the orchestration layer (Kubernetes, systemd) restart it. The restart might get a different database connection, hit a different replica, or benefit from infrastructure recovery.
 
-"Infinite" mode is available for projectors in environments without orchestration, but the default assumes orchestration exists.
+The original proposal suggested exponential poll backoff and an unlimited retry option. The shipped runner instead uses a fixed delay and a finite retry limit. Applications without an orchestrator can restart the runner explicitly.
 
 **Why No Heartbeat Configuration:**
 

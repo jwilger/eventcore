@@ -190,7 +190,8 @@ than adding variants to the exhaustive 2.0.1 `ProjectionError` or
 
 - **Retry**: Roll back the failed attempt, wait according to validated bounded
   policy, begin a fresh transaction, recheck durable progress, and reapply.
-  Exhaustion is reported as a terminal error.
+  Failed applications and rejected application commits share one retry budget.
+  Exhaustion is terminal; the default of zero retries is explicit in the error.
 - **Skip**: Roll back the failed attempt. Only an explicit application decision
   permits a fresh transaction to record the skip and advance progress. Partial
   failed effects are never committed.
@@ -200,8 +201,14 @@ than adding variants to the exhaustive 2.0.1 `ProjectionError` or
 - **Progress failure**: Roll back and stop. Never retain a locally advanced
   cursor.
 - **Leadership loss**: Stop; the lost session cannot perform further writes.
-- **Commit acknowledgement loss**: Return a typed indeterminate outcome. A
-  commit error does not prove rollback. Recovery reacquires leadership and
+- **Commit rejection**: A statement error from PostgreSQL that confirms rollback
+  (for example a deferred constraint violation) invokes `on_commit_error` for
+  an application commit. By default it delegates to `on_error` for SQLx errors
+  and returns `Fatal` for other projector error types. Rejected skip and reset
+  commits fail directly. No after-commit hook runs on rejection.
+- **Commit acknowledgement loss**: Return a typed indeterminate outcome.
+  Transport failures, fatal session errors and unknown-completion responses
+  do not prove rollback. Recovery reacquires leadership and
   checks durable progress before deciding whether delivery is pending.
 - **After-commit failure**: Report that the projection position is committed and
   the hook failed. Never reapply the event because an in-process hook failed.
@@ -219,7 +226,9 @@ finite even while producers continue writing.
 
 Continuous mode drains pages without sleeping while work remains. Once caught
 up, it waits using a validated positive polling interval or cancellation signal;
-it does not busy-loop. Database notifications may later be added only as wakeup
+it does not busy-loop. Cancellation interrupts poll and retry delays and is
+checked between events and pages. Finish in-flight SQL and after-commit work;
+report only committed effects and skips. Database notifications may later be added only as wakeup
 hints, with periodic polling retained as the correctness mechanism.
 
 ### Reset and replay
@@ -228,8 +237,12 @@ Basic reset uses the same named advisory lock as normal execution. If an active
 runner holds leadership, reset returns `Busy`; it does not steal leadership.
 
 After acquiring leadership, the runner invokes an application reset callback
-and clears the named progress record in one read-model transaction. Failure
-preserves both the old read model and its progress. A replay convenience retains
+and clears the named progress record in one read-model transaction. A rejected
+reset preserves both the old read model and its progress. If the acknowledgement
+is lost, inspect durable state before repeating the reset. Continuous reset
+and replay checks cancellation before beginning the reset. Cancellation once
+the reset starts may leave an empty or partly rebuilt model; resume from
+committed progress. A replay convenience retains
 leadership across reset and catch-up so another compliant runner cannot observe
 reset progress and race the requested replay.
 

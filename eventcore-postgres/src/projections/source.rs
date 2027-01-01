@@ -15,7 +15,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use super::migration::run_component_migration;
-use crate::PostgresConfig;
+use crate::{PostgresConfig, glob_to_anchored_regex};
 
 const DELIVERY_SOURCE_COMPONENT: &str = "delivery-source";
 const DELIVERY_SOURCE_VERSION: i64 = 1;
@@ -141,12 +141,9 @@ impl PostgresProjectionSource {
     /// every event already stored, and installs a trigger on
     /// `eventcore_events` that assigns positions to new events. It is recorded
     /// in `eventcore_projection_schema_versions`, apart from the SQLx ledger,
-    /// and changes nothing when already applied. The connecting role must be
-    /// allowed to create tables even then, because the ledger table is created
-    /// with `CREATE TABLE IF NOT EXISTS` before the check
-    /// ([#143](https://github.com/jwilger/eventcore/issues/143)); calling it on every
-    /// start is safe only under such a role. The event store's own migrations
-    /// must have run first.
+    /// and changes nothing when already applied. Install as the owner after
+    /// migrating the event store. On a current schema only `USAGE` on the
+    /// schema and `SELECT` on the projection ledger are needed.
     ///
     /// Three consequences deserve planning:
     ///
@@ -159,13 +156,13 @@ impl PostgresProjectionSource {
     ///   `(stream_id, stream_version, event_id)` order, because their commit
     ///   order was not recorded. They are delivered stream by stream, not
     ///   interleaved as they happened.
-    /// - Afterwards every append locks the single frontier row from its insert
+    /// - Afterwards every nonempty append locks the frontier row from its first insert
     ///   until its commit. Appends to unrelated streams, which otherwise commit
     ///   in parallel, wait for each other at that point. The trigger runs as
     ///   the appending role, which therefore needs `SELECT, INSERT` on
     ///   `eventcore_projection_delivery` and `SELECT, UPDATE` on
-    ///   `eventcore_projection_delivery_frontier`; without them every append
-    ///   fails.
+    ///   `eventcore_projection_delivery_frontier`; without them every event
+    ///   insert fails. Empty appends do not fire the trigger.
     ///
     /// # Errors
     ///
@@ -219,9 +216,9 @@ impl ProjectionSource for PostgresProjectionSource {
     ///
     /// An event is selected when its type name is one of the selection's event
     /// types and its stream passes the selection's filter. A prefix is compared
-    /// literally and case-sensitively, unlike the `LIKE` match of
-    /// [`EventReader::read_events`](eventcore_types::EventReader::read_events)
-    /// ([#104](https://github.com/jwilger/eventcore/issues/104)); a pattern is translated to an anchored regular
+    /// literally and case-sensitively, as in
+    /// [`EventReader::read_events`](eventcore_types::EventReader::read_events);
+    /// a pattern is translated to an anchored regular
     /// expression. The limit counts selected events, so an empty result means
     /// no selected event remains in the range. Payload and metadata are
     /// returned as the stored JSON text, undecoded.
@@ -269,8 +266,8 @@ impl ProjectionSource for PostgresProjectionSource {
             }
             ProjectionStreamFilter::Pattern(pattern) => {
                 let _ = query
-                    .push(" AND events.stream_id ~ ")
-                    .push_bind(glob_to_anchored_regex(pattern.as_ref()));
+                    .push(" AND events.stream_id COLLATE \"C\" ~ ")
+                    .push_bind(glob_to_anchored_regex(pattern));
             }
         }
 
@@ -392,57 +389,4 @@ fn i64_from_position(value: DeliveryPosition) -> Result<i64, PostgresProjectionS
             detail: error.to_string(),
         }
     })
-}
-
-fn glob_to_anchored_regex(glob: &str) -> String {
-    let mut regex = String::with_capacity(glob.len() + 2);
-    regex.push('^');
-
-    let mut chars = glob.chars().peekable();
-    while let Some(character) = chars.next() {
-        match character {
-            '*' => regex.push_str(".*"),
-            '?' => regex.push('.'),
-            '[' => {
-                let mut class = String::new();
-                let mut closed = false;
-                let negated = matches!(chars.peek(), Some('!'));
-                if negated {
-                    let _ = chars.next();
-                    class.push('^');
-                }
-                for class_character in chars.by_ref() {
-                    if class_character == ']' {
-                        closed = true;
-                        break;
-                    }
-                    class.push(class_character);
-                }
-                if closed {
-                    regex.push('[');
-                    for (index, class_character) in class.chars().enumerate() {
-                        if !negated && index == 0 && class_character == '^' {
-                            regex.push_str("\\^");
-                        } else if class_character == '\\' {
-                            regex.push_str("\\\\");
-                        } else {
-                            regex.push(class_character);
-                        }
-                    }
-                    regex.push(']');
-                } else {
-                    regex.push_str("\\[");
-                    regex.push_str(&class);
-                }
-            }
-            '\\' | '^' | '$' | '.' | '+' | '(' | ')' | '|' | '{' | '}' => {
-                regex.push('\\');
-                regex.push(character);
-            }
-            other => regex.push(other),
-        }
-    }
-
-    regex.push('$');
-    regex
 }
