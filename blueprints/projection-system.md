@@ -62,7 +62,7 @@ run_projection(projector, &backend, config)
 
 - `try_acquire(subscription_name)` → Guard or error
 - Non-blocking (ADR-028): `is_contention` distinguishes `LeadershipBusy` from `CoordinationFailed`. Only contention is normal for a standby.
-- `check_leadership` after each read, checkpoint operation or sleep; stop with `LeadershipLost` on failure. PostgreSQL checks and `save_checkpoint_as_leader` use the session that owns the lock.
+- `check_leadership` after each read, checkpoint operation or sleep; stop with `LeadershipLost` on failure. PostgreSQL checks and `save_checkpoint_on_session` use the session that owns the lock. Only `None` from this hook selects ordinary checkpoint storage, never a failed session write.
 - `release(guard).await` before returning success or error; a release failure warns without replacing the result. Guard drop is the cancellation fallback and can take time to reach a remote server.
 
 ### Subscription Filtering (EventFilter)

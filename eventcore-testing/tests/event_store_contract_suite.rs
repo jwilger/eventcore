@@ -84,11 +84,18 @@ async fn original_conflict_helper_still_runs_the_sequential_check() {
     // When callers use the old or the new name,
     let original = eventcore_testing::test_concurrent_version_conflicts(factory).await;
     let renamed = eventcore_testing::test_stale_expected_version_is_rejected(factory).await;
-    // Then both report the same failure of the initial, uncontested write.
-    assert_eq!(
-        original.expect_err("initial append").to_string(),
-        renamed.expect_err("initial append").to_string(),
-    );
+    // Then both report the first uncontested write, each on its own unique stream.
+    for outcome in [original, renamed] {
+        let message = outcome.expect_err("initial append").to_string();
+        assert!(message.starts_with(concat!(
+            "[stale_expected_version_is_rejected] append_events operation returned unexpected error: ",
+            "version conflict on stream contract::stale_expected_version_is_rejected::shared::",
+        )), "{message}");
+        assert!(
+            message.ends_with(": expected version 0, found 1"),
+            "{message}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -243,6 +250,26 @@ impl EventStore for FaultyReads {
         }
         Ok(result)
     }
+}
+
+#[tokio::test]
+async fn wrapped_tail_reads_reach_the_backends_specialized_reader() {
+    use eventcore_testing::{ChaosConfig, ChaosEventStoreExt, DeterministicConflictStore};
+
+    // Given a backend whose full reader works but whose tail reader loses a row,
+    let factory = || {
+        let store = FaultyReads(InMemoryEventStore::new(), ReadFault::EmptySuffix);
+        std::sync::Arc::new(DeterministicConflictStore::new(
+            store.with_chaos(ChaosConfig::default()),
+            0,
+        ))
+    };
+    // When the contract reads the suffix through all three wrappers,
+    let failure = test_read_stream_decodes_stored_json(factory)
+        .await
+        .expect_err("a full read followed by skip would hide the backend fault");
+    // Then no wrapper silently substituted its default read-and-skip implementation.
+    assert!(failure.to_string().contains("expected 1 compatible events"));
 }
 
 #[tokio::test]

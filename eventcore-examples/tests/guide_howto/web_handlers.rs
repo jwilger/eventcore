@@ -291,7 +291,7 @@ async fn retry_exhaustion_becomes_service_unavailable() {
 
 #[tokio::test]
 async fn a_store_failure_becomes_service_unavailable() {
-    // Given: a store whose every operation fails
+    // Given: a store that fails every command-side operation
     let app = App::new(
         InMemoryEventStore::new().with_chaos(ChaosConfig::default().with_failure_probability(1.0)),
     );

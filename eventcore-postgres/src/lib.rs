@@ -896,7 +896,7 @@ async fn save_checkpoint<'c>(
     executor: impl Executor<'c, Database = Postgres>,
     name: &str,
     position: StreamPosition,
-) -> Result<(), PostgresCheckpointError> {
+) -> Result<(), sqlx::Error> {
     let _ = query(
         "INSERT INTO eventcore_subscription_versions (subscription_name, last_position, updated_at)
          VALUES ($1, $2, NOW())
@@ -905,8 +905,7 @@ async fn save_checkpoint<'c>(
     .bind(name)
     .bind(position.into_inner())
     .execute(executor)
-    .await
-    .map_err(PostgresCheckpointError::DatabaseError)?;
+    .await?;
     Ok(())
 }
 
@@ -951,7 +950,9 @@ impl CheckpointStore for PostgresEventStore {
     /// Returns [`PostgresCheckpointError::DatabaseError`] if the statement
     /// fails.
     async fn save(&self, name: &str, position: StreamPosition) -> Result<(), Self::Error> {
-        save_checkpoint(&self.pool, name, position).await
+        save_checkpoint(&self.pool, name, position)
+            .await
+            .map_err(PostgresCheckpointError::DatabaseError)
     }
 }
 
@@ -1365,7 +1366,9 @@ impl CheckpointStore for PostgresCheckpointStore {
     /// Returns [`PostgresCheckpointError::DatabaseError`] if the statement
     /// fails.
     async fn save(&self, name: &str, position: StreamPosition) -> Result<(), Self::Error> {
-        save_checkpoint(&self.pool, name, position).await
+        save_checkpoint(&self.pool, name, position)
+            .await
+            .map_err(PostgresCheckpointError::DatabaseError)
     }
 }
 
@@ -1638,6 +1641,20 @@ impl ProjectorCoordinator for PostgresProjectorCoordinator {
             .map_err(CoordinationError::DatabaseError)
     }
 
+    /// A standalone lock has no associated checkpoint store. Refuse the write
+    /// rather than authorize a fallback to a different, unfenced connection.
+    /// Use [`PostgresEventStore`] for the combined projection backend.
+    async fn save_checkpoint_on_session(
+        &self,
+        _guard: &mut Self::Guard,
+        _name: &str,
+        _position: StreamPosition,
+    ) -> Option<Result<(), Self::Error>> {
+        Some(Err(CoordinationError::DatabaseError(sqlx::Error::Protocol(
+            "standalone projector lock cannot authorize checkpoint writes; use PostgresEventStore".into(),
+        ))))
+    }
+
     /// Takes leadership for `subscription_name` if no session holds it.
     ///
     /// The call takes a connection from the pool, waiting up to the pool's
@@ -1686,25 +1703,29 @@ impl ProjectorCoordinator for PostgresEventStore {
     /// a successor may already own the lock. Rejects guards acquired for
     /// another name, from a standalone coordinator or from a different store.
     /// Clones of this store share the same identity.
-    async fn save_checkpoint_as_leader(
+    async fn save_checkpoint_on_session(
         &self,
         guard: &mut Self::Guard,
         name: &str,
         position: StreamPosition,
-    ) -> Result<(), PostgresCheckpointError> {
+    ) -> Option<Result<(), Self::Error>> {
         if guard.subscription_name != name
             || guard
                 .checkpoint_owner
                 .as_ref()
                 .is_none_or(|owner| !Arc::ptr_eq(owner, &self.checkpoint_owner))
         {
-            return Err(PostgresCheckpointError::DatabaseError(
+            return Some(Err(CoordinationError::DatabaseError(
                 sqlx::Error::Protocol(
                     "checkpoint store or name does not match projector lock".into(),
                 ),
-            ));
+            )));
         }
-        save_checkpoint(guard.session(), name, position).await
+        Some(
+            save_checkpoint(guard.session(), name, position)
+                .await
+                .map_err(CoordinationError::DatabaseError),
+        )
     }
 
     /// Takes leadership for `subscription_name` if no session holds it.

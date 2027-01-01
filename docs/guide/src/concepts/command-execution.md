@@ -44,7 +44,10 @@ grows. [Events](events.md#designing-event-types) discusses the choice.
 `execute(store, command, policy)` takes an event store (by value or by
 reference), the command by value, and a
 [`RetryPolicy`](https://docs.rs/eventcore/latest/eventcore/struct.RetryPolicy.html),
-and returns `Result<ExecutionResponse, CommandError>`.
+and returns `Result<ExecutionResponse, CommandError>`. After 3.1.0, an
+`Arc<T>` around a `Send + Sync` event store is itself an event store.
+Pass the handle directly to `execute`, or pass `Arc::clone(&store)` to
+keep using the same store after the call.
 
 ## The lifecycle of one attempt
 

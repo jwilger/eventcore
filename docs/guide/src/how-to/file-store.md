@@ -431,8 +431,8 @@ Forward `try_acquire`, `is_contention`, `check_leadership` and `release` to
 `FileProjectorCoordinator`. Without `is_contention`, a busy lock looks like
 `CoordinationFailed` rather than `LeadershipBusy`. Because the file coordinator
 is separate from the checkpoint store, the wrapper can use the default
-[`save_checkpoint_as_leader`](custom-backend.md#implement-projectorcoordinator),
-which calls the wrapper's `CheckpointStore::save`.
+[`save_checkpoint_on_session`](custom-backend.md#implement-projectorcoordinator).
+It returns `None`, so the runner calls the wrapper's `CheckpointStore::save`.
 
 `FileCheckpointStore::open` flushes each checkpoint before replacing the old
 file and flushes `checkpoints/` afterwards. A directory flush error means the

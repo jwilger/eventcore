@@ -33,12 +33,17 @@ and its timing variable:
 {{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:fast_policy}}
 ```
 
-Each wrapper below wraps a reference to a store. Run the command through the
-wrapper and inspect the store you kept. The tests read back what was written
-with `recorded`, a helper that runs a one-off projector under a name you
-choose and returns the events it received. Batch mode drains pages of up to
-1,000 events until it reads an empty page. Finish the writes before calling
-`recorded` if you want to assert an exact count: a batch is not a snapshot.
+Run the command through `DeterministicConflictStore` or `ChaosEventStore`
+and inspect the underlying store. **After 3.1.0**, both wrappers expose
+`inner() -> &S`, even when you moved the backend into the wrapper. Use
+`store.inner()` to seed history or check a snapshot without triggering the
+wrapper's faults.
+
+The tests read back what was written with `recorded`, a helper that runs a
+one-off projector under a name you choose and returns the events it received.
+Batch mode drains pages of up to 1,000 events until it reads an empty page.
+Finish the writes before calling `recorded` if you want to assert an exact
+count: a batch is not a snapshot.
 
 **After 3.1.0**, you can also use a fresh
 [`EventCollector::new`](../tutorial/07-testing.md#collect-events-with-eventcollector)
@@ -47,21 +52,42 @@ a failed run may have collected only part of the history. Reusing a name with
 `EventCollector::named` (also new after 3.1.0) resumes from that name's
 checkpoint instead.
 
+Both wrappers forward each projection trait the wrapped type implements,
+without injecting faults. When it implements all three, pass the wrapper
+itself by reference to `run_projection`:
+
+- `EventReader` preserves both page reads and per-row decode results, as
+  well as the backend's deprecation warning.
+- `CheckpointStore` loads and saves the same checkpoints as the backend.
+- `ProjectorCoordinator` forwards `try_acquire`, `is_contention`,
+  `check_leadership`, `save_checkpoint_on_session` and `release`.
+
+To test a failure in those steps,
+[wrap the relevant operation yourself](#test-decoding-and-checkpoint-writes-separately).
+
 ## Force a version conflict
 
 [`DeterministicConflictStore`](https://docs.rs/eventcore-testing/latest/eventcore_testing/deterministic/struct.DeterministicConflictStore.html)
-fails the next N appends with a version conflict and passes later ones
-through. That exercises the retry loop of `execute` without any concurrency:
+rejects the first *n* appends that register at least one stream, then passes
+later appends through. That exercises the retry loop of `execute` without
+any concurrency:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:forced_conflicts}}
 ```
 
 `attempts()` counts every attempt, so two conflicts give three. The wrapper
-counts appends across all commands and ignores streams, so build one per
-command, and the conflict it reports names a placeholder stream,
-`deterministic-conflict`. Set the count above the retry limit to test
-exhaustion:
+shares its conflict budget across commands, so build one per command under test.
+A validation-only append counts: it registers expected versions even though
+it writes no events. An empty `StreamWrites::new()` with no registrations
+uses up no conflicts.
+
+Both test stores report `VersionConflict` for the **first registered stream**,
+even if all the events go to another stream. `expected` is the version you
+registered. Only `actual` is invented: it is `expected + 1`, wrapping to
+zero at `usize::MAX`. Neither wrapper consults the backend to produce it.
+
+Set the count above the retry limit to test exhaustion:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:exhaustion}}
@@ -70,9 +96,9 @@ exhaustion:
 The number inside `ConcurrencyError` is the policy's retry limit. A test of
 the calling code, such as a handler that must answer 503, needs no more.
 
-An injected conflict changes nothing in the store. The retry reads the state
-it read before and makes the same decision, so these tests cannot show that a
-command decides correctly after another command changed its streams.
+An injected conflict leaves the streams unchanged. Without another writer,
+the retry sees the same history and makes the same decision. This tests the
+retry loop, not how the command responds to a change in its streams.
 
 ## Interleave a rival write
 
@@ -98,22 +124,28 @@ conflict when only the retry loop or the caller is under test, and
 [concurrent tasks](#race-real-commands) when you want to know that a rule
 holds under whatever interleavings a real runtime produces.
 
-`RacingStore` forwards all five `EventStore` methods. The two library
-wrappers implement only `read_stream` and `append_events`, so a command with
-[command-state snapshots](../concepts/snapshots.md) run through them silently
-loses its snapshots and replays its streams in full
-([#92](https://github.com/jwilger/eventcore/issues/92)).
+Like `RacingStore`, both library wrappers now forward all five `EventStore`
+methods unless they inject a fault. In a wrapper of your own, forward
+`read_stream_after`, `load_command_state_snapshot` and
+`save_command_state_snapshot` as well as `read_stream` and `append_events`.
+Otherwise the defaults can silently turn a test of
+[command-state snapshots](../concepts/snapshots.md#which-backends-store-snapshots)
+into a test of full replay.
 
 ## Inject store failures
 
 [`ChaosEventStore`](https://docs.rs/eventcore-testing/latest/eventcore_testing/chaos/struct.ChaosEventStore.html)
 fails operations at random, according to a
 [`ChaosConfig`](https://docs.rs/eventcore-testing/latest/eventcore_testing/chaos/struct.ChaosConfig.html).
-`with_failure_probability` applies to every stream read and append and
-produces `EventStoreError::StoreFailure`; `with_version_conflict_probability`
-applies to every append. Both probabilities default to zero.
-`ChaosConfig::deterministic()` uses a fixed seed, so the same calls see the
-same faults on every run.
+`with_failure_probability` can produce `EventStoreError::StoreFailure` on
+any of the five `EventStore` methods, including a tail read, a snapshot load
+or save, or an append with no registrations. `with_version_conflict_probability`
+applies only to [appends with registered streams](#force-a-version-conflict).
+If both faults are chosen, the conflict wins. Both probabilities default to zero.
+
+`ChaosConfig::deterministic()` fixes the seed, not the order in which
+concurrent calls arrive. To reproduce a failure, use the same build and
+make the calls in the same order.
 
 Both setters clamp values to 0.0 through 1.0, including infinities, and turn
 `NaN` into zero. That can silently disable the fault you meant to test. To
@@ -121,16 +153,17 @@ catch a bad calculation, check the result with `FailureProbability::try_new`
 or `VersionConflictProbability::try_new` first. Both reject nonfinite values
 and numbers outside the inclusive range.
 
-A probability of 1.0 gives a store that always fails:
+Set the failure probability to 1.0 to fail every command-store call:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:store_failure}}
 ```
 
-The first stream read fails before the real store runs, so the injected
+Here the first stream read fails before the real store runs, so the injected
 failure has `source: None`. Match `StoreFailure { operation: Operation::ReadStream, .. }`
-to check the step. To test that a backend preserved a cause, inspect
-`Error::source` separately: equality ignores the source.
+to check the step. A command with a snapshot ID would fail earlier, at
+`Operation::LoadCommandStateSnapshot`. To test that a backend preserved a
+cause, inspect `Error::source` separately: equality ignores the source.
 
 `execute` retries version conflicts and nothing else. A store failure ends
 the command whatever the retry policy says. Only retry a command yourself
@@ -250,8 +283,9 @@ stays at the first event and a restart fails at the same position. If you
 opt into `DecodeFailureStrategy::Skip`, assert that the last event is
 applied and a restart does not revisit the skipped row.
 
-For a checkpoint failure, wrap `ProjectorCoordinator::save_checkpoint_as_leader`
-to fail its first call and record each position it receives. Pass the guard
+For a checkpoint failure, wrap `ProjectorCoordinator::save_checkpoint_on_session`
+to return `Some(Err(error))` on its first call and record each position it
+receives. `None` would ask the runner to save normally. Pass the guard
 on later calls and [forward the other coordinator hooks](custom-backend.md#implement-projectorcoordinator).
 Wrapping only `CheckpointStore::save` misses backends that write directly
 through the guard.

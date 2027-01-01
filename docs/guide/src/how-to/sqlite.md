@@ -38,8 +38,10 @@ projector checkpoints, `eventcore_command_state_snapshots` and the
 `eventcore_event_rowids` guard described below. A fresh store
 you have not migrated fails its first command with a `StoreFailure`.
 
-`SqliteEventStore` is not `Clone`. `execute` and `run_projection` take the
-store by reference, so wrap it in an `Arc` to share it between tasks.
+`SqliteEventStore` is not `Clone`. To share one connection between tasks,
+wrap the store in an `Arc` and clone the handle for each task. After 3.1.0,
+you can pass that handle directly to `execute` and borrow it as `&store`
+for `run_projection`.
 
 ### Protect stored events
 

@@ -27,8 +27,11 @@ models. Build them at startup and share one value across all requests:
 ```
 
 A shared reference to a store is itself a store, so a handler holding
-`&App<S>` calls `execute(&app.store, ...)` and nothing is cloned or locked
-per request. `Arc<S>` is not a store, so pass `store.as_ref()`.
+`&App<S>` calls `execute(&app.store, ...)` without cloning the store.
+**After 3.1.0**, you can also share the store itself as an `Arc<S>`. Pass
+`Arc::clone(&store)` to `execute` to keep your handle, or move `store`
+straight into the call if you are done with it. For `run_projection`, pass
+`&store`. Neither call needs `store.as_ref()`.
 
 Every store EventCore ships is `Send + Sync`, so one value serves all worker
 threads. They differ in whether they are `Clone`:
@@ -37,8 +40,8 @@ threads. They differ in whether they are `Clone`:
 | --- | --- | --- |
 | `PostgresEventStore` | Yes; clones share one connection pool | Clone it or borrow it |
 | `FileEventStore` | Yes | Clone it or borrow it |
-| `SqliteEventStore` | No | Put it in an `Arc` and borrow it |
-| `InMemoryEventStore` | No | Put it in an `Arc` and borrow it |
+| `SqliteEventStore` | No | Borrow it or clone an `Arc` handle |
+| `InMemoryEventStore` | No | Borrow it or clone an `Arc` handle |
 
 [`RetryPolicy`](https://docs.rs/eventcore/latest/eventcore/struct.RetryPolicy.html)
 is `Clone`, and `execute` consumes one per call, so keep a configured policy

@@ -364,10 +364,26 @@ inclusive range 0.0 to 1.0.
 `VersionConflictProbabilityError` exhaustively, add an arm for `FiniteViolated`.
 The constructors now return it for NaN and both infinities.
 
-`DeterministicConflictStore::new(store, conflict_count)` takes one `u32`: how
-many appends fail with a version conflict before the store delegates to the
-inner store. It and `ChaosEventStore` do not forward command-state snapshots
-to the inner store ([#92](https://github.com/jwilger/eventcore/issues/92)).
+The failure probability applies to all five `EventStore` methods: `read_stream`,
+`read_stream_after`, `append_events`, `load_command_state_snapshot` and
+`save_command_state_snapshot`. A version conflict takes precedence over a
+store failure on the same append.
+
+### Conflict injection
+
+`DeterministicConflictStore::new(store, conflict_count)` rejects the next
+`conflict_count` (`u32`) appends with at least one registered stream.
+`ChaosEventStore` uses its conflict probability on those same appends.
+Validation-only appends qualify. An append with no registrations neither
+triggers an injected conflict nor reduces the number left to inject.
+
+**Upgrading from 3.1.0:** Replace assertions on placeholder stream IDs and
+fixed versions. Both wrappers now report the first registered stream, its
+expected version and a synthetic actual version one higher, wrapping to zero
+at `usize::MAX`. Both forward tail reads and command-state snapshots, so
+recheck seeded chaos tests: the sequence of calls can change. Use `inner()`
+to inspect the backend directly. Neither wrapper injects faults into
+[projection operations](../how-to/testing-failures.md#set-up).
 
 ### Contract suite constants
 

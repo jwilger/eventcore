@@ -54,7 +54,7 @@ impl Desk {
             let projector = TablesProjector::new(tables.clone());
             async move {
                 let config = ProjectionConfig::default().continuous();
-                let stopped = run_projection(projector, store.as_ref(), config).await;
+                let stopped = run_projection(projector, &store, config).await;
                 eprintln!("the read models have stopped updating: {stopped:?}");
             }
         });
@@ -182,7 +182,7 @@ impl Desk {
     }
 
     async fn issue<C: CommandLogic>(&self, command: C) -> String {
-        let outcome = execute(self.store.as_ref(), command, RetryPolicy::new())
+        let outcome = execute(&self.store, command, RetryPolicy::new())
             .await
             .map(|_| ());
         desk_message(&outcome)

@@ -1,4 +1,4 @@
-//! An event store wrapper that fails stream reads and appends at random.
+//! An event store wrapper that fails command-store operations at random.
 //!
 //! [`ChaosEventStore`] wraps any `EventStore` and, before passing a call on,
 //! decides from the probabilities in a [`ChaosConfig`] whether to return an
@@ -12,12 +12,11 @@
 //!
 //! The wrapper rejects a call before the wrapped store sees it. It never
 //! simulates an append that commits and then reports failure, it adds no delay,
-//! and because it implements only `EventStore` it cannot be handed to
-//! `run_projection` or disturb a projection's reads and checkpoint writes.
+//! and it forwards projection operations without injecting faults.
 //!
 //! # Examples
 //!
-//! A store that fails every operation ends a command on its first read.
+//! A store that fails every command operation ends a command on its first read.
 //! [`execute`](eventcore::execute) retries version conflicts only, so the retry
 //! policy does not come into it.
 //!
@@ -83,14 +82,14 @@
 use std::{future::Future, sync::Mutex};
 
 use eventcore_types::{
-    Event, EventStore, EventStoreError, EventStream, EventStreamSlice, Operation, StreamId,
-    StreamVersion, StreamWrites,
+    CommandStateSnapshot, CommandStateSnapshotId, Event, EventStore, EventStoreError, EventStream,
+    EventStreamSlice, Operation, StreamId, StreamVersion, StreamWrites,
 };
 use nutype::nutype;
 use rand::{RngExt, SeedableRng, random, rngs::StdRng};
 
-/// The chance, from `0.0` to `1.0`, that a [`ChaosEventStore`] fails a stream
-/// read or an append with a store failure.
+/// The chance, from `0.0` to `1.0`, that a [`ChaosEventStore`] fails an
+/// `EventStore` method, including command-state snapshot loads and saves.
 ///
 /// `0.0` never injects and `1.0` always does. [`ChaosConfig`] builds this value
 /// from a plain `f32` in [`ChaosConfig::with_failure_probability`], so tests
@@ -117,7 +116,7 @@ use rand::{RngExt, SeedableRng, random, rngs::StdRng};
 pub struct FailureProbability(f32);
 
 /// The chance, from `0.0` to `1.0`, that a [`ChaosEventStore`] fails an append
-/// with a version conflict.
+/// with at least one registered stream with a version conflict.
 ///
 /// `0.0` never injects and `1.0` always does. [`ChaosConfig`] builds this value
 /// from a plain `f32` in [`ChaosConfig::with_version_conflict_probability`].
@@ -157,7 +156,7 @@ pub struct VersionConflictProbability(f32);
 /// ```
 /// use eventcore_testing::chaos::ChaosConfig;
 ///
-/// // One append in ten conflicts and one read or append in four fails, with
+/// // One eligible append in ten conflicts and one command operation in four fails, with
 /// // the same faults on every run.
 /// let config = ChaosConfig::deterministic()
 ///     .with_failure_probability(0.25)
@@ -195,19 +194,19 @@ impl ChaosConfig {
         }
     }
 
-    /// Sets the chance that a stream read or an append fails with
+    /// Sets the chance that a stream read, snapshot operation or append fails with
     /// [`EventStoreError::StoreFailure`].
     ///
     /// NaN resets the probability to its default of `0.0`. All other values,
     /// including infinities, are clamped to `0.0..=1.0`. At `0.0` no failure
-    /// is injected and at `1.0` every read and append fails.
+    /// is injected and at `1.0` every command-store call fails.
     pub fn with_failure_probability(mut self, probability: f32) -> Self {
         self.failure_probability = FailureProbability::try_new(clamp_probability(probability))
             .expect("clamped value is always valid");
         self
     }
 
-    /// Sets the chance that an append fails with
+    /// Sets the chance that an append with registered streams fails with
     /// [`EventStoreError::VersionConflict`].
     ///
     /// NaN resets the probability to its default of `0.0`. All other values,
@@ -216,7 +215,7 @@ impl ChaosConfig {
     ///
     /// An injected conflict changes nothing in the wrapped store, so when
     /// [`execute`](eventcore::execute) retries, the command reads the same history
-    /// and makes the same decision. At `1.0` every append conflicts, and a
+    /// and makes the same decision. At `1.0` every eligible append conflicts, and a
     /// command ends with
     /// [`CommandError::ConcurrencyError`](eventcore_types::CommandError) when
     /// its retries run out.
@@ -273,27 +272,22 @@ pub trait ChaosEventStoreExt: Sized {
 /// Build one with [`ChaosEventStoreExt::with_chaos`] and pass it to
 /// [`execute`](eventcore::execute) in place of the wrapped store.
 ///
-/// On `read_stream`, the wrapper returns
-/// [`EventStoreError::StoreFailure`] with `Operation::ReadStream` at the
-/// failure probability and otherwise reads from the wrapped store.
+/// Every `EventStore` call, including tail reads and snapshot loads and saves,
+/// can return [`EventStoreError::StoreFailure`] with the corresponding
+/// [`Operation`] instead of calling the store. Injected snapshot storage
+/// failures abort execution. Only an absent or unusable snapshot, not a
+/// failed storage operation, makes the executor replay history.
 ///
-/// On `append_events`, it first decides on a version conflict and then on a
-/// failure. If the conflict is chosen it returns
-/// [`EventStoreError::VersionConflict`], naming the placeholder stream
-/// `chaos-conflict` with expected version 0 and actual version 1 whatever the
-/// append contained. Otherwise, if the failure is chosen, it returns
-/// `StoreFailure` with `Operation::AppendEvents`. Otherwise the append goes to
-/// the wrapped store. In both failure cases the wrapped store is not called, so
-/// an injected fault never leaves events behind.
+/// On appends with registered streams (including validation-only appends),
+/// a conflict takes precedence over a generic failure. It reports the first
+/// registration's stream and expected version, with a synthetic actual
+/// version one higher, wrapping to zero at `usize::MAX`.
 ///
 /// The decision is made when the method is called, before the returned future
 /// is first polled.
 ///
-/// Only `read_stream` and `append_events` are forwarded. The snapshot methods
-/// keep the trait's defaults, which load nothing and save nothing, so a command
-/// that uses command-state snapshots runs without them through this wrapper
-/// ([#92](https://github.com/jwilger/eventcore/issues/92)). The type does not
-/// implement `EventReader`, `CheckpointStore` or `ProjectorCoordinator`.
+/// Projection reads, checkpoints and coordination pass through without
+/// consuming random draws. Use [`Self::inner`] to bypass fault injection.
 pub struct ChaosEventStore<S> {
     store: S,
     config: ChaosConfig,
@@ -318,6 +312,21 @@ impl<S> ChaosEventStore<S> {
             config,
             rng: Mutex::new(rng),
         }
+    }
+
+    /// Borrows the underlying store without injecting faults.
+    pub fn inner(&self) -> &S {
+        &self.store
+    }
+
+    fn failure(&self, operation: Operation) -> Result<(), EventStoreError> {
+        if self.should_inject(self.config.failure_probability) {
+            return Err(EventStoreError::StoreFailure {
+                operation,
+                source: None,
+            });
+        }
+        Ok(())
     }
 
     fn should_inject<P: Into<f32>>(&self, probability: P) -> bool {
@@ -348,18 +357,45 @@ where
         &self,
         stream_id: StreamId,
     ) -> impl Future<Output = Result<EventStream<E>, EventStoreError>> + Send {
-        let should_fail = self.should_inject(self.config.failure_probability);
-        let store = &self.store;
-
+        let check = self.failure(Operation::ReadStream);
         async move {
-            if should_fail {
-                return Err(EventStoreError::StoreFailure {
-                    operation: Operation::ReadStream,
-                    source: None,
-                });
-            }
+            check?;
+            self.store.read_stream(stream_id).await
+        }
+    }
 
-            store.read_stream(stream_id).await
+    fn read_stream_after<E: Event>(
+        &self,
+        id: StreamId,
+        version: StreamVersion,
+    ) -> impl Future<Output = Result<EventStream<E>, EventStoreError>> + Send {
+        let check = self.failure(Operation::ReadStream);
+        async move {
+            check?;
+            self.store.read_stream_after(id, version).await
+        }
+    }
+
+    fn load_command_state_snapshot(
+        &self,
+        id: CommandStateSnapshotId,
+    ) -> impl Future<Output = Result<Option<CommandStateSnapshot>, EventStoreError>> + Send {
+        let check = self.failure(Operation::LoadCommandStateSnapshot);
+        async move {
+            check?;
+            self.store.load_command_state_snapshot(id).await
+        }
+    }
+
+    fn save_command_state_snapshot(
+        &self,
+        id: CommandStateSnapshotId,
+        snapshot: CommandStateSnapshot,
+    ) -> impl Future<Output = Result<(), EventStoreError>> + Send {
+        let check = self.failure(Operation::SaveCommandStateSnapshot);
+        async move {
+            check?;
+            self.store.save_command_state_snapshot(id, snapshot).await
         }
     }
 
@@ -367,27 +403,17 @@ where
         &self,
         writes: StreamWrites,
     ) -> impl Future<Output = Result<EventStreamSlice, EventStoreError>> + Send {
-        let should_conflict = self.should_inject(self.config.version_conflict_probability);
-        let should_fail = self.should_inject(self.config.failure_probability);
-        let store = &self.store;
-
+        let conflict = writes
+            .first_registration()
+            .filter(|_| self.should_inject(self.config.version_conflict_probability))
+            .map(crate::wrappers::conflict);
+        let check = self.failure(Operation::AppendEvents);
         async move {
-            if should_conflict {
-                return Err(EventStoreError::VersionConflict {
-                    stream_id: StreamId::try_new("chaos-conflict").expect("valid"),
-                    expected: StreamVersion::new(0),
-                    actual: StreamVersion::new(1),
-                });
+            if let Some(error) = conflict {
+                return Err(error);
             }
-
-            if should_fail {
-                return Err(EventStoreError::StoreFailure {
-                    operation: Operation::AppendEvents,
-                    source: None,
-                });
-            }
-
-            store.append_events(writes).await
+            check?;
+            self.store.append_events(writes).await
         }
     }
 }

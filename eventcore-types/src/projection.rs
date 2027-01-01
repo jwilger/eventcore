@@ -1216,24 +1216,25 @@ pub trait ProjectorCoordinator {
         std::future::ready(Ok(()))
     }
 
-    /// Saves progress while holding leadership of `name`. The default calls
-    /// [`CheckpointStore::save`]. If leadership can expire independently,
-    /// override this to write through the owning session or otherwise fence
-    /// stale writers. Forward it when wrapping such a backend.
+    /// Writes progress through the lock-owning session when required.
+    ///
+    /// The default `None` asks the runner to use [`CheckpointStore::save`].
+    /// This keeps standalone coordinators independent of checkpoint storage.
+    /// If leadership can expire independently, always return `Some`, writing
+    /// through the owning session or otherwise fencing stale writers. Wrappers
+    /// must forward this hook even when they provide their own `save`.
     ///
     /// # Errors
     ///
-    /// A failed save is retryable only while leadership is still confirmed.
-    fn save_checkpoint_as_leader(
+    /// Return `Some(Err(error))` on failure, never `None`: the runner must
+    /// not retry an unsuccessful fenced write through an unfenced connection.
+    fn save_checkpoint_on_session(
         &self,
         _guard: &mut Self::Guard,
-        name: &str,
-        position: StreamPosition,
-    ) -> impl Future<Output = Result<(), <Self as CheckpointStore>::Error>> + Send
-    where
-        Self: CheckpointStore,
-    {
-        self.save(name, position)
+        _name: &str,
+        _position: StreamPosition,
+    ) -> impl Future<Output = Option<Result<(), Self::Error>>> + Send {
+        std::future::ready(None)
     }
 
     /// Relinquishes leadership before the runner returns, even on an error.
@@ -1253,6 +1254,86 @@ pub trait ProjectorCoordinator {
         }
     }
 }
+
+/// Shares the reader without losing individual row errors or startup warnings.
+impl<T: EventReader> EventReader for std::sync::Arc<T> {
+    type Error = T::Error;
+    const PROJECTION_DEPRECATION: Option<&'static str> = T::PROJECTION_DEPRECATION;
+
+    fn read_events<E: crate::Event>(
+        &self,
+        filter: EventFilter,
+        page: EventPage,
+    ) -> impl Future<Output = Result<Vec<(E, StreamPosition)>, Self::Error>> + Send {
+        self.as_ref().read_events(filter, page)
+    }
+
+    fn read_event_results<E: crate::Event>(
+        &self,
+        filter: EventFilter,
+        page: EventPage,
+    ) -> impl Future<Output = Result<Vec<EventRead<E>>, Self::Error>> + Send {
+        self.as_ref().read_event_results(filter, page)
+    }
+}
+
+impl<T: CheckpointStore> CheckpointStore for std::sync::Arc<T> {
+    type Error = T::Error;
+
+    async fn load(&self, name: &str) -> Result<Option<StreamPosition>, Self::Error> {
+        self.as_ref().load(name).await
+    }
+
+    async fn save(&self, name: &str, position: StreamPosition) -> Result<(), Self::Error> {
+        self.as_ref().save(name, position).await
+    }
+}
+
+macro_rules! forward_coordination {
+    ($wrapper:ty) => {
+        impl<T: ProjectorCoordinator> ProjectorCoordinator for $wrapper {
+            type Guard = T::Guard;
+            type Error = <T as ProjectorCoordinator>::Error;
+
+            fn try_acquire(
+                &self,
+                name: &str,
+            ) -> impl Future<Output = Result<Self::Guard, Self::Error>> + Send {
+                (**self).try_acquire(name)
+            }
+
+            fn is_contention(error: &Self::Error) -> bool {
+                T::is_contention(error)
+            }
+
+            fn check_leadership(
+                &self,
+                guard: &mut Self::Guard,
+            ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+                (**self).check_leadership(guard)
+            }
+
+            fn save_checkpoint_on_session(
+                &self,
+                guard: &mut Self::Guard,
+                name: &str,
+                position: StreamPosition,
+            ) -> impl Future<Output = Option<Result<(), Self::Error>>> + Send {
+                (**self).save_checkpoint_on_session(guard, name, position)
+            }
+
+            fn release(
+                &self,
+                guard: Self::Guard,
+            ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+                (**self).release(guard)
+            }
+        }
+    };
+}
+
+forward_coordination!(&T);
+forward_coordination!(std::sync::Arc<T>);
 
 #[cfg(test)]
 #[path = "projection.test.rs"]

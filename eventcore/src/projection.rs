@@ -125,12 +125,17 @@ where
                 )
             }
             ProjectionStep::Yield(ProjectionEffect::SaveCheckpoint { name, position }) => {
-                ProjectionEffectResult::CheckpointSaved(
-                    backend
-                        .save_checkpoint_as_leader(guard, &name, position)
+                let saved = match backend
+                    .save_checkpoint_on_session(guard, &name, position)
+                    .await
+                {
+                    Some(result) => result.map_err(|e| e.to_string()),
+                    None => backend
+                        .save(&name, position)
                         .await
                         .map_err(|e| e.to_string()),
-                )
+                };
+                ProjectionEffectResult::CheckpointSaved(saved)
             }
             ProjectionStep::Yield(ProjectionEffect::YieldToScheduler) => {
                 tokio::task::yield_now().await;

@@ -151,8 +151,8 @@ them ([#75]).
 | --- | --- | --- |
 | `contract` | `backend_contract_tests!` | Run the event store contract suite against a backend |
 | `projection_contract` | `transactional_projection_contract` and related functions | Run the transactional projection contract against a backend |
-| `chaos` | `ChaosEventStore`, `ChaosConfig`, `ChaosEventStoreExt` | Inject random store failures and version conflicts |
-| `deterministic` | `DeterministicConflictStore` | Inject an exact number of version conflicts |
+| `chaos` | `ChaosEventStore`, `ChaosConfig`, `ChaosEventStoreExt` | Fail command-store operations at random or inject version conflicts on registered streams |
+| `deterministic` | `DeterministicConflictStore` | Reject a fixed number of appends that register at least one stream |
 | `event_collector` | `EventCollector` | Collect events through a projector for assertions |
 | `scenario` | `TestScenario`, `ScenarioResult` | Write Given/When/Then tests for commands |
 

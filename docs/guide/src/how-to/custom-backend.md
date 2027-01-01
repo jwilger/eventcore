@@ -41,7 +41,10 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 
 Only `EventStore` is needed to run commands. Implement the other three on the
 same type if you want [`run_projection`][run-projection] to work with your
-store, because it takes a single value that provides all of them.
+store, because it takes a single value that provides all of them. After
+3.1.0, you need no extra wrapper to share a `Send + Sync` backend between
+tasks. `Arc<T>` forwards the traits your backend implements, including
+its snapshot methods, per-row read results and leadership hooks.
 
 ## Decide how events are stored
 
@@ -299,14 +302,15 @@ what happened and how to keep working under the guard:
   checks after each read, checkpoint operation or sleep, before resuming
   the pipeline. An error stops the run with `ProjectionError::LeadershipLost`
   and preserves the error as its source.
-- `save_checkpoint_as_leader(&self, guard: &mut Self::Guard, name: &str, position: StreamPosition)`
-  is available when `Self: CheckpointStore`. It defaults to `CheckpointStore::save`.
-  If leadership can lapse, tie the write itself to the guard, including on
-  retries. For example, PostgreSQL writes through the session holding the
-  lock. A check followed by a write on a different session leaves a window
-  for another runner to take over. Return the checkpoint store's error for
-  a failed save. The runner retries the save only if the leadership check
-  succeeds.
+- `save_checkpoint_on_session(&self, guard: &mut Self::Guard, name: &str, position: StreamPosition)`
+  returns `None` by default. That tells the runner to call `CheckpointStore::save`.
+  A standalone coordinator need not implement `CheckpointStore`. If leadership
+  can lapse, tie the write itself to the guard, including on retries. Return
+  `Some(Ok(()))` on success and `Some(Err(error))` with the coordinator error
+  on failure. **Never return `None` on failure.** PostgreSQL writes through
+  the session holding the lock. A check followed by a write on a different
+  session leaves a window for another runner to take over. The runner retries
+  the save only if the leadership check succeeds.
 
 After acquiring leadership, `run_projection` awaits `backend.release(guard)`
 before returning either success or failure. The default implementation drops
@@ -316,7 +320,7 @@ any error to the runner: it [logs a warning](observability.md#projections)
 without changing the run result.
 
 **Upgrading a wrapper:** Forward `try_acquire`, `is_contention`,
-`check_leadership`, `save_checkpoint_as_leader` and `release` to the wrapped
+`check_leadership`, `save_checkpoint_on_session` and `release` to the wrapped
 backend. The defaults let an old wrapper compile while silently dropping
 its backend's contention classification, session checks or guarded writes.
 

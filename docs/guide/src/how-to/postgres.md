@@ -284,10 +284,14 @@ name without the prefix, so an old and a new runner could both take
 leadership. Older runners also saved checkpoints on other connections and
 could continue after losing the session. If you wrap `PostgresEventStore`,
 [forward the coordinator hooks](custom-backend.md#implement-projectorcoordinator)
-to preserve the checks and session-bound writes. `save_checkpoint_as_leader`
-accepts only a guard acquired for that name by the same store or one of its
+to preserve the checks and session-bound writes. `PostgresEventStore` always
+returns `Some` from `save_checkpoint_on_session`, even if the write failed.
+It accepts only a guard acquired for that name by the same store or one of its
 clones. A standalone coordinator or another store, even one built from the
-same pool, cannot supply that guard.
+same pool, cannot supply that guard. The standalone coordinator rejects
+session checkpoint writes with `Some(Err(...))`: it cannot verify which
+checkpoint store to use. Do not pair it with a separate pooled checkpoint
+writer for `run_projection`. Use the combined `PostgresEventStore`.
 
 The transactional key has not changed. Sharing a lock does not
 share progress: [switching runners still requires replay](postgres-transactional-projections.md#move-from-run_projection).

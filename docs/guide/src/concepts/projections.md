@@ -57,9 +57,13 @@ handle as in the example, or a database the projector writes to.
 
 The store must provide three capabilities: reading events across streams,
 storing checkpoints, and coordinating leadership. `InMemoryEventStore`,
-`SqliteEventStore` and `PostgresEventStore` each provide all three, so you
-pass the store itself. `FileEventStore` provides only the first, and its
-checkpoint store and coordinator are separate types.
+`SqliteEventStore` and `PostgresEventStore` each provide all three. Pass
+`&store` whether `store` is the backend itself or, after 3.1.0, an `Arc`
+sharing it between tasks. The tasks still compete for the same leadership
+lock when they use the same projector name.
+
+`FileEventStore` provides only the first capability, and its checkpoint
+store and coordinator are separate types.
 [Store events in files and merge with git](../how-to/file-store.md#run-a-projection)
 shows how to combine them.
 

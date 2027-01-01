@@ -333,6 +333,26 @@ async fn leadership_release_reports_a_lost_session_through_both_coordinators() {
 }
 
 #[tokio::test]
+async fn standalone_leadership_never_authorizes_a_pooled_checkpoint_write() {
+    // Given a standalone lock with no associated checkpoint store,
+    let coordinator = PostgresProjectorCoordinator::new(common::connection_string())
+        .await
+        .unwrap();
+    let name = format!("standalone-{}", Uuid::now_v7());
+    let mut guard = coordinator.try_acquire(&name).await.unwrap();
+    // When an adapter delegates the session checkpoint hook to it,
+    let result = coordinator
+        .save_checkpoint_on_session(&mut guard, &name, StreamPosition::new(Uuid::now_v7()))
+        .await;
+    coordinator.release(guard).await.unwrap();
+    // Then the runner gets a failure rather than permission to use an unrelated session.
+    assert!(matches!(
+        result,
+        Some(Err(eventcore_postgres::CoordinationError::DatabaseError(_)))
+    ));
+}
+
+#[tokio::test]
 async fn leadership_only_authorizes_its_own_checkpoint() {
     use eventcore_types::CheckpointStore;
     // Given one projector's live guard,
@@ -343,27 +363,36 @@ async fn leadership_only_authorizes_its_own_checkpoint() {
     let mut guard = store.try_acquire(&name).await.unwrap();
     // When another store attempts to route a write through that guard,
     let other_store = common::create_test_store().await;
+    let wrapped = std::sync::Arc::new(eventcore_testing::DeterministicConflictStore::new(
+        eventcore_testing::ChaosEventStore::new(&store, eventcore_testing::ChaosConfig::default()),
+        0,
+    ));
     assert!(
         other_store
-            .save_checkpoint_as_leader(&mut guard, &name, position)
+            .save_checkpoint_on_session(&mut guard, &name, position)
             .await
-            .is_err()
+            .is_some_and(|result| result.is_err())
     );
     assert_eq!(store.load(&name).await.unwrap(), None);
-    // And a clone of the original store saves both names,
-    store
-        .clone()
-        .save_checkpoint_as_leader(&mut guard, &name, position)
+    // And nested adapters preserve session-bound writes for both names,
+    wrapped
+        .save_checkpoint_on_session(&mut guard, &name, position)
         .await
+        .expect("must not fall back to a pooled connection")
         .unwrap();
-    let rejected = store
-        .save_checkpoint_as_leader(&mut guard, &other, position)
-        .await;
-    guard.release().await.unwrap();
+    let rejected = wrapped
+        .save_checkpoint_on_session(&mut guard, &other, position)
+        .await
+        .expect("must not fall back to a pooled connection");
+    wrapped.release(guard).await.unwrap();
     // Then progress is recorded only for the guarded name.
     assert!(rejected.is_err());
     assert_eq!(store.load(&name).await.unwrap(), Some(position));
     assert_eq!(store.load(&other).await.unwrap(), None);
+
+    // An explicit, unguarded save is still available outside the runner.
+    store.save(&other, position).await.unwrap();
+    assert_eq!(store.load(&other).await.unwrap(), Some(position));
 }
 
 #[tokio::test]

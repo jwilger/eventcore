@@ -278,7 +278,7 @@ async fn a_second_runner_with_the_same_name_is_refused() {
     let leader = tokio::spawn({
         let store = Arc::clone(&store);
         let projector = catalog_projector(&Catalog::default(), FailureStrategy::Fatal);
-        async move { run_projection(projector, &*store, ProjectionConfig::default().continuous()).await }
+        async move { run_projection(projector, &store, ProjectionConfig::default().continuous()).await }
     });
 
     tokio::task::yield_now().await; // let it start and take the lock
@@ -286,7 +286,7 @@ async fn a_second_runner_with_the_same_name_is_refused() {
     // When a second projector with the same name starts
     let result = run_projection(
         catalog_projector(&Catalog::default(), FailureStrategy::Fatal),
-        &*store,
+        &store,
         ProjectionConfig::default(),
     )
     .await;

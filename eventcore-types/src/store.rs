@@ -76,6 +76,7 @@ use std::pin::Pin;
 pub struct StreamWrites {
     entries: Vec<StreamWriteEntry>,
     expected_versions: HashMap<StreamId, StreamVersion>,
+    first_registration: Option<(StreamId, StreamVersion)>,
 }
 
 /// One event of a [`StreamWrites`], ready for a backend to store.
@@ -110,6 +111,7 @@ impl StreamWrites {
         Self {
             entries: Vec::new(),
             expected_versions: HashMap::new(),
+            first_registration: None,
         }
     }
 
@@ -137,6 +139,9 @@ impl StreamWrites {
 
         match writes.expected_versions.entry(stream_id.clone()) {
             Entry::Vacant(entry) => {
+                let _ = writes
+                    .first_registration
+                    .get_or_insert((stream_id, expected_version));
                 let _ = entry.insert(expected_version);
                 Ok(writes)
             }
@@ -194,6 +199,14 @@ impl StreamWrites {
         writes.entries.push(entry);
 
         Ok(writes)
+    }
+
+    /// Returns the first stream passed to [`Self::register_stream`] and its
+    /// expected version, even when that stream receives no events. Unlike
+    /// iterating [`Self::expected_versions`], this is deterministic for a
+    /// given registration order. Returns `None` before the first registration.
+    pub fn first_registration(&self) -> Option<&(StreamId, StreamVersion)> {
+        self.first_registration.as_ref()
     }
 
     /// Returns the expected version of every registered stream.
@@ -279,8 +292,8 @@ impl Default for StreamWrites {
 /// [`read_stream_after`](Self::read_stream_after) lets a store seek, and the
 /// two snapshot methods let it keep command-state snapshots.
 ///
-/// The trait requires `Sync`, and `&T` implements it whenever `T` does, so a
-/// store can be passed to `execute` by reference and shared between tasks.
+/// `&T` forwards all five operations, as does `Arc<T>` for a `Send` store.
+/// Pass a reference to `execute`, or clone the `Arc` to share it across tasks.
 ///
 /// # Testing an implementation
 ///
@@ -1187,6 +1200,45 @@ impl<T: EventStore + Sync> EventStore for &T {
     ) -> Result<(), EventStoreError> {
         (*self)
             .save_command_state_snapshot(snapshot_id, snapshot)
+            .await
+    }
+}
+
+/// Shares the underlying store, including its tail reads and snapshot cache.
+impl<T: EventStore + Send> EventStore for std::sync::Arc<T> {
+    async fn read_stream<E: Event>(&self, id: StreamId) -> Result<EventStream<E>, EventStoreError> {
+        self.as_ref().read_stream(id).await
+    }
+
+    async fn read_stream_after<E: Event>(
+        &self,
+        id: StreamId,
+        version: StreamVersion,
+    ) -> Result<EventStream<E>, EventStoreError> {
+        self.as_ref().read_stream_after(id, version).await
+    }
+
+    async fn append_events(
+        &self,
+        writes: StreamWrites,
+    ) -> Result<EventStreamSlice, EventStoreError> {
+        self.as_ref().append_events(writes).await
+    }
+
+    async fn load_command_state_snapshot(
+        &self,
+        id: CommandStateSnapshotId,
+    ) -> Result<Option<CommandStateSnapshot>, EventStoreError> {
+        self.as_ref().load_command_state_snapshot(id).await
+    }
+
+    async fn save_command_state_snapshot(
+        &self,
+        id: CommandStateSnapshotId,
+        snapshot: CommandStateSnapshot,
+    ) -> Result<(), EventStoreError> {
+        self.as_ref()
+            .save_command_state_snapshot(id, snapshot)
             .await
     }
 }

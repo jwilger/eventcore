@@ -74,13 +74,14 @@ fn concurrent_appends_inject_exactly_the_configured_conflicts_then_delegate() {
 
     // Then: exactly seven synthetic conflicts occur; all other writes reach the store.
     let mut conflicts = 0;
-    for worker in workers {
+    for (index, worker) in workers.into_iter().enumerate() {
         match worker.join().expect("worker succeeds") {
             Ok(_) => {}
             Err(EventStoreError::VersionConflict { stream_id, .. }) => {
                 assert_eq!(
                     stream_id,
-                    StreamId::try_new("deterministic-conflict").expect("valid stream id")
+                    StreamId::try_new(format!("concurrent-stream-{index}"))
+                        .expect("valid stream id")
                 );
                 conflicts += 1;
             }

@@ -51,7 +51,7 @@ where
 {
     tokio::spawn(async move {
         tokio::select! {
-            finished = run_projection(projector, store.as_ref(), catalog_config()) => finished,
+            finished = run_projection(projector, &store, catalog_config()) => finished,
             () = stop_requested(stop) => Ok(()),
         }
     })
@@ -280,7 +280,7 @@ async fn a_continuous_projection_follows_new_events_until_told_to_stop() {
     );
     let rerun = run_projection(
         CatalogProjector::new("catalog", Arc::clone(&catalog)),
-        store.as_ref(),
+        &store,
         ProjectionConfig::default(),
     )
     .await;
@@ -300,7 +300,7 @@ async fn a_second_instance_is_turned_away_while_the_first_leads() {
     // When: another projector with the same name starts on the same store
     let second = run_projection(
         CatalogProjector::new("catalog", empty_catalog()),
-        store.as_ref(),
+        &store,
         ProjectionConfig::default(),
     )
     .await;

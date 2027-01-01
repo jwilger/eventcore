@@ -219,12 +219,16 @@ never conflicting. Until that is fixed, count retries for these commands from
 
 An event store that does not implement snapshot storage inherits default
 methods that load nothing and save nothing, so a command with a snapshot ID
-still works there and replays in full every time. The store wrappers in
-`eventcore-testing`, `DeterministicConflictStore` and `ChaosEventStore`, do
-not forward the snapshot methods and fall back to those defaults, a known
-defect ([#92]): a test that runs a snapshotted command through either one
-exercises full replay and never touches a snapshot. Test snapshot behavior
-against the store itself, as the test above does.
+still works there and replays in full every time.
+
+**After 3.1.0**, `DeterministicConflictStore` and `ChaosEventStore` forward
+`read_stream_after`, `load_command_state_snapshot` and
+`save_command_state_snapshot` to the wrapped store. To test reuse, seed 100
+events and [force one conflict](../how-to/testing-failures.md#force-a-version-conflict).
+The first attempt can save a snapshot before its append is rejected. With
+no other writes, the retry can restore it without folding those events
+again. Use `inner()` to inspect the saved record without risking an injected
+failure: `ChaosEventStore` can fail snapshot loads, saves and tail reads.
 
 For a custom store that keeps the defaults, pass `snapshots = disabled` to
 [`backend_contract_tests!`](../how-to/custom-backend.md#prove-it-with-the-contract-suite).
@@ -302,4 +306,3 @@ choose stream IDs.
 shows how to start a new stream for each period.
 
 [#63]: https://github.com/jwilger/eventcore/issues/63
-[#92]: https://github.com/jwilger/eventcore/issues/92

@@ -149,9 +149,10 @@ The `RacingStore` of
 real conflict by changing a stream. When a test only needs a command to be
 retried a known number of times,
 [`DeterministicConflictStore`](https://docs.rs/eventcore-testing/latest/eventcore_testing/struct.DeterministicConflictStore.html)
-is simpler. It wraps a store and answers the first *n* appends with a version
-conflict, whatever they contain, then passes reads and appends through. The
-last test in `src/testing_test.rs` uses it:
+is simpler. It reports a version conflict on the first *n* appends that
+register a stream. Checking a version without writing any events counts;
+an append with no streams registered does not. Reads and later appends go
+through to the store. The last test in `src/testing_test.rs` uses it:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/library/testing_test.rs:injected_conflicts}}
@@ -163,12 +164,12 @@ suitable for testing retry limits and whatever your application does with
 `ConcurrencyError`, and unsuitable for testing that a rule holds under
 concurrency, where something has to change between the read and the write.
 
-The wrapper forwards only `read_stream` and `append_events`. It does not
-forward the methods behind
-[command-state snapshots](../concepts/snapshots.md), so a command that uses
-them runs without them when wrapped, with no error
-([#92](https://github.com/jwilger/eventcore/issues/92)). It also implements
-only `EventStore`, so you cannot run a projection through it.
+**After 3.1.0**, the wrapper preserves
+[command-state snapshots](../concepts/snapshots.md). To check what committed,
+pass `&store` to `run_projection` with an `EventCollector` as above. With a
+backend such as `InMemoryEventStore` that supports projections, the wrapper
+passes the whole run through without injecting faults. To inspect the
+backend directly, call `store.inner()`.
 
 ## Which test for which question
 

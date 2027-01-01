@@ -44,9 +44,10 @@ own task:
 ```
 
 `run_projection` borrows its store, and a spawned task must own what it uses.
-Move an owned handle into the task and borrow from it there: an `Arc` for
-stores that are not `Clone`, as here, or a clone of a `PostgresEventStore`.
-The file store needs a
+Move an owned handle into the task and borrow it there. For a store that
+is not `Clone`, as here, give each task a clone of the `Arc`. After 3.1.0,
+`run_projection(projector, &store, config)` accepts a reference to the `Arc`
+directly. The file store still needs a
 [small wrapper](file-store.md#run-a-projection) first.
 
 `Projector::apply` is synchronous and runs on this task. Blocking work in it,

@@ -1,8 +1,8 @@
 //! An event store wrapper that reports an exact number of version conflicts.
 
 use eventcore_types::{
-    Event, EventStore, EventStoreError, EventStream, EventStreamSlice, StreamId, StreamVersion,
-    StreamWrites,
+    CommandStateSnapshot, CommandStateSnapshotId, Event, EventStore, EventStoreError, EventStream,
+    EventStreamSlice, StreamId, StreamVersion, StreamWrites,
 };
 
 /// An `EventStore` that answers its first *n* appends with a version conflict
@@ -14,22 +14,17 @@ use eventcore_types::{
 /// With *n* above it, `execute` returns
 /// [`CommandError::ConcurrencyError`](eventcore_types::CommandError).
 ///
-/// The count covers every `append_events` call on the wrapper, whichever
-/// command or stream it belongs to, so build one wrapper per command under
-/// test. Each injected conflict is returned without calling the wrapped store
-/// and names the placeholder stream `deterministic-conflict`, with expected
-/// version 0 and actual version 1. Nothing in the store changes, so the retried
+/// The count covers appends with at least one registered stream, including
+/// validation-only calls. Build one wrapper per command under test. Each
+/// injected conflict names the first registered stream and its expected
+/// version. The simulated actual version is one higher, wrapping to zero at
+/// `usize::MAX`. No append reaches the backend on a conflict, so the retried
 /// command reads the same history and decides the same way. That makes this
 /// wrapper unsuitable for testing that a rule holds when another command
 /// changes a stream between the read and the append.
 ///
-/// Stream reads always pass through. The snapshot methods of `EventStore` are
-/// not forwarded and keep the trait's defaults, so a command that uses
-/// command-state snapshots runs without them through this wrapper
-/// ([#92](https://github.com/jwilger/eventcore/issues/92)). The type implements
-/// only `EventStore`, so it cannot be passed to `run_projection`. Wrap a
-/// reference to a store, as the example does, to keep the store for reading
-/// back.
+/// Stream reads, command-state snapshots and projection operations pass
+/// through unchanged. Use [`Self::inner`] to inspect the wrapped store.
 ///
 /// # Examples
 ///
@@ -66,8 +61,12 @@ pub struct DeterministicConflictStore<S> {
 }
 
 impl<S> DeterministicConflictStore<S> {
-    /// Wraps `store` so that its next `conflict_count` appends report a version
-    /// conflict.
+    /// Borrows the underlying store without injecting faults.
+    pub fn inner(&self) -> &S {
+        &self.inner
+    }
+
+    /// Reports conflicts on the next `conflict_count` appends with registrations.
     ///
     /// A count of zero gives a wrapper that passes every call through.
     pub fn new(store: S, conflict_count: u32) -> Self {
@@ -89,29 +88,42 @@ where
         self.inner.read_stream(stream_id).await
     }
 
+    async fn read_stream_after<E: Event>(
+        &self,
+        stream_id: StreamId,
+        version: StreamVersion,
+    ) -> Result<EventStream<E>, EventStoreError> {
+        self.inner.read_stream_after(stream_id, version).await
+    }
+
+    async fn load_command_state_snapshot(
+        &self,
+        id: CommandStateSnapshotId,
+    ) -> Result<Option<CommandStateSnapshot>, EventStoreError> {
+        self.inner.load_command_state_snapshot(id).await
+    }
+
+    async fn save_command_state_snapshot(
+        &self,
+        id: CommandStateSnapshotId,
+        snapshot: CommandStateSnapshot,
+    ) -> Result<(), EventStoreError> {
+        self.inner.save_command_state_snapshot(id, snapshot).await
+    }
+
     async fn append_events(
         &self,
         writes: StreamWrites,
     ) -> Result<EventStreamSlice, EventStoreError> {
-        let mut remaining = self
-            .remaining_conflicts
-            .load(std::sync::atomic::Ordering::SeqCst);
-        while remaining > 0 {
-            match self.remaining_conflicts.compare_exchange_weak(
-                remaining,
-                remaining - 1,
-                std::sync::atomic::Ordering::SeqCst,
-                std::sync::atomic::Ordering::SeqCst,
-            ) {
-                Ok(_) => {
-                    return Err(EventStoreError::VersionConflict {
-                        stream_id: StreamId::try_new("deterministic-conflict").expect("valid"),
-                        expected: StreamVersion::new(0),
-                        actual: StreamVersion::new(1),
-                    });
-                }
-                Err(actual) => remaining = actual,
-            }
+        use std::sync::atomic::Ordering;
+
+        if let Some(registration) = writes.first_registration()
+            && self
+                .remaining_conflicts
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            return Err(crate::wrappers::conflict(registration));
         }
 
         self.inner.append_events(writes).await
