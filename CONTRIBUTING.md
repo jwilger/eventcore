@@ -212,6 +212,20 @@ cargo test --workspace
 > **Note:** `cargo nextest` is the primary test runner. Use `cargo test` only
 > as a fallback when nextest is unavailable.
 
+Nextest runs most tests in parallel. Two groups in `.config/nextest.toml`
+run one case at a time within each group:
+
+- `macro-ui`: the `eventcore-macros` trybuild cases share a generated Cargo
+  project. Don't run two copies of the suite against the same target directory.
+- `postgres-database`: tests that create and drop databases compete for
+  PostgreSQL checkpoints. Include new database-level fixtures in this group.
+
+Check membership with `cargo nextest show-config test-groups --workspace`.
+The PostgreSQL backend contracts use a separate schema per test, not a new
+physical database. The fixture drops its schema on return or panic. Older
+checkouts left `test_<uuid>` databases behind; the suite never deletes those.
+For a disposable Compose volume, use the [reset instructions](#postgresql-tests-fail-with-versionmissing).
+
 ### Writing Tests
 
 - Write unit tests for pure functions

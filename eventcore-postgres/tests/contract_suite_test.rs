@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use eventcore_postgres::PostgresEventStore;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use uuid::Uuid;
 
 /// Singleton to ensure container is started only once across all tests.
@@ -89,100 +89,118 @@ fn can_connect_to_postgres(connection_string: &str) -> bool {
     .is_some()
 }
 
-/// A test fixture that creates an isolated database for each test.
-struct IsolatedPostgresFixture {
-    connection_string: String,
+/// Owned only after CREATE succeeds. Keep the admin pool outside the schema so
+/// cleanup still works if connecting or migrating the scoped pool fails.
+struct ContractSchema {
+    admin: PgPool,
+    name: String,
 }
 
-impl IsolatedPostgresFixture {
-    async fn new() -> Self {
-        let _ = POSTGRES_CONTAINER.get_or_init(|| {
-            ensure_postgres_running();
-        });
-
-        let host = env::var("POSTGRES_HOST").unwrap_or_else(|_| "localhost".to_string());
-        let port = env::var("POSTGRES_PORT").unwrap_or_else(|_| "5433".to_string());
-        let admin_conn_string = format!("postgres://postgres:postgres@{}:{}/postgres", host, port);
-
-        let admin_pool = PgPoolOptions::new()
+impl ContractSchema {
+    async fn create() -> Self {
+        let _ = POSTGRES_CONTAINER.get_or_init(ensure_postgres_running);
+        let host = env::var("POSTGRES_HOST").unwrap_or_else(|_| "localhost".into());
+        let port = env::var("POSTGRES_PORT").unwrap_or_else(|_| "5433".into());
+        let admin = PgPoolOptions::new()
             .max_connections(1)
-            .connect(&admin_conn_string)
+            .connect(&format!(
+                "postgres://postgres:postgres@{host}:{port}/postgres"
+            ))
             .await
-            .expect("Failed to connect to postgres database");
-
-        let database_name = format!("test_{}", Uuid::now_v7().simple());
-
-        let _ = sqlx::query(&format!("CREATE DATABASE {}", database_name))
-            .execute(&admin_pool)
+            .expect("connect to test database");
+        let name = format!("contract_{}", Uuid::now_v7().simple());
+        let _ = sqlx::query(&format!("CREATE SCHEMA {name}"))
+            .execute(&admin)
             .await
-            .expect("Failed to create isolated database");
+            .expect("create isolated contract schema");
+        Self { admin, name }
+    }
+}
 
-        let connection_string = format!(
-            "postgres://postgres:postgres@{}:{}/{}",
-            host, port, database_name
-        );
+impl Drop for ContractSchema {
+    fn drop(&mut self) {
+        // The generated tests use multi-thread Tokio runtimes. Finish cleanup
+        // before they shut down, including when the contract unwinds.
+        let result = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(30),
+                    sqlx::query(&format!("DROP SCHEMA {} CASCADE", self.name)).execute(&self.admin),
+                )
+                .await
+            })
+        });
+        if !matches!(result, Ok(Ok(_))) {
+            if std::thread::panicking() {
+                eprintln!("cleanup failed for {}: {result:?}", self.name);
+            } else {
+                panic!("cleanup failed for {}: {result:?}", self.name);
+            }
+        }
+    }
+}
 
-        let store = PostgresEventStore::new(connection_string.clone())
+impl ContractSchema {
+    /// Keep the schema guard on the caller's side of the contract's `.await.expect(...)`
+    /// statement, not inside the closure dropped before `expect`. This preserves
+    /// the contract failure if cleanup also fails. Scope every pooled connection.
+    async fn factory<S>(&self, from_pool: fn(PgPool) -> S) -> impl Fn() -> S + Clone + use<S> {
+        let options: PgConnectOptions = self.admin.connect_options().as_ref().clone();
+        let pool = PgPoolOptions::new()
+            .connect_with(options.options([("search_path", self.name.as_str())]))
             .await
-            .expect("Failed to connect to isolated database");
-
-        store.migrate().await;
-
-        Self { connection_string }
+            .expect("connect to isolated contract schema");
+        PostgresEventStore::from_pool(pool.clone()).migrate().await;
+        move || from_pool(pool.clone())
     }
 }
 
 mod postgres_contract_suite {
-    use eventcore_postgres::{
-        PostgresCheckpointStore, PostgresEventStore, PostgresProjectorCoordinator,
-    };
     use eventcore_testing::contract::backend_contract_tests;
-
-    use crate::IsolatedPostgresFixture;
-
-    fn make_store() -> PostgresEventStore {
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                let fixture = IsolatedPostgresFixture::new().await;
-                PostgresEventStore::new(fixture.connection_string)
-                    .await
-                    .expect("should connect to isolated test database")
-            })
-        })
-    }
-
-    fn make_checkpoint_store() -> PostgresCheckpointStore {
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                let fixture = IsolatedPostgresFixture::new().await;
-                PostgresCheckpointStore::new(fixture.connection_string)
-                    .await
-                    .expect("should connect to isolated test database")
-            })
-        })
-    }
-
-    fn make_coordinator() -> PostgresProjectorCoordinator {
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                let fixture = IsolatedPostgresFixture::new().await;
-                PostgresProjectorCoordinator::new(fixture.connection_string)
-                    .await
-                    .expect("should connect to isolated test database")
-            })
-        })
-    }
 
     backend_contract_tests! {
         suite = postgres,
-        make_store = || {
-            crate::postgres_contract_suite::make_store()
-        },
-        make_checkpoint_store = || {
-            crate::postgres_contract_suite::make_checkpoint_store()
-        },
-        make_coordinator = || {
-            crate::postgres_contract_suite::make_coordinator()
-        },
+        make_store = crate::ContractSchema::create().await.factory(eventcore_postgres::PostgresEventStore::from_pool).await,
+        make_checkpoint_store = crate::ContractSchema::create().await.factory(eventcore_postgres::PostgresCheckpointStore::from_pool).await,
+        make_coordinator = crate::ContractSchema::create().await.factory(eventcore_postgres::PostgresProjectorCoordinator::from_pool).await,
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_contract_drops_only_its_own_schema() {
+    // Given two migrated factories, each with its own search path
+    let survivor = ContractSchema::create().await;
+    let make_store = survivor.factory(PostgresEventStore::from_pool).await;
+    let failed = ContractSchema::create().await;
+    let failed_name = failed.name.clone();
+
+    // When a contract unwinds after querying its own migrated tables
+    let result = tokio::spawn(async move {
+        let make_pool = failed.factory(std::convert::identity).await;
+        let schema: String = sqlx::query_scalar("SELECT schemaname FROM pg_tables WHERE tablename = 'eventcore_events' AND schemaname = current_schema()")
+            .fetch_one(&make_pool())
+            .await
+            .expect("query migrated table");
+        assert_eq!(schema, failed.name);
+        panic!("simulated contract failure");
+    })
+    .await;
+    let panic = result.expect_err("test body should panic").into_panic();
+    assert_eq!(
+        panic.downcast_ref::<&str>(),
+        Some(&"simulated contract failure")
+    );
+
+    // Then only the failed schema is gone and the other store remains usable
+    eventcore_testing::contract::test_basic_read_write(make_store)
+        .await
+        .expect("surviving contract");
+    let remaining: Vec<String> =
+        sqlx::query_scalar("SELECT nspname FROM pg_namespace WHERE nspname IN ($1, $2)")
+            .bind(failed_name)
+            .bind(&survivor.name)
+            .fetch_all(&survivor.admin)
+            .await
+            .expect("inspect remaining schemas");
+    assert_eq!(remaining, std::slice::from_ref(&survivor.name));
 }
