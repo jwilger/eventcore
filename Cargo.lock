@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "eventcore"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "chrono",
  "eventcore-macros",
@@ -686,7 +686,7 @@ dependencies = [
 
 [[package]]
 name = "eventcore-bench"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "criterion",
  "dhat",
@@ -707,7 +707,7 @@ dependencies = [
 
 [[package]]
 name = "eventcore-check"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "eventcore",
  "eventcore-memory",
@@ -723,7 +723,7 @@ dependencies = [
 
 [[package]]
 name = "eventcore-demo"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "eventcore",
  "eventcore-memory",
@@ -738,7 +738,7 @@ dependencies = [
 
 [[package]]
 name = "eventcore-examples"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "chrono",
  "eventcore",
@@ -763,7 +763,7 @@ dependencies = [
 
 [[package]]
 name = "eventcore-fs"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "chrono",
  "eventcore-testing",
@@ -784,7 +784,7 @@ dependencies = [
 
 [[package]]
 name = "eventcore-macros"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "eventcore",
  "eventcore-memory",
@@ -801,7 +801,7 @@ dependencies = [
 
 [[package]]
 name = "eventcore-memory"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "eventcore-testing",
  "eventcore-types",
@@ -816,14 +816,14 @@ dependencies = [
 
 [[package]]
 name = "eventcore-model-contract-fixture"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "eventcore",
 ]
 
 [[package]]
 name = "eventcore-postgres"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "async-stream",
  "eventcore-testing",
@@ -847,7 +847,7 @@ dependencies = [
 
 [[package]]
 name = "eventcore-sqlite"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "async-stream",
  "eventcore-testing",
@@ -869,7 +869,7 @@ dependencies = [
 
 [[package]]
 name = "eventcore-stress"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "clap",
  "eventcore",
@@ -891,7 +891,7 @@ dependencies = [
 
 [[package]]
 name = "eventcore-testing"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "eventcore",
  "eventcore-memory",
@@ -908,7 +908,7 @@ dependencies = [
 
 [[package]]
 name = "eventcore-types"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "futures",
  "glob",

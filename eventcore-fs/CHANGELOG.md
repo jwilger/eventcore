@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v1.0.1
 
 ## [Unreleased]
 
+## [4.0.0](https://github.com/jwilger/eventcore/compare/eventcore-fs-v3.1.0...eventcore-fs-v4.0.0) - 2027-01-01
+
+### Bug Fixes
+
+- *(projection)* account for every selected row before advancing
+- *(projection)* select historical event names and match literal prefixes
+- *(command)* validate no-ops and multi-stream refusals
+- *(fs)* order deep transaction histories without recursion
+- *(fs)* reconcile only explicitly settled branch histories
+- *(fs)* bind cached command state to canonical stream prefixes
+- *(fs)* publish renamed transactions even when bookkeeping fails
+- *(fs)* [**breaking**] validate file projection positions against visible history
+- *(projections)* [**breaking**] distinguish standby contention and fence lost leaders
+- *(stores)* [**breaking**] replay stored JSON incrementally without rounding integers
+- *(stores)* [**breaking**] preserve backend causes and identify the failed operation
+- *(fs)* [**breaking**] converge identical decisions and preflight every fork
+- *(build)* declare and verify Rust 1.95 and document optional APIs
+
+### Documentation
+
+- rewrite the API documentation for every crate
+
+### Features
+
+- *(fs)* refresh an open store after a completed Git merge
+
 ## [3.1.0](https://github.com/jwilger/eventcore/compare/eventcore-fs-v3.0.0...eventcore-fs-v3.1.0) - 2026-12-31
 
 ### Dependencies

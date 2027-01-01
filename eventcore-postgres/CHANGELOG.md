@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v1.0.1
 
 ## [Unreleased]
 
+## [4.0.0](https://github.com/jwilger/eventcore/compare/eventcore-postgres-v3.1.0...eventcore-postgres-v4.0.0) - 2027-01-01
+
+### Bug Fixes
+
+- *(postgres)* finish leadership cleanup without replacing projection results
+- *(projection)* account for every selected row before advancing
+- *(postgres)* deprecate UUID-checkpointed projection runs
+- *(projection)* select historical event names and match literal prefixes
+- *(command)* validate no-ops and multi-stream refusals
+- *(postgres)* [**breaking**] share projector locks and await leadership handoff
+- *(projections)* [**breaking**] distinguish standby contention and fence lost leaders
+- *(stores)* match stream globs consistently before pagination
+- *(stores)* [**breaking**] replay stored JSON incrementally without rounding integers
+- *(postgres)* [**breaking**] isolate migration history and make checkpoint migrations explicit
+- *(stores)* protect SQL event history and allow append-only PostgreSQL roles
+- *(postgres)* verify version conflicts before retrying an insert
+- *(stores)* [**breaking**] preserve backend causes and identify the failed operation
+- *(snapshots)* replay unusable caches before reading stream tails
+- *(postgres)* [**breaking**] distinguish rejected commits and stop projections at safe boundaries
+- *(stores)* preserve command and projection capabilities through wrappers
+- *(api)* expose application types through the facade
+- *(build)* declare and verify Rust 1.95 and document optional APIs
+
+### Documentation
+
+- rewrite the API documentation for every crate
+- retire the old manual and point the READMEs at the guide
+
+### Testing
+
+- isolate PostgreSQL contracts and serialize conflicting nextest cases
+- *(postgres)* observe the failed session disconnect before recovery
+- *(postgres)* hold the unlock reply until the cancellation point
+- *(postgres)* avoid delayed ACK stalls in the commit-loss proxy
+
 ## [3.1.0](https://github.com/jwilger/eventcore/compare/eventcore-postgres-v3.0.0...eventcore-postgres-v3.1.0) - 2026-12-31
 
 ### Dependencies

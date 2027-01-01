@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v1.0.1
 
 ## [Unreleased]
 
+## [4.0.0](https://github.com/jwilger/eventcore/compare/eventcore-examples-v3.1.0...eventcore-examples-v4.0.0) - 2027-01-01
+
+### Bug Fixes
+
+- *(sqlite)* reject configured keys when SQLCipher is unavailable
+- *(postgres)* finish leadership cleanup without replacing projection results
+- *(projection)* account for every selected row before advancing
+- *(projection)* select historical event names and match literal prefixes
+- *(command)* validate no-ops and multi-stream refusals
+- *(fs)* reconcile only explicitly settled branch histories
+- *(fs)* bind cached command state to canonical stream prefixes
+- *(postgres)* [**breaking**] share projector locks and await leadership handoff
+- *(projections)* [**breaking**] distinguish standby contention and fence lost leaders
+- *(stores)* [**breaking**] replay stored JSON incrementally without rounding integers
+- *(postgres)* [**breaking**] isolate migration history and make checkpoint migrations explicit
+- *(stores)* protect SQL event history and allow append-only PostgreSQL roles
+- *(stores)* [**breaking**] preserve backend causes and identify the failed operation
+- *(fs)* [**breaking**] converge identical decisions and preflight every fork
+- *(postgres)* [**breaking**] distinguish rejected commits and stop projections at safe boundaries
+- *(testing)* isolate collectors and reject partial scenario results
+- *(projection)* support guarded replay and cooperative catch-up
+- *(testing)* support replay-only stores and local contract factories
+- *(stores)* preserve command and projection capabilities through wrappers
+- *(api)* expose application types through the facade
+- *(macros)* preserve generic commands and format refusals lazily
+- *(build)* declare and verify Rust 1.95 and document optional APIs
+
+### Documentation
+
+- *(guide)* add the EventCore guide as a tested mdBook
+- rewrite the API documentation for every crate
+- retire the old manual and point the READMEs at the guide
+
+### Features
+
+- *(fs)* refresh an open store after a completed Git merge
+
+### Testing
+
+- *(examples)* bound desk polling by elapsed time
+
 ## [3.1.0](https://github.com/jwilger/eventcore/compare/eventcore-examples-v3.0.0...eventcore-examples-v3.1.0) - 2026-12-31
 
 ### Dependencies
