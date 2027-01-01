@@ -46,9 +46,11 @@ in the program's memory. A second run against the same database therefore
 reports only the two accounts it opened, although the store holds more
 ([#125](https://github.com/jwilger/eventcore/issues/125)).
 
-The program prints the connection string it uses, password included
-([#130](https://github.com/jwilger/eventcore/issues/130)), so keep its output out of shared logs when `DATABASE_URL` holds a
-real credential.
+The connection message shows the host, port and database. It omits the user,
+password and URL query string. Use a `postgres://` or `postgresql://` URL.
+Percent-encode reserved characters in credentials and any `@` in the database
+name. On a connection failure, check `DATABASE_URL` and the server logs; the
+demo does not echo the server's authentication error.
 
 ## What it shows
 

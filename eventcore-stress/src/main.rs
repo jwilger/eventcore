@@ -15,7 +15,8 @@
 //! ```sh
 //! cargo run --release -p eventcore-stress -- contention --concurrency 50 --duration 30s
 //! cargo run --release -p eventcore-stress -- transfers --backend sqlite --iterations 10000
-//! cargo run --release -p eventcore-stress -- run-all --backend postgres --duration 10s
+//! # Create an empty, disposable database named stress first.
+//! POSTGRES_DB=stress cargo run --release -p eventcore-stress -- run-all --backend postgres --duration 10s
 //! cargo run -p eventcore-stress -- --help
 //! ```
 //!
@@ -60,18 +61,14 @@
 //! other backend. `--backend postgres` connects to the server named
 //! by `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`
 //! and `POSTGRES_DB`, which default to the server that `docker-compose up -d`
-//! starts on `localhost:5433`. The program prints the connection string it
-//! builds, password included
-//! ([#130](https://github.com/jwilger/eventcore/issues/130)).
+//! starts on `localhost:5433`. The connection message shows only the host,
+//! port and database. Supply the password as-is, not URL-encoded.
 //!
-//! With the PostgreSQL backend the program first truncates
-//! `eventcore_events` and `eventcore_subscription_versions`, deleting every
-//! event and checkpoint in that database. Point it only at a database whose
-//! contents you can lose. The truncation runs before the scenario applies
-//! EventCore's migrations, so on a database that has never been migrated the
-//! program stops with a "relation does not exist" error
-//! ([#128](https://github.com/jwilger/eventcore/issues/128)); migrate the database
-//! once beforehand.
+//! **Use a disposable PostgreSQL database.** The program applies EventCore's
+//! migrations, then truncates `eventcore_events` and
+//! `eventcore_subscription_versions`, deleting every event and checkpoint.
+//! An empty database needs no setup beyond granting the role permission to
+//! create the schema objects. `run-all` repeats cleanup before `projection`.
 //!
 //! # Reading the report
 //!
@@ -107,16 +104,20 @@ use crate::config::{BackendChoice, StressConfig, parse_duration};
 #[derive(Parser)]
 #[command(
     name = "eventcore-stress",
-    about = "Stress testing tool for EventCore backends"
+    about = "Stress testing tool for EventCore backends",
+    after_help = POSTGRES_HELP
 )]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
 }
 
+const POSTGRES_HELP: &str = "PostgreSQL: set POSTGRES_DB to a disposable database. The tool applies migrations, then deletes all events and checkpoints. Supply POSTGRES_PASSWORD without URL encoding.";
+
 #[derive(Subcommand)]
 enum Commands {
     /// Concurrent single-stream contention test
+    #[command(after_help = POSTGRES_HELP)]
     Contention {
         /// Backend to test against
         #[arg(long, default_value = "memory", value_enum)]
@@ -136,6 +137,7 @@ enum Commands {
     },
 
     /// Concurrent multi-stream transfer test
+    #[command(after_help = POSTGRES_HELP)]
     Transfers {
         /// Backend to test against
         #[arg(long, default_value = "memory", value_enum)]
@@ -159,6 +161,7 @@ enum Commands {
     },
 
     /// Uncontended append test (one stream per task)
+    #[command(after_help = POSTGRES_HELP)]
     Throughput {
         /// Backend to test against
         #[arg(long, default_value = "memory", value_enum)]
@@ -178,6 +181,7 @@ enum Commands {
     },
 
     /// Projection catch-up after concurrent writes
+    #[command(after_help = POSTGRES_HELP)]
     Projection {
         /// Backend to test against
         #[arg(long, default_value = "memory", value_enum)]
@@ -197,6 +201,7 @@ enum Commands {
     },
 
     /// Postgres-only pool saturation test
+    #[command(after_help = POSTGRES_HELP)]
     PoolSaturation {
         /// Backend to test against (anything but postgres skips the scenario)
         #[arg(long, default_value = "postgres", value_enum)]
@@ -216,6 +221,7 @@ enum Commands {
     },
 
     /// Run all applicable scenarios
+    #[command(after_help = POSTGRES_HELP)]
     RunAll {
         /// Backend to test against
         #[arg(long, default_value = "memory", value_enum)]
@@ -248,10 +254,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 duration,
                 iterations,
             };
-            backends::print_backend_info(&backend);
-            if matches!(backend, BackendChoice::Postgres) {
-                backends::clean_postgres_database().await?;
-            }
+            backends::prepare_backend(&backend).await?;
             let report = scenarios::contention::run(&config).await;
             print!("{report}");
         }
@@ -269,10 +272,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 duration,
                 iterations,
             };
-            backends::print_backend_info(&backend);
-            if matches!(backend, BackendChoice::Postgres) {
-                backends::clean_postgres_database().await?;
-            }
+            backends::prepare_backend(&backend).await?;
             let report = scenarios::transfers::run(&config, accounts).await;
             print!("{report}");
         }
@@ -289,10 +289,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 duration,
                 iterations,
             };
-            backends::print_backend_info(&backend);
-            if matches!(backend, BackendChoice::Postgres) {
-                backends::clean_postgres_database().await?;
-            }
+            backends::prepare_backend(&backend).await?;
             let report = scenarios::throughput::run(&config).await;
             print!("{report}");
         }
@@ -309,10 +306,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 duration,
                 iterations,
             };
-            backends::print_backend_info(&backend);
-            if matches!(backend, BackendChoice::Postgres) {
-                backends::clean_postgres_database().await?;
-            }
+            backends::prepare_backend(&backend).await?;
             let report = scenarios::projection::run(&config).await;
             print!("{report}");
         }
@@ -329,10 +323,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 duration,
                 iterations,
             };
-            backends::print_backend_info(&backend);
-            if matches!(backend, BackendChoice::Postgres) {
-                backends::clean_postgres_database().await?;
-            }
+            backends::prepare_backend(&backend).await?;
             if let Some(report) = scenarios::pool_saturation::run(&config).await {
                 print!("{report}");
             }
@@ -349,11 +340,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 duration,
                 iterations: None,
             };
-            backends::print_backend_info(&backend);
-
-            if matches!(backend, BackendChoice::Postgres) {
-                backends::clean_postgres_database().await?;
-            }
+            backends::prepare_backend(&backend).await?;
 
             println!("\n--- Running all scenarios ---\n");
 
@@ -369,7 +356,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Projection needs a clean store to validate correctness
             // (previous scenarios pollute the database with unrelated events)
             if matches!(backend, BackendChoice::Postgres) {
-                backends::clean_postgres_database().await?;
+                backends::prepare_backend(&backend).await?;
             }
             let proj_config = StressConfig {
                 iterations: Some(100),

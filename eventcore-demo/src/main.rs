@@ -16,9 +16,8 @@
 //!
 //! The projector's checkpoint stays in the database between runs and the read
 //! model does not, so each run reports only the accounts it opened itself
-//! ([#125](https://github.com/jwilger/eventcore/issues/125)). The program prints
-//! the connection string it uses, password included
-//! ([#130](https://github.com/jwilger/eventcore/issues/130)).
+//! ([#125](https://github.com/jwilger/eventcore/issues/125)). The connection
+//! message identifies the endpoint and database, not the full URL.
 
 use std::env;
 use std::process::ExitCode;
@@ -30,6 +29,7 @@ use eventcore_demo::{
     AccountHolder, Deposit, MoneyAmount, OpenAccount, TransactionEntry, TransactionHistory,
     TransactionHistoryProjector, Transfer, new_account_id,
 };
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 const DEFAULT_DATABASE_URL: &str = "postgres://postgres:postgres@localhost:5433/postgres";
 
@@ -51,9 +51,37 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         env::var("DATABASE_URL").unwrap_or_else(|_| DEFAULT_DATABASE_URL.to_string());
 
     println!("EventCore bank demo");
-    println!("Connecting to Postgres at {database_url}");
+    // SQLx also accepts opaque URLs, where malformed credentials can end
+    // up in the database path. Require a PostgreSQL URL with an authority
+    // delimiter and no unescaped user-info separator in the path.
+    let invalid_url = "invalid PostgreSQL DATABASE_URL";
+    let (scheme, rest) = database_url.split_once("://").ok_or(invalid_url)?;
+    if !matches!(scheme, "postgres" | "postgresql") {
+        return Err(invalid_url.into());
+    }
+    let target = rest.split(['?', '#']).next().unwrap_or_default();
+    if let Some((_, path)) = target.split_once('/')
+        && path.contains('@')
+    {
+        return Err(invalid_url.into());
+    }
+    let options = database_url
+        .parse::<PgConnectOptions>()
+        .map_err(|_| invalid_url)?;
+    let host = options
+        .get_socket()
+        .and_then(|path| path.to_str())
+        .unwrap_or_else(|| options.get_host());
+    println!(
+        "Connecting to Postgres at {host}:{}/{}",
+        options.get_port(),
+        options.get_database().unwrap_or("(default)"),
+    );
 
-    let store = PostgresEventStore::new(database_url).await?;
+    let pool = PgPoolOptions::new().connect_with(options).await.map_err(
+        |_| "could not connect to PostgreSQL; check DATABASE_URL and server availability",
+    )?;
+    let store = PostgresEventStore::from_pool(pool);
     store.migrate().await;
 
     // Open two accounts on their own streams.

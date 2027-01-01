@@ -730,6 +730,7 @@ dependencies = [
  "eventcore-postgres",
  "nutype",
  "serde",
+ "sqlx",
  "thiserror",
  "tokio",
  "uuid",

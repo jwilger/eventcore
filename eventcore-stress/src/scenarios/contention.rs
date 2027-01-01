@@ -30,13 +30,11 @@ pub async fn run(config: &StressConfig) -> MetricsReport {
             run_inner(config, store).await
         }
         BackendChoice::Postgres => {
-            let conn = crate::backends::postgres_connection_string();
             let store = Arc::new(
-                eventcore_postgres::PostgresEventStore::new(conn)
+                crate::backends::postgres_store(sqlx::postgres::PgPoolOptions::new())
                     .await
                     .expect("failed to connect to PostgreSQL"),
             );
-            store.migrate().await;
             run_inner(config, store).await
         }
     }

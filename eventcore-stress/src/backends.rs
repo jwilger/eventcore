@@ -1,65 +1,69 @@
 //! PostgreSQL connection settings and cleanup for the stress scenarios.
 
 use std::env;
+use std::error::Error;
 
-use sqlx::postgres::PgPoolOptions;
+use eventcore_postgres::PostgresEventStore;
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 
 use crate::config::BackendChoice;
 
-/// Builds the PostgreSQL connection string from `POSTGRES_USER`,
-/// `POSTGRES_PASSWORD`, `POSTGRES_HOST`, `POSTGRES_PORT` and `POSTGRES_DB`.
-///
-/// Unset variables default to `postgres`, `postgres`, `localhost`, `5433` and
-/// `postgres`, the server the repository's `docker-compose.yml` starts.
-pub fn postgres_connection_string() -> String {
-    let port = env::var("POSTGRES_PORT").unwrap_or_else(|_| "5433".to_string());
-    let host = env::var("POSTGRES_HOST").unwrap_or_else(|_| "localhost".to_string());
-    let user = env::var("POSTGRES_USER").unwrap_or_else(|_| "postgres".to_string());
-    let password = env::var("POSTGRES_PASSWORD").unwrap_or_else(|_| "postgres".to_string());
-    let db = env::var("POSTGRES_DB").unwrap_or_else(|_| "postgres".to_string());
-    format!("postgres://{user}:{password}@{host}:{port}/{db}")
+// Keep credentials out of URLs: passwords may contain URL delimiters.
+fn postgres_options() -> Result<PgConnectOptions, Box<dyn Error>> {
+    let port = env::var("POSTGRES_PORT").unwrap_or_else(|_| "5433".into());
+    Ok(PgConnectOptions::new_without_pgpass()
+        .host(&env::var("POSTGRES_HOST").unwrap_or_else(|_| "localhost".into()))
+        .port(port.parse().map_err(|_| "invalid POSTGRES_PORT")?)
+        .username(&env::var("POSTGRES_USER").unwrap_or_else(|_| "postgres".into()))
+        .password(&env::var("POSTGRES_PASSWORD").unwrap_or_else(|_| "postgres".into()))
+        .database(&env::var("POSTGRES_DB").unwrap_or_else(|_| "postgres".into())))
 }
 
-/// Deletes every event and checkpoint from the PostgreSQL database.
-///
-/// Truncates `eventcore_events` and `eventcore_subscription_versions`, so that
-/// a scenario's invariant is checked against its own events only. The triggers
-/// that keep events immutable do not block `TRUNCATE`
-/// ([#79](https://github.com/jwilger/eventcore/issues/79)).
-///
-/// # Errors
-///
-/// Fails if the server cannot be reached or the tables do not exist, which
-/// is the case on a database that was never migrated, because the scenarios
-/// migrate only after this runs
-/// ([#128](https://github.com/jwilger/eventcore/issues/128)).
-pub async fn clean_postgres_database() -> Result<(), Box<dyn std::error::Error>> {
-    let conn = postgres_connection_string();
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&conn)
-        .await?;
-
-    sqlx::query("TRUNCATE TABLE eventcore_events, eventcore_subscription_versions")
-        .execute(&pool)
-        .await?;
-
-    println!("Cleaned PostgreSQL database (truncated eventcore tables)");
-    Ok(())
+// Server authentication errors can quote the login. Don't forward them to the CLI.
+async fn connect(pool: PgPoolOptions, options: PgConnectOptions) -> Result<PgPool, Box<dyn Error>> {
+    pool.connect_with(options).await.map_err(|_| {
+        "could not connect to PostgreSQL; check POSTGRES_* settings and server availability".into()
+    })
 }
 
-/// Prints which backend the run uses, with the connection string for
-/// PostgreSQL, password included
-/// ([#130](https://github.com/jwilger/eventcore/issues/130)).
-pub fn print_backend_info(backend: &BackendChoice) {
+/// Opens a scenario's pool with the same connection settings as cleanup.
+pub async fn postgres_store(pool: PgPoolOptions) -> Result<PostgresEventStore, Box<dyn Error>> {
+    Ok(PostgresEventStore::from_pool(
+        connect(pool, postgres_options()?).await?,
+    ))
+}
+
+/// Reports the target without printing credentials and prepares the backend.
+pub async fn prepare_backend(backend: &BackendChoice) -> Result<(), Box<dyn Error>> {
     match backend {
         BackendChoice::Memory => println!("Using in-memory backend"),
         BackendChoice::Sqlite => println!("Using SQLite in-memory backend"),
         BackendChoice::Postgres => {
+            let options = postgres_options()?;
             println!(
-                "Using PostgreSQL backend at {}",
-                postgres_connection_string()
+                "Using PostgreSQL backend at {}:{}/{}",
+                options.get_host(),
+                options.get_port(),
+                options.get_database().unwrap_or("(default)"),
             );
+            clean_postgres_database(options).await?;
         }
     }
+    Ok(())
+}
+
+/// Applies migrations before clearing the disposable database so that a
+/// fresh database and a previously used one start in the same state.
+/// The immutability triggers do not block `TRUNCATE`
+/// ([#79](https://github.com/jwilger/eventcore/issues/79)).
+async fn clean_postgres_database(options: PgConnectOptions) -> Result<(), Box<dyn Error>> {
+    let pool = connect(PgPoolOptions::new().max_connections(1), options).await?;
+    PostgresEventStore::from_pool(pool.clone())
+        .try_migrate()
+        .await?;
+    sqlx::query("TRUNCATE TABLE eventcore_events, eventcore_subscription_versions")
+        .execute(&pool)
+        .await?;
+    println!("Cleaned PostgreSQL database (truncated eventcore tables)");
+    Ok(())
 }

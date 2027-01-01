@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use eventcore::{RetryPolicy, execute};
-use eventcore_postgres::{MaxConnections, PostgresConfig, PostgresEventStore};
+use sqlx::postgres::PgPoolOptions;
 
 use crate::config::{BackendChoice, StressConfig};
 use crate::domain::{Deposit, new_stream_id, test_amount};
@@ -30,24 +30,16 @@ pub async fn run(config: &StressConfig) -> Option<MetricsReport> {
         }
     }
 
-    let conn = crate::backends::postgres_connection_string();
-
-    // Create store with a very small pool (5 connections)
-    let pg_config = PostgresConfig {
-        max_connections: MaxConnections::new(std::num::NonZeroU32::new(5).expect("5 is non-zero")),
-        acquire_timeout: Duration::from_secs(5),
-        ..PostgresConfig::default()
-    };
-
-    let store = match PostgresEventStore::with_config(&conn, pg_config).await {
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .acquire_timeout(Duration::from_secs(5));
+    let store = match crate::backends::postgres_store(pool).await {
         Ok(s) => Arc::new(s),
         Err(e) => {
             eprintln!("Failed to connect to PostgreSQL: {e}");
             return None;
         }
     };
-
-    store.migrate().await;
 
     let total_successes = Arc::new(AtomicU64::new(0));
     let store_ref = Arc::clone(&store);

@@ -313,4 +313,14 @@ in the first row.
 | `POSTGRES_VERSION` | `docker-compose.yml` | PostgreSQL image tag | `17` |
 
 The rows from `DATABASE_URL` down apply only to work in the EventCore
-repository.
+repository. Both tools print the host, port and database, not the connection
+string. In the demo's `DATABASE_URL`, use `postgres://` or `postgresql://`
+and percent-encode reserved characters in credentials and any `@` in the
+database name. Supply `POSTGRES_PASSWORD` to `eventcore-stress` as plain text.
+For connection failures, check the settings and server logs. The tools do not
+print the server's authentication response.
+
+**Point `eventcore-stress` only at a disposable database.** Create the database
+first. The tool applies migrations, then deletes all events and checkpoints
+before running the requested scenario. The default database is also the one
+used by the demo.

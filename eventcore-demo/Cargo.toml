@@ -26,6 +26,7 @@ eventcore = { path = "../eventcore", features = ["postgres"] }
 eventcore-postgres = { path = "../eventcore-postgres" }
 nutype = { version = "0.7.0", features = ["serde"] }
 serde = { version = "1.0.228", features = ["derive"] }
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio-rustls", "postgres"] }
 thiserror = "2.0.18"
 tokio = { version = "1.52.1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 uuid = { version = "1.23.1", features = ["v7"] }
