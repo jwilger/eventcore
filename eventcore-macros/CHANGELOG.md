@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v1.0.1
 
 ## [Unreleased]
 
+## [4.0.0](https://github.com/jwilger/eventcore/compare/eventcore-macros-v3.1.0...eventcore-macros-v4.0.0) - 2027-01-01
+
+### Documentation
+
+- rewrite the API documentation for every crate
+
 ## [3.1.0](https://github.com/jwilger/eventcore/compare/eventcore-macros-v3.0.0...eventcore-macros-v3.1.0) - 2026-12-31
 
 ### Dependencies
