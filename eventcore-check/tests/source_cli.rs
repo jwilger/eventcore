@@ -158,6 +158,90 @@ fn sources_show_escaped_initial_and_direct_support_not_proof() {
 }
 
 #[test]
+fn origins_and_derivations_answer_only_the_declared_questions() {
+    // Given a screen and a computed property, neither inferable from the names,
+    let model = "apiVersion: teml.org/v-beta-001
+screens: [Desk, Tablet]
+slices:
+  - Issue:
+      trigger: {screen: Desk, x-eventcore-origins: {issued: entered, copy: displayed}}
+      command: {Issue: {issued: date, copy: s}}
+      events: [{Issued: {copy: s, due: date}}]
+      x-eventcore-derived: {Issued: {due: [issued]}}
+      specs:
+        - name: two weeks
+          when: {Issue: {issued: '2027-01-01', copy: c1}}
+          then: [{Issued: {copy: c1, due: '2027-01-15'}}]
+        - name: another loan
+          when: {Issue: {issued: '2027-02-01', copy: c2}}
+          then: [{Issued: {copy: c2, due: '2027-02-15'}}]";
+    // When both questions have explicit answers, then CI can pass and inspect them.
+    let result = run(model, &["--sources", "--exact-givens"]);
+    assert!(result.status.success(), "{result:?}");
+    let out = String::from_utf8(result.stdout).unwrap();
+    assert_eq!(
+        out.matches("declared derivation from When Issue.issued")
+            .count(),
+        2
+    );
+    assert!(out.contains("screen:Desk (entered)"));
+    for (from, to, expected) in [
+        (", copy: displayed", "", "origin of Issue.copy unresolved"),
+        (
+            "trigger: {screen:",
+            "trigger: [{screen:",
+            "screen:Tablet: origin of",
+        ),
+        ("issued: date", "issued: date?", "missing derivation input"),
+        ("due: '2027-02-15'", "due: 12", "incompatible example type"),
+    ] {
+        let mut changed = model.replace(from, to);
+        if to.starts_with("trigger:") {
+            changed = changed.replace("displayed}}", "displayed}}, {screen: Tablet}]");
+        } else if to.ends_with('?') {
+            changed = changed.replace("issued: '2027-02-01', ", "");
+        }
+        let output = run(&changed, &[]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{output:?}"
+        );
+    }
+    // Then misspellings and empty declarations cannot silently disable checks.
+    for (from, to) in [
+        ("copy: displayed", "copy: unknown"),
+        ("copy: displayed", "copies: observed"),
+        ("screen: Desk", "system: Desk"),
+        ("due: [issued]", "due: []"),
+        ("due: [issued]", "due: [unknown]"),
+        ("due: [issued]", "late: [issued]"),
+        ("{Issued: {due:", "{Missing: {due:"),
+    ] {
+        assert_eq!(
+            run(&model.replace(from, to), &[]).status.code(),
+            Some(2),
+            "{to}"
+        );
+    }
+}
+
+#[test]
+fn a_screen_reading_a_view_cannot_declare_command_input_origins() {
+    // Given a reader, not a command trigger,
+    let model = MODEL
+        .replace("systems: [Board]", "systems: [Board]\nscreens: [Desk]")
+        .replace(
+            "view: Card",
+            "view: Card\n      readBy: [{screen: Desk, x-eventcore-origins: {title: entered}}]",
+        );
+    // When the reader claims an input origin, then reject the misplaced declaration.
+    let output = run(&model, &[]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("requires a screen trigger"));
+}
+
+#[test]
 fn sources_disclose_truncation_without_failing_the_model() {
     // Given one more direct copy than the report can display,
     let fields = |value: &str| {

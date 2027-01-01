@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Experimental TEML checker
 
+- Declare screen input origins, computed event properties and separate automation decisions with `x-eventcore-origins`, `x-eventcore-derived` and `x-eventcore-handler`. The latter adds separate handler scenarios and coverage.
+- Limit a shared domain error enum per command with `Binding::with_rejections`. Returning an excluded refusal is an error.
+- Report incomplete analysis even when the 500-finding limit is exceeded.
 - Use `-h`/`--help` and `-V`/`--version` without a model. Flags can follow the path. Unknown flags now produce a usage error; use `--` before a path starting with `-`.
 
 ## [3.1.0](https://github.com/jwilger/eventcore/compare/eventcore-check-v3.0.0...eventcore-check-v3.1.0) - 2026-12-31

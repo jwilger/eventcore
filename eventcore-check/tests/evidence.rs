@@ -649,6 +649,37 @@ fn large_workshops_report_diagnostic_truncation_and_work_limits() {
 }
 
 #[test]
+fn incomplete_analysis_survives_the_finding_cap() {
+    // Given enough unanswered questions to fill the report before the wide view,
+    let mut source = String::from("apiVersion: teml.org/v-beta-001\nviews:\n  - Wide:\n");
+    for i in 0..1_000 {
+        source.push_str(&format!("      value{i}: int\n"));
+    }
+    source.push_str("slices:\n");
+    for i in 0..251 {
+        source.push_str(&format!("  - Read{i}: {{view: Missing}}\n"));
+    }
+    source.push_str("  - Show:\n      view: Wide\n      specs:\n");
+    for i in 0..1_001 {
+        source.push_str(&format!(
+            "        - {{name: case{i}, then: [{{Wide: {{}}}}]}}\n"
+        ));
+    }
+    // When the work budget is also exhausted, including in strict mode,
+    let model = Workflow::parse(&source).unwrap();
+    for findings in [model.check(), model.check_exact_givens()] {
+        // Then both notices survive, separately from the 500 ordinary findings.
+        assert_eq!(findings.len(), 502);
+        assert!(
+            findings[500]
+                .message
+                .contains("additional findings omitted")
+        );
+        assert!(findings[501].message.contains("incomplete analysis"));
+    }
+}
+
+#[test]
 fn declared_optional_and_collection_elements_are_still_typed() {
     let source = APPROVAL
         .replace("revision: s", "revision: 'int[]?'")

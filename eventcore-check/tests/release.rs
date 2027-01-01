@@ -152,6 +152,161 @@ fn application<const USE_COMMIT_TIME: bool>() -> Result<Application, String> {
     Ok(app)
 }
 
+const WITH_HANDLER: &str = "      x-eventcore-handler:
+        name: PublishHandler
+        specs:
+          - name: publish selected work
+            given: []
+            when: {PublishRelease: {release: v1, deployed_at: '2026-11-30T10:00:00Z'}}
+            then: [{ReleasePublished: {release: v1, deployed_at: '2026-11-30T10:00:00Z'}}]
+";
+
+#[tokio::test]
+async fn a_separate_automation_decision_grounds_history_and_runs_the_real_handler()
+-> Result<(), String> {
+    // Given separate selection and handler examples on one automation slice,
+    let source = format!(
+        "{}\n{WITH_HANDLER}",
+        include_str!("fixtures/release.teml.yaml")
+    );
+    let workflow = Workflow::parse(&source)?;
+    let app = application::<false>()?;
+    // When checking the design, contracts and executable examples independently,
+    assert_eq!(workflow.check_exact_givens(), []);
+    assert_eq!(workflow.compare(&app), []);
+    let report = workflow.run(&app, workflow.revision()).await?;
+    // Then the fifth example exercised the handler, not a second selection.
+    assert_eq!(report.findings, []);
+    assert_eq!((report.passed, report.total), (5, 5));
+    assert!(
+        report
+            .traces
+            .contains_key(&("PublishHandler".to_owned(), 0))
+    );
+    assert!(report.coverage.iter().all(|v| v.passed));
+    let wrong = Workflow::parse(&source.replace(
+        "then: [{ReleasePublished: {release: v1",
+        "then: [{ReleasePublished: {release: v2",
+    ))?;
+    let failures = wrong.run(&app, wrong.revision()).await?.findings;
+    assert_eq!(failures.len(), 1);
+    assert!(failures[0].at.contains("x-eventcore-handler"));
+    Ok(())
+}
+
+#[test]
+fn an_automation_cannot_supply_the_history_needed_to_select_its_own_command() {
+    // Given a selector whose only nonempty choice depends on the handler's event,
+    let cycle = r#"apiVersion: teml.org/v-beta-001
+automations: [{Worker: {}}]
+views: [{Queue: {id: s}}]
+slices:
+  - Observe:
+      view: Queue
+      readBy: [{automation: Worker}]
+      specs:
+        - name: observe processed work
+          given: [{Processed: {id: one}}]
+          then: [{Queue: {id: one}}]
+  - Select:
+      trigger: {automation: Worker}
+      command: {Process: {id: s}}
+      events: [{Processed: {id: s}}]
+      views: [Queue]
+      specs:
+        - name: no work
+          given: []
+          then: []
+        - name: process again
+          given: [{Processed: {id: one}}]
+          then: [{Process: {id: one}}]
+      x-eventcore-handler:
+        name: Handle
+        specs:
+          - name: process work
+            given: []
+            when: {Process: {id: one}}
+            then: [{Processed: {id: one}}]"#;
+    // When the decision itself has no prerequisites, neither the empty selection
+    // nor the decision establishes the missing first selection.
+    let workflow = Workflow::parse(cycle).unwrap();
+    assert!(
+        workflow
+            .check()
+            .iter()
+            .any(|f| f.message.contains("Processed: no grounded"))
+    );
+    assert!(
+        workflow
+            .check_exact_givens()
+            .iter()
+            .any(|f| f.message.contains("Processed: no grounded Then"))
+    );
+}
+
+#[test]
+fn automated_history_requires_a_grounded_decision_not_just_work_selection() {
+    // Given a command that depends on the result of a selected command,
+    let source = format!(
+        "{}\n{WITH_HANDLER}  - Archive:
+      trigger: {{system: Pipeline}}
+      command: {{Archive: {{release: s}}}}
+      events: [{{Archived: {{release: s}}}}]
+      specs:
+        - name: archive publication
+          given: [{{ReleasePublished: {{release: v1, deployed_at: '2026-11-30T10:00:00Z'}}}}]
+          when: {{Archive: {{release: v1}}}}
+          then: [{{Archived: {{release: v1}}}}]",
+        include_str!("fixtures/release.teml.yaml")
+    );
+    // Then only an actual handler decision supplies the exact Given.
+    let workflow = Workflow::parse(&source).unwrap();
+    assert_eq!(workflow.check(), []);
+    assert_eq!(workflow.check_exact_givens(), []);
+    // A different selection still grounds the command by name, but not the
+    // exact decision used to establish the downstream history.
+    let mismatch = Workflow::parse(&source.replace(
+        "            - PublishRelease: {release: v1",
+        "            - PublishRelease: {release: v2",
+    ))
+    .unwrap();
+    assert!(
+        !mismatch
+            .check()
+            .iter()
+            .any(|f| f.message.contains("ReleasePublished: no grounded"))
+    );
+    assert!(
+        mismatch
+            .check_exact_givens()
+            .iter()
+            .any(|f| f.message.contains("ReleasePublished: no grounded Then"))
+    );
+    let cycle = source.replace(
+        "            given: []\n            when: {PublishRelease",
+        "            given: [{Archived: {release: v1}}]\n            when: {PublishRelease",
+    );
+    assert!(
+        Workflow::parse(&cycle)
+            .unwrap()
+            .check()
+            .iter()
+            .any(|f| f.message.contains("ReleasePublished: no grounded"))
+    );
+    for invalid in [
+        source.replace("name: PublishHandler", "name: Archive"),
+        source.replace("name: PublishHandler", "name: AnnounceRelease"),
+        source.replace("when: {PublishRelease", "when: {Wrong"),
+        source.replace("then: [{ReleasePublished", "then: [{PublishRelease"),
+        source.replace(
+            "        name: PublishHandler",
+            "        wrong: PublishHandler",
+        ),
+    ] {
+        assert!(Workflow::parse(&invalid).is_err());
+    }
+}
+
 #[tokio::test]
 async fn release_examples_catch_the_wrong_timestamp_source() -> Result<(), String> {
     // Given two equally well-wired applications

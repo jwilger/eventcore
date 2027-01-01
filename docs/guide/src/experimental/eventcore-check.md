@@ -40,8 +40,9 @@ parts it checks, so run the official TEML validator as well. It reads:
   its `specs`, the scenarios.
 - `include`: other files to read as part of the same model.
 
-Everything else in the root file (`metadata`, descriptions, keys that start
-with `x-`) is ignored. Property types are the TEML short names `s` (string),
+Other root keys, including `metadata` and root-level `x-` extensions, are
+ignored. On slices, the checker reads `x-eventcore-origins`,
+`x-eventcore-derived` and `x-eventcore-handler` as described below. Property types are the TEML short names `s` (string),
 `bool`, `int`, `date`, `dt` (date-time) and `g` (a UUID), with a `?` suffix for
 optional and `[]` for a list. `dec`, `any` and inline nested objects are
 reported as "outside the checking profile".
@@ -117,11 +118,21 @@ carries that value, because the command supplies `today` and `LendCopy` adds
 the 21-day loan period. The answer to both findings is "calculated", and the
 model is right.
 
-The tool has no way to record that answer, a known defect
-([#110](https://github.com/jwilger/eventcore/issues/110)), so a model with one
-computed value exits `1` on every run. Review the findings with the people who
-own the model, then gate CI on the list staying the same, as the test later in
-this chapter does, and not on its being empty.
+To record that answer, add this mapping alongside `command` on the `LendCopy`
+slice. This and the other `x-eventcore-` declarations below are experimental
+extensions introduced after 3.1.0.
+
+```yaml
+x-eventcore-derived:
+  CopyLent: {due: [today]}
+  LoanOpened: {due: [today]}
+```
+
+The plain check now exits `0`. The tool checks that each input names a command
+property and is present in every When whose Then asserts the computed field.
+It does not check the formula. Keep testing the actual dates against the code.
+The edit changes the revision: review the new model before updating the pin.
+The test below keeps the original revision to show the two open questions.
 
 Three flags change what is reported. `--grouped` and `--sources` change
 neither the findings nor the exit code.
@@ -129,7 +140,7 @@ neither the findings nor the exit code.
 | Flag | Effect |
 | --- | --- |
 | `--grouped` | Prints each distinct message once, with its number of occurrences and every location beneath it, and adds an `N distinct messages` line to standard output |
-| `--sources` | Lists on standard output each direct source the tool found, up to 500. A source is a coincidence of name, type and value in one example and does not show that the implementation copies the value |
+| `--sources` | Lists up to 500 source candidates on standard output, including declared origins and derivations. Neither a declaration nor an example match proves actual use |
 | `--exact-givens` | Adds a stricter pass, which can add findings. By default an event is *grounded*, and may appear in any Given, once some successful scenario with a grounded history produces an event of that name. With this flag each Given event must also match, property for property, an event asserted in such a scenario's Then. Here it adds four findings, because no scenario lends `copy-8`, for example. Use it when examples are meant to chain; it is noise when they use independent sample data |
 
 ### What the design check looks for
@@ -142,16 +153,40 @@ coverage (a slice with no scenarios, a declared property that no Then asserts)
 and contradiction (the same Given and When with conflicting Thens). The message
 texts are not a stable interface, so do not match on them.
 
-A `screen` trigger on a command with declared properties always raises a
-finding, because a screen alone does not say which values were typed and which
-were displayed. Such a model never exits `0`, a known defect
-([#98](https://github.com/jwilger/eventcore/issues/98)); the example model uses
-a `system` trigger for that reason.
+A screen name alone does not say where command inputs come from. Declare
+`entered`, `observed` or `displayed` on each screen trigger, not on a view's
+`readBy` entry. Each screen still gets a finding for its unanswered fields.
 
-Only the scenarios of a command slice with a declared trigger ground an event.
-An event that an automation slice lists is never grounded, so every such event
-raises a finding and a model with an automation slice never exits `0` either
-([#134](https://github.com/jwilger/eventcore/issues/134)).
+```yaml
+trigger:
+  screen: Desk
+  x-eventcore-origins: {member: entered, copy: displayed, today: observed}
+```
+
+Selecting a command does not ground an event. Give the handler a separate
+change scenario under the automation slice, alongside its selection `specs`.
+For example, in the [release fixture](https://github.com/jwilger/eventcore/blob/main/eventcore-check/tests/fixtures/release.teml.yaml),
+add this to `AnnounceRelease`:
+
+```yaml
+x-eventcore-handler:
+  name: PublishHandler
+  specs:
+    - name: publish selected work
+      given: []
+      when: {PublishRelease: {release: v1, deployed_at: '2026-11-30T10:00:00Z'}}
+      then: [{ReleasePublished: {release: v1, deployed_at: '2026-11-30T10:00:00Z'}}]
+```
+
+The handler uses the slice's command, automation trigger, events and view
+updates. Its unique `name` identifies the separate command binding. Put any
+`x-eventcore-derived` mapping for these events inside `x-eventcore-handler`.
+To ground `ReleasePublished`, both the selection of `PublishRelease` and
+its successful decision need grounded histories. A selector that needs
+`ReleasePublished` to select its first command cannot start that cycle.
+With `--exact-givens`, the selected command's values must also match the
+handler's When to support a downstream Given. Running the selection scenario
+still does not dispatch the command: the handler example runs independently.
 
 In Rust, `Workflow::check()` returns the findings of the plain CLI,
 `Workflow::check_exact_givens()` those of `--exact-givens`, and
@@ -212,10 +247,11 @@ these slices use; the tutorial's `LibraryEvent` has four more.
 `LendCopy` is an ordinary stable-API command with the tutorial's rules, and
 `AcquireCopy` and `JoinLibrary` are written the same way. Where the tutorial
 has a single `LibraryError`, this example has one refusal enum per command. The
-checker treats every variant of a bound refusal type as a refusal of that
-command and asks for a scenario of each, so an error enum shared by all
-commands cannot be bound, a known defect
-([#111](https://github.com/jwilger/eventcore/issues/111)).
+checker asks for a scenario for each variant by default. To share an enum,
+bind the real error type and narrow each command's contract before registering
+it, for example `binding.with_rejections(["AlreadyLent".into()].into())?`.
+Use the serialized variant names. An empty set declares no refusals. An unknown
+name fails at setup, and returning an excluded variant fails the run.
 
 ### Register bindings with a scope
 
@@ -240,7 +276,7 @@ the examples.
 
 A run fails if the code steps outside its scope: an event outside `history`
 reaching `apply`, an output outside `outputs`, an empty result without `no_op`,
-or a refusal that is not a variant of `D`.
+or a refusal outside the declared variants of `D`.
 
 Two more constructors bind the read side. `Binding::view(name, history,
 create, query)` replays the Given events through a fresh projector made by
@@ -381,12 +417,12 @@ directory: no `..`, no `:` or `\`, no symbolic links at any level, and no file
 named twice. An included file cannot include further files and cannot contain
 `metadata` or `apiVersion`. `Workflow::parse` rejects a non-empty `include`.
 
-The design check reports at most 500 findings and then one `diagnostic limit
-exceeded` finding, and lists at most 500 sources
-(`DesignReport::sources_truncated` tells you when it stopped). When a
-comparison budget runs out it stops with an `incomplete analysis` finding,
-unless the 500-finding cap was already reached. Either limit finding means the
-analysis did not finish.
+The design check returns up to 500 ordinary findings. Two extra findings can
+appear together: `diagnostic limit exceeded` means the report omitted further
+findings, and `incomplete analysis` means the comparison budget ran out before
+the check finished. Both count toward exit status 1, even with `--exact-givens`.
+The separate 500-source limit sets `DesignReport::sources_truncated` and does
+not affect exit status.
 
 ## What the checks prove, and what they do not
 

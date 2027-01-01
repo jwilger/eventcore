@@ -278,20 +278,20 @@ impl Workflow {
     ///   document's, or which appears in no Given of the slice;
     /// - for a view: an event in the binding's history whose producing slice
     ///   does not list the view among the views it updates;
-    /// - a refusal a scenario expects that is not a variant of the bound
-    ///   refusal type;
+    /// - a refusal a scenario expects that is missing from the bound refusal
+    ///   type or excluded from this command's declared subset;
     /// - an event, a refusal or a no-op the binding declares for which the
-    ///   slice has no scenario. Every variant of the bound refusal type counts
-    ///   ([#111](https://github.com/jwilger/eventcore/issues/111));
+    ///   slice has no scenario. By default every refusal variant counts;
+    ///   [`crate::Binding::with_rejections`] narrows the selection;
     /// - a scenario that expects an empty success when the binding's scope
     ///   has `no_op` set to `false`;
     /// - a command that more than one automation slice issues.
     ///
-    /// A command binding with no slice of its own is accepted as the handler
-    /// of a command that an automation slice issues. Its command properties,
-    /// events and sources are compared with that slice. No scenario runs a
-    /// handler, so each event in its history and each refusal it declares is
-    /// reported as not covered.
+    /// With `x-eventcore-handler`, the named binding is checked as a separate
+    /// change slice. Otherwise a command binding without its own slice can
+    /// handle work selected by an automation. Its command properties, events
+    /// and sources are compared with that slice, but its history and refusals
+    /// remain uncovered because selection never runs a handler.
     ///
     /// A Given that holds an event outside the binding's history is not a
     /// finding: it may be there to show that the event is not read, which
@@ -299,10 +299,10 @@ impl Workflow {
     pub fn compare(&self, app: &Application) -> Vec<Finding> {
         let mut issues = app.inspect();
         let mut automated: BTreeMap<_, Vec<&Slice>> = BTreeMap::new();
+        let mut selectors = BTreeMap::new();
         for (name, slice) in &self.slices {
             if slice.kind == Kind::Automation {
-                let candidates = automated.entry(&slice.subject).or_default();
-                if let Some(first) = candidates.first() {
+                if let Some(first) = selectors.insert(&slice.subject, slice) {
                     issues.push(Finding::new(
                         &slice.at,
                         format!(
@@ -311,7 +311,9 @@ impl Workflow {
                         ),
                     ));
                 }
-                candidates.push(slice);
+                if slice.handler.is_none() {
+                    automated.entry(&slice.subject).or_default().push(slice);
+                }
             }
             if let Some(c) = app.contract(name) {
                 slice.compare(c, self, &mut issues);

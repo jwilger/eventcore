@@ -20,7 +20,7 @@
 //! | --- | --- |
 //! | `--exact-givens` | Adds the stricter pass of `Workflow::check_exact_givens`, which can add findings. |
 //! | `--grouped` | Prints each distinct message once with its number of occurrences and every location beneath it, and prints the number of distinct messages to standard output. Findings and exit code are unchanged. |
-//! | `--sources` | Lists on standard output the direct sources the check found, up to 500. Findings and exit code are unchanged. |
+//! | `--sources` | Lists on standard output up to 500 source candidates, including declared origins and derivations. Findings and exit code are unchanged. |
 //!
 //! Standard output carries a first line with the model's revision and its
 //! number of scenarios, and a last line with the number of findings. Findings

@@ -45,6 +45,13 @@ producer and reader paths, authority declarations, contradictory examples and
 assertion coverage separately. A screen alone doesn't identify the source of
 its inputs. Ask about them rather than inferring authority from field names.
 
+The experimental reader accepts explicit answers: per-screen input origins,
+named When inputs for computed event properties, and separate decision
+examples for an automated handler. The first two are declarations, not proof
+of authority or of a formula. Only the handler's decision examples can ground
+its events, and only once some grounded example selects the command.
+Selection and decision have independent histories and bindings.
+
 A prototype on a workshop snapshot with 148 examples grounded only 55 of 75
 event types when it unioned the histories required across a slice. Separate
 rules grounded 75: a first sign-in doesn't require the history of a returning
@@ -62,7 +69,9 @@ Compare the selected application with the workflow in both directions,
 including extra bindings and dependencies with no example. Application
 composition, translations, schemas and narrowed scopes are explicit trust
 boundaries. An example exceeding a permitted outcome or fold scope fails.
-An unused declaration does not establish runtime use.
+An unused declaration does not establish runtime use. A command may narrow
+its shared refusal enum to a set of variants. Require examples for the
+selected set and reject an observed refusal outside it.
 
 A command's decision state stays private. Fold actual history with its
 `CommandLogic`, including dynamic stream discovery. Do not reconstruct a

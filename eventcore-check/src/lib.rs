@@ -208,21 +208,13 @@
 //! selectors. Nothing is sandboxed: if that code opens a connection or calls a
 //! service, it does so during the check.
 //!
-//! # Tracked limits
+//! # Declaring scope
 //!
-//! - A finding cannot be acknowledged, so a model with one legitimately
-//!   computed value reports it on every run
-//!   ([#110](https://github.com/jwilger/eventcore/issues/110)).
-//! - Every variant of a bound refusal type counts as a refusal of that command
-//!   and needs a scenario, so an error enum shared between commands cannot be
-//!   bound without findings
-//!   ([#111](https://github.com/jwilger/eventcore/issues/111)).
-//! - The design check always reports a finding for a command with properties
-//!   that is triggered by a screen
-//!   ([#98](https://github.com/jwilger/eventcore/issues/98)).
-//! - The design check never grounds an event that an automation slice lists,
-//!   so a model with such a slice always reports a finding for it
-//!   ([#134](https://github.com/jwilger/eventcore/issues/134)).
+//! Commands that share a refusal enum can use [`Binding::with_rejections`]
+//! to name the variants each may return. A run still fails on an undeclared
+//! refusal. In TEML, declare screen origins and computed properties explicitly
+//! and give an automated handler its own decision examples. A selection alone
+//! never establishes that a command committed events.
 //!
 //! # Guide
 //!

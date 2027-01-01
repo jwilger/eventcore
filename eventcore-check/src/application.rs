@@ -18,9 +18,9 @@ fn output_schema() -> SchemaSettings {
 /// What the checker extracted from one binding: its kind, the Rust types
 /// behind it, and the shapes of everything it accepts and produces.
 ///
-/// A contract is read from the JSON Schemas of the bound types and from the
-/// [`Scope`] given to the `Binding` constructor. It does not depend on any
-/// TEML document. Get one from [`Application::contract`] or
+/// A contract is read from the JSON Schemas of the bound types, the
+/// [`Scope`] and any selection made with [`Binding::with_rejections`]. It does
+/// not depend on any TEML document. Get one from [`Application::contract`] or
 /// [`Application::contracts`] to assert in a test that a type is seen the way
 /// you expect, or to print what a binding declares.
 ///
@@ -49,8 +49,9 @@ pub struct Contract {
     /// event type serializes them. For a view, the one view record. For an
     /// automation, the commands it may select.
     pub outputs: Messages,
-    /// Every variant of the bound refusal type, with its properties. Empty for
-    /// a view or an automation.
+    /// The refusals the command declares, with their properties. By default
+    /// this is every variant of its refusal type; [`Binding::with_rejections`]
+    /// selects a subset. Empty for a view or an automation.
     pub rejections: Messages,
     /// The triggers from [`Scope::sources`].
     pub sources: BTreeSet<String>,
@@ -171,12 +172,10 @@ impl Binding {
     /// `D` is the command's refusal type: an enum implementing
     /// `std::error::Error` that the command returns through
     /// `CommandError::BusinessRuleViolation`. A refusal is recognized by
-    /// downcasting to `D`, never by its message. Every variant of `D` is
-    /// recorded as a refusal of this command, and
-    /// [`teml::Workflow::compare`](teml/struct.Workflow.html#method.compare) asks for a
-    /// scenario of each
-    /// ([#111](https://github.com/jwilger/eventcore/issues/111)). A command
-    /// that never refuses binds an enum with no variants.
+    /// downcasting to `D`, never by its message. By default every variant of
+    /// `D` is declared as a refusal. If commands share an error enum, use
+    /// [`Binding::with_rejections`] to declare only the variants this command
+    /// can return. A command that never refuses can bind an empty enum.
     ///
     /// When run, the binding builds the command from the When, appends the
     /// Given events to a fresh in-memory store, and executes the command once
@@ -273,6 +272,30 @@ impl Binding {
             rejections,
             run,
         })
+    }
+
+    /// Sets the refusals a command may return, by serialized variant name.
+    ///
+    /// After [`Binding::command`] or [`Binding::command_from`], call
+    /// `.with_rejections(["Duplicate".into()].into())?` to declare just
+    /// `Duplicate`. An empty set declares that the command never refuses.
+    /// Each call replaces the previous selection.
+    ///
+    /// TEML comparison and coverage require a scenario for each selected
+    /// refusal. The command still returns the original enum `D`: if it returns
+    /// an unselected variant, [`Application::run`] fails with `undeclared
+    /// domain rejection`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if the binding is not a command or a name is not
+    /// a variant in the serialization schema of `D`.
+    pub fn with_rejections(mut self, names: BTreeSet<String>) -> Result<Self, String> {
+        if self.contract.kind != Kind::Change {
+            return Err("only commands can declare domain rejections".into());
+        }
+        self.contract.rejections = select(&names, &self.rejections)?;
+        Ok(self)
     }
 
     /// Binds a read model as a projector and a query.
@@ -576,11 +599,11 @@ impl Application {
     /// are applied to a fresh projector. The result comes back as an
     /// [`Execution`].
     ///
-    /// After the run, the result is checked against the binding's [`Scope`]:
+    /// After the run, the result is checked against the binding's [`Contract`]:
     /// every Given event that reached `apply` must be in `history`, every
     /// committed event or selected command must be in `outputs` and fit its
     /// declared shape, an empty successful result needs `no_op`, and a refusal
-    /// must be a variant of the bound refusal type. A Given event that never
+    /// must be declared in [`Contract::rejections`]. A Given event that never
     /// reached `apply` is allowed even if its name is outside `history`,
     /// provided it is a variant of the bound event type.
     ///
@@ -642,11 +665,12 @@ impl Binding {
             }
         }
         match &execution.outcome {
-            Outcome::Rejected(fact) => self
-                .rejections
-                .get(&fact.name)
-                .ok_or("undeclared domain rejection")?
-                .validate(fact)?,
+            Outcome::Rejected(fact) => {
+                if !contract.rejections.contains_key(&fact.name) {
+                    return Err("undeclared domain rejection".into());
+                }
+                self.rejections[&fact.name].validate(fact)?;
+            }
             Outcome::Success(items) => {
                 if items.is_empty() && !contract.no_op {
                     return Err("undeclared no-op".into());
