@@ -14,10 +14,10 @@
 //! and the transaction log. It exits with a failure status and a message on
 //! standard error if any step fails.
 //!
-//! The projector's checkpoint stays in the database between runs and the read
-//! model does not, so each run reports only the accounts it opened itself
-//! ([#125](https://github.com/jwilger/eventcore/issues/125)). The connection
-//! message identifies the endpoint and database, not the full URL.
+//! Each run starts with an empty read model, so it replays the whole bank
+//! history, ignoring the previous run's checkpoint. Run one demo at a time
+//! against a dedicated database. The connection message identifies the
+//! endpoint and database, not the full URL.
 
 use std::env;
 use std::process::ExitCode;
@@ -82,7 +82,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         |_| "could not connect to PostgreSQL; check DATABASE_URL and server availability",
     )?;
     let store = PostgresEventStore::from_pool(pool);
-    store.migrate().await;
+    store.try_migrate().await?;
 
     // Open two accounts on their own streams.
     let alice = new_account_id();
@@ -144,7 +144,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Build the read model via projection (separate from the write models).
     let history = Arc::new(Mutex::new(TransactionHistory::default()));
     let projector = TransactionHistoryProjector::new(history.clone());
-    run_projection(projector, &store, ProjectionConfig::default()).await?;
+    // Never resume a durable checkpoint into a newly empty history.
+    run_projection(
+        projector,
+        &store,
+        ProjectionConfig::default().from_beginning(),
+    )
+    .await?;
 
     let history = history
         .lock()
@@ -174,7 +180,7 @@ where
 /// all accounts.
 fn print_report(history: &TransactionHistory) {
     println!();
-    println!("Account balances (from projection):");
+    println!("Account balances (all runs in this store):");
     for account_id in history.account_ids() {
         let holder = history
             .holder_of(account_id)
@@ -191,7 +197,7 @@ fn print_report(history: &TransactionHistory) {
     }
 
     println!();
-    println!("Transaction log (in stream order):");
+    println!("Transaction log (in delivery order):");
     for entry in history.entries() {
         match entry {
             TransactionEntry::Opened { account_id, holder } => {

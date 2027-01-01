@@ -128,9 +128,9 @@ impl TransactionHistory {
 /// The caller keeps a clone of the `Arc` and reads the history after
 /// `run_projection` returns. The projector's name is
 /// `bank-transaction-history`, and the store keeps its checkpoint under that
-/// name. On a durable store the checkpoint outlives the process while the
-/// history does not, so a later run that starts with an empty history
-/// receives only the events recorded since the checkpoint.
+/// name. A fresh history must not resume from a previous process's checkpoint:
+/// use [`eventcore::ProjectionConfig::from_beginning`] on each run, as the
+/// demo does. Resuming would omit every event up to the saved position.
 ///
 /// `apply` never fails. If the mutex is poisoned it drops the event and
 /// returns `Ok`.

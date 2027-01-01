@@ -33,15 +33,23 @@ The command-line program runs the design check on a TEML document (version
 beta-001). It reads the model and never your application code.
 
 ```sh
-cargo install eventcore-check --version 3.1.0 --features experimental-teml --locked
+# From the root of this checkout:
+cargo install --path eventcore-check --features experimental-teml --locked
+eventcore-check --help
+eventcore-check --version
 ```
 
 ```text
-eventcore-check [--exact-givens] [--grouped] [--sources] ROOT.teml.yaml
+eventcore-check [--exact-givens] [--grouped] [--sources] [--] ROOT.teml.yaml
 ```
 
-The program takes exactly one file, and the flags must come before it. It
-prints the document's revision, a SHA-256 fingerprint of the root file and
+Use `-h`/`--help` for usage or `-V`/`--version` for the installed version.
+Both print to standard output without reading a file. These options are new
+since 3.1.0. To check a model, pass exactly one file, with flags before or
+after it. Use `--` before a file name starting with `-`, for example
+`eventcore-check --grouped -- -draft.yaml`. Unknown flags are usage errors.
+
+The program prints the document's revision, a SHA-256 fingerprint of the root file and
 every included file, with the number of scenarios, and ends with a summary
 line. Both go to standard output. Findings go to standard error, one per
 line. Each finding is a question, because the tool cannot tell a mistake from
@@ -56,13 +64,11 @@ the command.
 
 | Exit code | Meaning                                                     |
 | --------- | ----------------------------------------------------------- |
-| `0`       | The file loaded and there are no findings                   |
+| `0`       | No findings, or help or version printed                     |
 | `1`       | The file loaded and there is at least one finding to review |
 | `2`       | Wrong usage, or the input could not be read or was rejected |
 
-There is no `--help` or `--version`; run the program with no arguments to
-print the usage line
-([#97](https://github.com/jwilger/eventcore/issues/97)). The tool has no way
+The tool has no way
 to record that a finding was reviewed and accepted
 ([#110](https://github.com/jwilger/eventcore/issues/110)), so a model with one
 computed value exits `1` on every run. So does a model with an automation

@@ -223,8 +223,6 @@
 //! - The design check never grounds an event that an automation slice lists,
 //!   so a model with such a slice always reports a finding for it
 //!   ([#134](https://github.com/jwilger/eventcore/issues/134)).
-//! - The command-line program treats `--help` and `--version` as a file name
-//!   ([#97](https://github.com/jwilger/eventcore/issues/97)).
 //!
 //! # Guide
 //!

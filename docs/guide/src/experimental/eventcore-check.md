@@ -74,14 +74,15 @@ cargo install --path eventcore-check --features experimental-teml --locked
 ```
 
 ```text
-eventcore-check [--exact-givens] [--grouped] [--sources] ROOT.teml.yaml
+eventcore-check [--exact-givens] [--grouped] [--sources] [--] ROOT.teml.yaml
 ```
 
-The program takes exactly one file, and the flags must come before it; anything
-after the file name is a usage error. There is no `--help` or `--version`:
-either is taken as a file name and reported as unreadable input, a known defect
-([#97](https://github.com/jwilger/eventcore/issues/97)). Run the program with
-no arguments to print the usage line.
+Run `eventcore-check --help` (`-h`) for the options and exit statuses, or
+`eventcore-check --version` (`-V`) for the installed version. Both write to
+standard output without reading a model. To check a model, supply exactly one
+file. Flags can precede or follow it. Put `--` before a name starting with
+`-`, as in `eventcore-check --sources -- -draft.yaml`. Unknown flags and
+missing or extra paths print usage to standard error and exit with `2`.
 
 ```console
 $ eventcore-check library.teml.yaml
@@ -98,7 +99,7 @@ go to standard error, one per line.
 
 | Exit code | Meaning |
 | --- | --- |
-| `0` | The file loaded and there are no findings |
+| `0` | No findings, or help or version printed |
 | `1` | The file loaded and there is at least one finding to review |
 | `2` | Wrong usage, or the input could not be read or was rejected |
 

@@ -36,9 +36,13 @@ fn amount(cents: u32) -> MoneyAmount {
 async fn project_history(store: &InMemoryEventStore) -> TransactionHistory {
     let history = Arc::new(Mutex::new(TransactionHistory::default()));
     let projector = eventcore_demo::TransactionHistoryProjector::new(history.clone());
-    run_projection(projector, store, ProjectionConfig::default())
-        .await
-        .expect("projection to complete");
+    run_projection(
+        projector,
+        store,
+        ProjectionConfig::default().from_beginning(),
+    )
+    .await
+    .expect("projection to complete");
     let guard = history.lock().expect("history mutex not poisoned");
     guard.clone()
 }
