@@ -115,9 +115,16 @@ written:
 {{#include ../../../../eventcore-examples/tests/guide_concepts/domain.rs:lend_copy_struct}}
 ```
 
-The derive works on structs with named fields. Each `#[stream]` field must be
-of type `StreamId`, the attribute takes no arguments, and there must be at
-least one such field; anything else is a compile error that names the problem.
+The derive works on structs with named fields, including structs with lifetime,
+type and const parameters. Mark at least one field with `#[stream]`, without
+arguments. Each marked field must implement `eventcore::StreamIdentity`.
+`StreamId` does so directly. To distinguish a member ID from a copy ID at
+compile time, wrap each in a single-field struct such as
+`#[derive(eventcore::StreamIdentity)] struct CopyId(StreamId);`. The derive
+is available with the default `macros` feature. If the field is a type
+parameter, give it a `StreamIdentity` bound. The generated code clones the
+stream ID, not the wrapper.
+
 If two marked fields hold the same ID at run time, the generated code keeps
 the first and drops the repeat. A command with two copy fields, such as one
 that moves a hold from one copy to another, therefore does not fail when both

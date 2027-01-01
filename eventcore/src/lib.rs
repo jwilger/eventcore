@@ -138,7 +138,7 @@
 //! | [`RetryPolicy`], [`BackoffStrategy`], [`MetricsHook`], [`RetryContext`] | How many times [`execute`] retries, how long it waits, and how to observe it |
 //! | [`ExecutionResponse`] | What a successful [`execute`] returns |
 //! | [`CommandLogic`], [`CommandStreams`], [`StreamDeclarations`], [`StreamResolver`] | The traits and types a command implements |
-//! | `#[derive(Command)]` with `#[stream]` | Implements [`CommandStreams`] from a command's [`StreamId`] fields. Needs the `macros` feature |
+//! | `#[derive(Command)]` with `#[stream]` | Implements [`CommandStreams`] from fields implementing [`trait@StreamIdentity`]. Needs the `macros` feature |
 //! | [`require!`] | Refuses a command from `handle` when a condition is false |
 //! | [`Event`], [`NewEvents`], [`StreamId`] | The trait an event type implements, the events a command returns, and the name of a stream |
 //! | [`CommandError`] | Every way [`execute`] can fail |
@@ -162,11 +162,11 @@
 //!
 //! | Feature | Default | Effect |
 //! | --- | --- | --- |
-//! | `macros` | On | Re-exports `#[derive(Command)]` from `eventcore-macros` |
+//! | `macros` | On | Re-exports `#[derive(Command)]` and `#[derive(StreamIdentity)]` from `eventcore-macros` |
 //! | `postgres` | Off | Adds the `eventcore::postgres` module, a re-export of the `eventcore-postgres` crate |
 //! | `sqlite` | Off | Adds the `eventcore::sqlite` module, a re-export of the `eventcore-sqlite` crate with its default features |
 //! | `sqlite-encryption` | Off | Enables `sqlite` and `eventcore-sqlite/encryption` to link SQLCipher for encryption at rest |
-//! | `experimental-modeling` | Off | Adds the `eventcore::model` module, the `Model*` and `StreamIdentity` derives and the `mapping!` macro. Enables `macros` |
+//! | `experimental-modeling` | Off | Adds the `eventcore::model` module, the `Model*` derives and the `mapping!` macro. Enables `macros` |
 //! | `experimental-model-check` | Off | Adds the model check, `eventcore::model::check`, and the `inventory` dependency. Enables `experimental-modeling` |
 //!
 //! The APIs behind a feature whose name starts with `experimental-` are
@@ -304,15 +304,34 @@ pub const COMMAND_STATE_SNAPSHOT_REFRESH_THRESHOLD: usize = 100;
 // Re-export projection public API
 pub use projection::{ProjectionConfig, ProjectionError, run_projection};
 
-// Re-export Command derive macro when the "macros" feature is enabled (default)
+/// A value that names one stream.
+///
+/// Mark fields implementing this trait with `#[stream]` in a command.
+/// [`StreamId`] implements it directly. With the default `macros` feature,
+/// `#[derive(StreamIdentity)]` delegates to the only field of a newtype.
+/// The command borrows the ID and clones only the [`StreamId`], not its wrapper.
+#[diagnostic::on_unimplemented(
+    message = "EventCore: #[stream] fields must implement StreamIdentity"
+)]
+pub trait StreamIdentity {
+    /// Returns the ID of the stream this value names.
+    fn as_stream_id(&self) -> &StreamId;
+}
+
+impl StreamIdentity for StreamId {
+    fn as_stream_id(&self) -> &StreamId {
+        self
+    }
+}
+
+// Re-export stable derives when the "macros" feature is enabled (default)
 // Users can disable with: eventcore = { version = "...", default-features = false }
 #[cfg(feature = "macros")]
-pub use eventcore_macros::Command;
+pub use eventcore_macros::{Command, StreamIdentity};
 
 #[cfg(feature = "experimental-modeling")]
 pub use eventcore_macros::{
     ModelCommand, ModelEffect, ModelEvent, ModelInput, ModelOutput, ModelReadModel, ModelState,
-    StreamIdentity,
 };
 
 #[cfg(feature = "experimental-modeling")]
@@ -395,10 +414,15 @@ pub use eventcore_sqlite as sqlite;
 ///
 /// # Forms
 ///
-/// `require!(condition, error)` accepts any expression whose type implements
-/// `Into<CommandError>`:
+/// `require!(condition, "format string", ...)` formats a string literal as
+/// [`format!`] does, including inline captures, positional arguments and
+/// named arguments. After 3.1.0, even a literal without additional arguments
+/// is formatted. Write `{{` and `}}` to include literal braces.
 ///
-/// - A string literal or a `String`. The result is a
+/// `require!(condition, error)` accepts a non-literal expression whose type
+/// implements `Into<CommandError>`:
+///
+/// - A `&str` or `String` expression. The result is a
 ///   [`CommandError::BusinessRuleViolation`] that carries only that text.
 /// - A domain error type with a `From` implementation for [`CommandError`],
 ///   normally written with [`CommandError::business_rule_violated`]. The
@@ -407,18 +431,7 @@ pub use eventcore_sqlite as sqlite;
 ///   another.
 /// - A [`CommandError`] value, which is returned unchanged.
 ///
-/// `require!(condition, "format string", arg, ...)` takes a format string
-/// followed by at least one positional argument, formats them as
-/// [`format!`] does, and refuses with the resulting text.
-///
 /// Both forms allow a trailing comma.
-///
-/// A string with no argument after it is the first form and is **not**
-/// formatted, so a captured identifier is not interpolated
-/// ([#117](https://github.com/jwilger/eventcore/issues/117)):
-/// `require!(ok, "have {balance}")` refuses with the text `have {balance}`.
-/// Named arguments (`balance = balance`) are not accepted either. Pass the
-/// value positionally, or format it yourself and use the first form.
 ///
 /// # Examples
 ///
@@ -481,21 +494,24 @@ pub use eventcore_sqlite as sqlite;
 /// assert_eq!(text(preformatted(3)), "3 loans are open");
 /// ```
 ///
-/// A string without arguments is not a format string:
+/// Inline captures also work without any trailing arguments:
 ///
 /// ```
 /// use eventcore::{CommandError, require};
 ///
-/// fn unformatted(open_loans: usize) -> Result<(), CommandError> {
+/// fn captured(open_loans: usize) -> Result<(), CommandError> {
 ///     require!(open_loans < 3, "{open_loans} loans are open");
 ///     Ok(())
 /// }
 ///
-/// let refusal = unformatted(3).expect_err("a refusal");
-/// assert_eq!(refusal.to_string(), "{open_loans} loans are open");
+/// let refusal = captured(3).expect_err("a refusal");
+/// assert_eq!(refusal.to_string(), "3 loans are open");
 /// ```
 #[macro_export]
 macro_rules! require {
+    ($condition:expr, $format:literal $(,)?) => {
+        $crate::require!($condition, ::std::format!($format))
+    };
     ($condition:expr, $error:expr $(,)?) => {
         if !$condition {
             return ::core::result::Result::Err(
@@ -503,13 +519,8 @@ macro_rules! require {
             );
         }
     };
-    ($condition:expr, $format:expr, $($arg:expr),+ $(,)?) => {
-        if !$condition {
-            let message = ::std::format!($format, $($arg),+);
-            return ::core::result::Result::Err(
-                ::core::convert::Into::<$crate::CommandError>::into(message),
-            );
-        }
+    ($condition:expr, $format:expr, $($arg:tt)+) => {
+        $crate::require!($condition, ::std::format!($format, $($arg)+))
     };
 }
 

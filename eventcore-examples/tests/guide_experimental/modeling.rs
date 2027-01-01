@@ -7,8 +7,8 @@ use std::convert::Infallible;
 // ANCHOR: imports
 use eventcore::model::{
     CheckStatus, InMemoryProjectionSink, ModelCommandLogic, ModelEffectApplication,
-    ModelProjection, ModelView, Modeled, ModeledEvents, ProjectionAction,
-    StreamIdentity as AsStreamId, check, checked_projection,
+    ModelProjection, ModelView, Modeled, ModeledEvents, ProjectionAction, check,
+    checked_projection,
 };
 use eventcore::{
     CommandError, Event, ModelCommand, ModelEffect, ModelEvent, ModelInput, ModelOutput,

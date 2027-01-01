@@ -35,7 +35,7 @@ such as `EventReader`.
 | --- | --- | --- | --- |
 | `eventcore` | Facade: `execute`, `run_projection`, retry policy, derives, and re-exports of the types an application names | Applications | Yes |
 | `eventcore-types` | Shared vocabulary: the `EventStore`, `EventReader`, `CheckpointStore`, and `ProjectorCoordinator` traits and every type in their signatures | Backend implementers; applications in the cases above | Yes |
-| `eventcore-macros` | Procedural macros: `#[derive(Command)]` and the experimental modeling derives | Nobody directly; reached through `eventcore` | Yes |
+| `eventcore-macros` | Procedural macros: `Command`, `StreamIdentity` and the experimental modeling derives | Nobody directly; reached through `eventcore` | Yes |
 | `eventcore-memory` | In-memory event store, checkpoint store, and projector coordinator. Needs no external service | Applications, for tests and development | Yes |
 | `eventcore-fs` | File-based event store that a `git` repository can version and merge | Applications | Yes |
 | `eventcore-postgres` | PostgreSQL event store, checkpoint store, advisory-lock coordinator, and transactional projection runner | Applications, usually through the `postgres` feature of `eventcore` | Yes |
@@ -56,7 +56,7 @@ A crate that does not appear in this table defines no features.
 
 | Crate | Feature | Default | Effect |
 | --- | --- | --- | --- |
-| `eventcore` | `macros` | On | Re-exports `#[derive(Command)]` from `eventcore-macros` |
+| `eventcore` | `macros` | On | Re-exports the `Command` and `StreamIdentity` derives from `eventcore-macros` |
 | `eventcore` | `postgres` | Off | Adds the `eventcore::postgres` module, a re-export of `eventcore-postgres` |
 | `eventcore` | `sqlite` | Off | Adds the `eventcore::sqlite` module, a re-export of `eventcore-sqlite` with its default features |
 | `eventcore` | `sqlite-encryption` | Off | Enables `sqlite` and `eventcore-sqlite/encryption` for encryption at rest |
@@ -95,7 +95,8 @@ These are the application imports at the crate root in development after
 | `ProjectionConfig` | Struct | `eventcore` | |
 | `ProjectionError` | Enum | `eventcore` | |
 | `require!` | Macro | `eventcore` | |
-| `Command` | Derive macro | `eventcore-macros` | `macros` |
+| `Command`, `StreamIdentity` | Derive macros | `eventcore-macros` | `macros` |
+| `StreamIdentity` | Trait | `eventcore` | |
 | `CommandLogic` | Trait | `eventcore-types` | |
 | `CommandStreams` | Trait | `eventcore-types` | |
 | `CommandError` | Enum | `eventcore-types` | |
@@ -130,7 +131,7 @@ These are the application imports at the crate root in development after
 | `postgres` | Module | `eventcore-postgres` | `postgres` |
 | `sqlite` | Module | `eventcore-sqlite` | `sqlite` |
 | `model` | Module | `eventcore` | `experimental-modeling` |
-| `ModelInput`, `ModelCommand`, `ModelEvent`, `ModelState`, `ModelReadModel`, `ModelEffect`, `ModelOutput`, `StreamIdentity` | Derive macros | `eventcore-macros` | `experimental-modeling` |
+| `ModelInput`, `ModelCommand`, `ModelEvent`, `ModelState`, `ModelReadModel`, `ModelEffect`, `ModelOutput` | Derive macros | `eventcore-macros` | `experimental-modeling` |
 | `mapping!` | Macro | `eventcore-macros` | `experimental-modeling` |
 
 ## Types only in `eventcore-types`

@@ -22,7 +22,7 @@ The macro system separates infrastructure concerns (stream declarations) from do
 
 ### `#[derive(Command)]`
 
-**Input:** A struct with `#[stream]`-annotated `StreamId` fields.
+**Input:** A named-field struct with `#[stream]` fields. The generated impl preserves lifetimes, type and const parameters and the `where` clause.
 
 **Output:** A `CommandStreams` implementation that returns `StreamDeclarations` from the annotated fields.
 
@@ -39,10 +39,16 @@ struct TransferMoney {
 // Generates:
 impl CommandStreams for TransferMoney {
     fn stream_declarations(&self) -> StreamDeclarations {
-        StreamDeclarations::try_from_streams(vec![
-            self.source_account.clone(),
-            self.dest_account.clone(),
-        ]).expect("stream declarations validated at construction")
+        let mut streams = Vec::new();
+        for id in [
+            StreamIdentity::as_stream_id(&self.source_account).clone(),
+            StreamIdentity::as_stream_id(&self.dest_account).clone(),
+        ] {
+            if !streams.contains(&id) {
+                streams.push(id);
+            }
+        }
+        StreamDeclarations::try_from_streams(streams).expect("nonempty, distinct streams")
     }
 }
 ```
@@ -50,7 +56,7 @@ impl CommandStreams for TransferMoney {
 **Validation (compile-time errors):**
 
 - At least one `#[stream]` field required
-- `#[stream]` fields must be `StreamId` type (supports qualified paths)
+- `#[stream]` fields implement `StreamIdentity`, directly or through the single-field newtype derive. Both stable and modeled commands use this trait.
 - Only named structs (no tuple or unit structs)
 - `#[stream]` attribute takes no parameters
 
@@ -62,7 +68,7 @@ Ergonomic early-return for business rule validation in `handle()` methods:
 require!(balance >= amount, "insufficient-funds");
 // Expands to:
 if !(balance >= amount) {
-    return Err(Into::<CommandError>::into("insufficient-funds"));
+    return Err(Into::<CommandError>::into(format!("insufficient-funds")));
 }
 ```
 
@@ -70,7 +76,7 @@ The error argument is anything implementing `Into<CommandError>`. Typed error
 enums (with a `From<MyError> for CommandError` impl) are preferred over string
 literals.
 
-Supports format strings: `require!(cond, "need {}, have {}", need, have)`
+String literals are format strings, even without trailing arguments. For example, `require!(cond, "need {n}, have {have}", n = need)` formats only on refusal. Use `{{` and `}}` for literal braces. Non-literal message expressions are not formatted again.
 
 Events are produced by returning `NewEvents` from `handle()`; there is no
 `emit!` macro.

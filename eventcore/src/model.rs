@@ -193,24 +193,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[used]
 static EXPERIMENTAL_MODELING_RUNTIME_SENTINEL: &[u8] = b"EVENTCORE_EXPERIMENTAL_MODELING_RUNTIME";
 
-/// A value that names one stream.
-///
-/// A `#[stream]` field of a modeled command may have any type that implements
-/// this trait, which lets an application give each kind of stream its own
-/// newtype. [`StreamId`] implements it, and `#[derive(StreamIdentity)]`
-/// implements it for a single-field struct that wraps another implementor.
-///
-/// **Experimental:** see the [module documentation](self).
-pub trait StreamIdentity {
-    /// Returns the ID of the stream this value names.
-    fn as_stream_id(&self) -> &StreamId;
-}
-
-impl StreamIdentity for StreamId {
-    fn as_stream_id(&self) -> &StreamId {
-        self
-    }
-}
+// Preserve the original path for applications using modeled commands.
+pub use crate::StreamIdentity;
 
 /// A type that stands for one field of one modeled type.
 ///

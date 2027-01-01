@@ -33,7 +33,7 @@ traits even when the version numbers match.
 
 | Crate | Flag | Also enables | What it adds |
 | --- | --- | --- | --- |
-| `eventcore` | `experimental-modeling` | `macros` | The modeling layer: the `eventcore::model` module, the `Model*` and `StreamIdentity` derives, and the `mapping!` macro |
+| `eventcore` | `experimental-modeling` | `macros` | The modeling layer: the `eventcore::model` module, the `Model*` derives, and the `mapping!` macro |
 | `eventcore` | `experimental-model-check` | `experimental-modeling` | The model check: `eventcore::model::check` and its report types. Adds the `inventory` dependency |
 | `eventcore-check` | `experimental-check` | | The library API: bind real commands and projectors, inspect their contracts, and run Given/When/Then examples against them |
 | `eventcore-check` | `experimental-teml` | `experimental-check` | Reading and checking TEML event model documents, comparing them with a bound application, and the `eventcore-check` command-line program |

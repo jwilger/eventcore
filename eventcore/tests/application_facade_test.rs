@@ -43,6 +43,51 @@ async fn direct_reads_and_projection_settings_need_only_the_facade() -> Result<(
     Ok(())
 }
 
+#[cfg(feature = "macros")]
+#[test]
+fn commands_use_the_underlying_stream_without_cloning_domain_ids() {
+    use eventcore::{Command, CommandStreams, StreamIdentity};
+
+    // Given two non-Clone domain identifiers and a generic command
+    #[derive(StreamIdentity)]
+    struct CopyId(StreamId);
+    #[derive(StreamIdentity)]
+    struct LoanId {
+        copy: CopyId,
+    }
+    struct MemberId(StreamId);
+    impl StreamIdentity for MemberId {
+        fn as_stream_id(&self) -> &StreamId {
+            &self.0
+        }
+    }
+    #[derive(Command)]
+    struct Lend<T: StreamIdentity> {
+        #[stream]
+        loan: LoanId,
+        #[stream]
+        member: T,
+        #[stream]
+        copy: StreamId,
+    }
+    let copy = StreamId::try_new("copy-1").unwrap();
+    let member = StreamId::try_new("member-2").unwrap();
+    let command = Lend {
+        loan: LoanId {
+            copy: CopyId(copy.clone()),
+        },
+        member: MemberId(member.clone()),
+        copy: copy.clone(),
+    };
+
+    // When the command declares both wrappers and the duplicate raw ID
+    let streams = command.stream_declarations();
+
+    // Then first occurrence wins even across different field types.
+    assert_eq!(streams.iter().collect::<Vec<_>>(), [&copy, &member]);
+    assert_eq!(command.loan.as_stream_id(), &copy);
+}
+
 #[test]
 fn validation_errors_can_be_named_and_matched() {
     // Given invalid inputs, when each constructor rejects one,

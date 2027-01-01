@@ -62,7 +62,13 @@ A string error is the short form. `CommandError` implements `From<String>` and
 `From<&str>`, so `require!(condition, "message")`, the formatting form
 `require!(condition, "have {}, need {}", have, need)`, and
 `Err("message".into())` all produce a `BusinessRuleViolation` that carries
-only text. `JoinLibrary` refuses a blank name this way:
+only text. `require!` formats a string literal like `format!`, including
+inline captures (`"have {have}"`) and named arguments (`"need {n}", n = need`).
+When upgrading from 3.1.0, double any literal braces (`{{` and `}}`) even
+in messages with no trailing arguments. A variable holding a `String` or
+`&str` is passed through unchanged. Formatting runs only on refusal.
+
+`JoinLibrary` refuses a blank name this way:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_concepts/errors.rs:string_error}}

@@ -173,7 +173,9 @@ continues to the `Ok` at the end, and the events in it are appended to the
 stream.
 
 `require!` also accepts a message in place of a typed error, with optional
-format arguments. `JoinLibrary`, which enrolls a member, uses both forms. It
+format arguments. String literals work like `format!`: `"have {balance}"`
+inserts the value of `balance`. `JoinLibrary`, which enrolls a member, uses
+both messages and typed errors. It
 goes in `src/join_library.rs`:
 
 ```rust,ignore

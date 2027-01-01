@@ -105,7 +105,9 @@ needs to know which copy and what its title is. This also goes in
 `#[derive(Command)]` reads the `#[stream]` attributes and generates the code
 that tells EventCore which streams this command works with. The derive applies
 to a struct with named fields, at least one field must be marked `#[stream]`,
-and a marked field must have the type `StreamId`.
+and each marked field must implement `StreamIdentity`. Here we use `StreamId`
+directly; [typed IDs](../concepts/streams.md#declaring-the-streams-a-command-uses)
+work too.
 
 [`CommandLogic`](https://docs.rs/eventcore/latest/eventcore/trait.CommandLogic.html)
 is the part you write. `Event` is the type of the events in the command's

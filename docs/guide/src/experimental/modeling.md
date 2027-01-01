@@ -74,7 +74,9 @@ The example is the library's acquisition slice: the desk enters a barcode and a
 title, and the library records that it owns the copy.
 
 A modeled command's `#[stream]` fields may be any type that implements
-`eventcore::model::StreamIdentity`. `StreamId` implements it; a newtype per
+`eventcore::StreamIdentity`, the same trait as for `#[derive(Command)]`.
+The earlier `eventcore::model::StreamIdentity` path still works.
+`StreamId` implements it; a newtype per
 kind of stream makes a copy's stream and a member's stream different Rust
 types. Derive the trait on a single-field struct that wraps a `StreamId` or
 another `StreamIdentity`:

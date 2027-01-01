@@ -1,4 +1,4 @@
-// trybuild compile-fail fixture: #[stream] must target StreamId, not domain wrappers.
+// A domain value is not a stream unless it implements StreamIdentity.
 // Exercised via tests/trybuild.rs.
 use eventcore::Command;
 

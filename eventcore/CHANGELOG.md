@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v1.0.1
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `require!` formats string literals even without trailing arguments and accepts named arguments. `"have {balance}"` now captures `balance`; use `"have {{balance}}"` to keep the braces, or pass an already constructed message as a variable. Typed errors are unchanged ([#117](https://github.com/jwilger/eventcore/issues/117)).
+- `#[derive(Command)]` supports generic structs and `#[stream]` fields implementing `StreamIdentity`. The trait is available at the crate root and the derive with `macros`; the existing `model::StreamIdentity` path remains available with `experimental-modeling` ([#119](https://github.com/jwilger/eventcore/issues/119), [#146](https://github.com/jwilger/eventcore/issues/146)).
+
 ## [3.1.0](https://github.com/jwilger/eventcore/compare/eventcore-v3.0.0...eventcore-v3.1.0) - 2026-12-31
 
 ### Dependencies
