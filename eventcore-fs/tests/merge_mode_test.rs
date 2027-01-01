@@ -9,7 +9,7 @@
 use std::fs;
 use std::path::Path;
 
-use eventcore_fs::{FileEventStore, FsConfig, FsyncPolicy, ResolutionOutcome};
+use eventcore_fs::{FileEventStore, FsConfig, FsEventStoreError, FsyncPolicy, ResolutionOutcome};
 use eventcore_types::{Event, EventStore, StreamId, StreamVersion, StreamWrites, collect_events};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
@@ -699,6 +699,180 @@ async fn reconcile_can_decline_a_fork() {
 }
 
 #[tokio::test]
+async fn a_foreign_branch_blocks_all_callbacks_and_writes_before_reconciliation() {
+    #[derive(Clone, Serialize, Deserialize)]
+    struct Count {
+        stream: StreamId,
+        value: u64,
+    }
+    impl Event for Count {
+        fn stream_id(&self) -> &StreamId {
+            &self.stream
+        }
+        fn event_type_name() -> &'static str {
+            "Count"
+        }
+    }
+    // Given: both forks have decodable roots, but one branch continues
+    // with a different schema after its root.
+    let a = TempDir::new().expect("a");
+    let b = TempDir::new().expect("b");
+    let notes = StreamId::try_new("a/notes").expect("id");
+    let counts = StreamId::try_new("b/counts").expect("id");
+    for root in [&a, &b] {
+        let store = FileEventStore::open(root.path()).expect("open");
+        append(&store, &notes, 0, "note").await;
+        append(&store, &counts, 0, "root").await;
+    }
+    let continuation = {
+        let store = FileEventStore::open(a.path()).expect("a");
+        let writes = StreamWrites::new()
+            .register_stream(counts.clone(), StreamVersion::new(1))
+            .expect("register")
+            .append(Count {
+                stream: counts.clone(),
+                value: 1,
+            })
+            .expect("append");
+        let _ = store.append_events(writes).await.expect("commit");
+        fs::read_dir(a.path().join("events"))
+            .expect("files")
+            .map(|file| file.expect("file").path())
+            .find(|path| {
+                fs::read_to_string(path)
+                    .expect("read")
+                    .contains("\"Count\"")
+            })
+            .expect("continuation")
+    };
+    union_events(b.path(), a.path());
+    let store = FileEventStore::open(a.path()).expect("merge");
+    let before = store.detect_forks().expect("before");
+    assert_eq!(before.len(), 2);
+    // When: a resolver requests Note for every fork.
+    let calls = std::cell::Cell::new(0);
+    let error: FsEventStoreError = store
+        .reconcile::<Note, _>(|_| {
+            calls.set(calls.get() + 1);
+            ResolutionOutcome::Resolve(Vec::new())
+        })
+        .await
+        .expect_err("not a Note");
+    // Then: even the first fork is untouched and the files are intact.
+    assert_eq!(calls.get(), 0, "unexpected callback before {error}");
+    assert!(
+        matches!(error, FsEventStoreError::BranchDecode { stream_id, transaction_id, source }
+        if stream_id == counts && continuation.ends_with(format!("{transaction_id}.jsonl")) && source.is_data())
+    );
+    store.refresh().await.expect("refresh");
+    assert_eq!(store.detect_forks().expect("after"), before);
+    assert_eq!(
+        fs::read_dir(a.path().join("events"))
+            .expect("files")
+            .count(),
+        5
+    );
+}
+
+#[tokio::test]
+async fn declines_retain_distinct_reasons_for_each_fork_on_one_stream() {
+    // Given: two conflicting versions of the same stream.
+    let a = TempDir::new().expect("a");
+    let b = TempDir::new().expect("b");
+    let stream = StreamId::try_new("notes").expect("stream");
+    for root in [&a, &b] {
+        let store = FileEventStore::open(root.path()).expect("open");
+        append(&store, &stream, 0, "start").await;
+        append(&store, &stream, 1, "end").await;
+    }
+    union_events(b.path(), a.path());
+    let store = FileEventStore::open(a.path()).expect("merge");
+    let forks = store.detect_forks().expect("forks");
+    // When: the resolver declines each for a different reason.
+    let report = store
+        .reconcile::<Note, _>(|fork| {
+            ResolutionOutcome::Unresolvable(format!(
+                "inspect version {}",
+                fork.base_version().into_inner()
+            ))
+        })
+        .await
+        .expect("decline");
+    // Then: the report preserves both reasons without persisting decisions.
+    assert_eq!(report.unresolved_streams(), &[stream.clone(), stream]);
+    assert_eq!(report.unresolved_forks().len(), 2);
+    for (i, refusal) in report.unresolved_forks().iter().enumerate() {
+        assert_eq!(refusal.fork(), &forks[i]);
+        assert_eq!(refusal.reason(), format!("inspect version {i}"));
+    }
+    store.refresh().await.expect("refresh");
+    assert_eq!(store.detect_forks().expect("after"), forks);
+}
+
+#[tokio::test]
+async fn independent_matching_decisions_write_identical_files_and_distinct_event_ids() {
+    // Given: two unrelated replicas that have exchanged all their files.
+    let a = TempDir::new().expect("a");
+    let b = TempDir::new().expect("b");
+    let account = StreamId::try_new("account").expect("id");
+    for root in [&a, &b] {
+        let store = FileEventStore::open(root.path()).expect("open");
+        append(&store, &account, 0, "opened").await;
+        append(&store, &account, 1, "follow-up").await;
+    }
+    union_events(a.path(), b.path());
+    union_events(b.path(), a.path());
+
+    // When: both settle the first fork with two equal events, the next with none.
+    for root in [&a, &b] {
+        let store = FileEventStore::open(root.path()).expect("merged");
+        let report = store
+            .reconcile::<Note, _>(|fork| {
+                let n = if fork.base_version() == StreamVersion::new(0) {
+                    2
+                } else {
+                    0
+                };
+                ResolutionOutcome::Resolve(vec![
+                    Note {
+                        stream_id: account.clone(),
+                        text: "credit".into()
+                    };
+                    n
+                ])
+            })
+            .await
+            .expect("resolve");
+        assert_eq!(report.resolved_count(), 2);
+        let live = canonical_texts(&store, &account).await;
+        store.refresh().await.expect("unique identities");
+        assert_eq!(canonical_texts(&store, &account).await, live);
+        assert_eq!(live.iter().filter(|text| *text == "credit").count(), 2);
+        let status = store.status().expect("status");
+        assert!(status.is_clean());
+        assert!(status.replica_conflicts().is_empty());
+    }
+    // Then: even Git's add/add comparison sees the very same paths and bytes.
+    let files = |root: &Path| {
+        fs::read_dir(root.join("events"))
+            .expect("files")
+            .map(|file| {
+                let file = file.expect("entry");
+                (file.file_name(), fs::read(file.path()).expect("read"))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let left = files(a.path());
+    let right = files(b.path());
+    assert_eq!(left.len(), 6);
+    assert_eq!(
+        left.keys().collect::<Vec<_>>(),
+        right.keys().collect::<Vec<_>>()
+    );
+    assert!(left == right, "same file names but different bytes");
+}
+
+#[tokio::test]
 async fn merge_of_merges_converges_and_terminates() {
     let dir_a = TempDir::new().expect("temp a");
     let dir_b = TempDir::new().expect("temp b");
@@ -721,7 +895,7 @@ async fn merge_of_merges_converges_and_terminates() {
     union_events(dir_a.path(), dir_b.path());
     union_events(dir_b.path(), dir_a.path());
 
-    // Both clones reconcile the SAME fork independently → two merge nodes.
+    // Different decisions on the same fork must remain distinguishable.
     {
         let a = FileEventStore::open(dir_a.path()).expect("a");
         let _ = a
@@ -740,7 +914,7 @@ async fn merge_of_merges_converges_and_terminates() {
             .reconcile::<Note, _>(|context| {
                 ResolutionOutcome::Resolve(vec![Note {
                     stream_id: context.stream_id().clone(),
-                    text: "merged".to_string(),
+                    text: "alternative".to_string(),
                 }])
             })
             .await
@@ -756,6 +930,11 @@ async fn merge_of_merges_converges_and_terminates() {
         !store.detect_forks().expect("detect").is_empty(),
         "two independent reconciliations are themselves a fork"
     );
+
+    let texts = canonical_texts(&store, &account).await;
+    for decision in ["merged", "alternative"] {
+        assert_eq!(texts.iter().filter(|text| *text == decision).count(), 1);
+    }
 
     // Reconciling recursively terminates at a single resolved head.
     let _ = store

@@ -175,37 +175,31 @@ place** and surfaces the affected stream as in-conflict via `status()`
 (ADR-0045). It never silently picks a winner. An unreconciled fork is a visible,
 queryable state — not a corruption and not a hidden default. The application (or
 a human operating it) can return later with a resolver that _can_ decide.
+`ReconcileReport::unresolved_forks()` returns each declined `Fork` and its
+reason in callback order, even for multiple forks on a stream. The reason is
+neither logged nor persisted. `unresolved_streams()` is the corresponding
+list of stream IDs.
 
 ### Resolver output must be a pure function of its `ForkContext`
 
-It is a **documented requirement** that a `ForkResolver`'s output be a pure
-function of its `ForkContext`. ADR-0039 guarantees that every clone computes the
-same linear _order_ and therefore the same `ForkContext` for a given fork; the
-_content_ of the merge converges across clones **only if** the resolver maps
-that identical `ForkContext` to an identical resolution command. A resolver that
-consults wall-clock time, a random source, machine-local configuration, or any
-input outside its `ForkContext` will produce different merge events on different
-clones. The failure mode is benign but real: divergent merge transactions are
-themselves concurrent, so they form a _further_ fork that the same mechanism
-must reconcile again — convergence is delayed, not lost, but a non-pure resolver
-can prevent the system from ever reaching a single head while writers race.
-Purity is the application's obligation; the library documents it as the
-precondition for content convergence.
+Independent clones with the same complete history and the same ordered,
+byte-identical serialized decisions write identical paths and bytes, even
+for empty decisions. Git union therefore records each such decision once.
+ADR-0053 specifies how decision identity replaces local time and randomness.
+Purity alone is insufficient: differing tips, event order, map key order or
+writer encodings can produce distinct decisions. Concurrent writes to the
+same stream at the same base then fork. Coordinate writers in these cases;
+no historical events or ordinary commands are deduplicated.
 
 ### Schema-version skew blocks reconcile loudly
 
-Per ADR-0035, event variants evolve as enum variants, and replicas may run
-different versions of the event enum at reconcile time. Folding `ancestor_state`
-and running the resolution command both require deserializing the peer
-branches' events. If a replica encounters an event variant it cannot
-deserialize — a peer recorded events using a newer schema this replica does not
-yet understand — it **cannot** fold the history to the fork point and therefore
-cannot reconcile correctly. The default posture is to **block reconcile loudly**
-with an upgrade-required error rather than attempt a partial or guessed fold.
-Silently skipping undeserializable events would fold an incomplete
-`ancestor_state` and produce a wrong resolution. General upcasting (ADR-0035
-territory) is out of scope here; until it exists, the safe behavior is to refuse
-and tell the operator to upgrade.
+Decode and hold every `ForkContext<E>` before any callback or write. If
+any branch payload cannot be presented as `E`, return
+`FsEventStoreError::BranchDecode` with the stream, transaction and source.
+The caller may need a broader event type or an upgrade, not a file repair.
+This costs memory proportional to all contexts but prevents partial progress
+on decode failure. Subsequent decisions commit separately; serialization or
+I/O errors can leave earlier decisions in place.
 
 ## Consequences
 
@@ -232,9 +226,8 @@ and tell the operator to upgrade.
 - **No silent corruption.** `Unresolvable` surfaces conflicts through
   `status()`; convergence requires an explicit, recorded decision, never a
   hidden default.
-- **Convergence is well-defined and self-healing.** With pure resolvers,
-  content converges; even with imperfect resolvers the worst case is a further
-  reconcilable fork, not data loss.
+- **Matching decisions converge.** Identical histories and identical serialized
+  decisions yield one file per decision, not one per writer.
 
 ### Negative
 
@@ -248,9 +241,9 @@ and tell the operator to upgrade.
   path must be kept behaviorally faithful to the command pattern, and the
   duplication is a maintenance cost justified only by keeping the shared types
   stub-shaped.
-- **Schema skew hard-blocks reconciliation.** Until upcasting exists, a fleet of
-  replicas on mismatched event-enum versions cannot reconcile and must be
-  upgraded first. This is the safe choice but it is operationally rigid.
+- **Incompatible payloads block reconciliation.** The chosen event type must
+  decode all relevant branch events. Replicas need not run the same version
+  if their types can read those payloads.
 - **Resolver authors carry real cognitive load.** Writing a correct resolver
   requires understanding the `ForkContext`, the purity requirement, and (per
   ADR-0043) the read-side compensation/idempotence obligation. This is

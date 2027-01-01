@@ -210,7 +210,8 @@ Joining the histories in an ordinary append leaves the fork unsettled. See
 **Fork resolver.** The function passed to `FileEventStore::reconcile` that
 decides whether to settle a fork and what events, if any, to add. It sees
 the forked stream's events on each divergent branch, not their shared
-history. It is unrelated to a stream resolver. See
+history. The store decodes all fork contexts before the first callback.
+A fork resolver is unrelated to a stream resolver. See
 [Settle forks with a resolver](../how-to/file-store.md#settle-forks-with-a-resolver).
 
 **Given/When/Then.** The form of a state change's scenario: given these events
@@ -332,7 +333,8 @@ the rebuilt projector runs under a new name. See
 **Reconciliation.** Recording an explicit decision about a file-store fork.
 A resolution transaction marks the stream, base version and exact set of
 competing transaction IDs it settles. It can carry events or just the
-decision. See [Settle forks with a resolver](../how-to/file-store.md#settle-forks-with-a-resolver).
+decision. Given the same complete history, matching decisions with the same
+serialized events in order produce [identical files](../how-to/file-store.md#when-two-clones-resolve-the-same-fork).
 
 **Refusal.** The outcome of a command whose `handle` found that the request
 breaks a business rule. No event is recorded. For a single stream, `execute`
@@ -353,7 +355,8 @@ separately from forks; they do not affect `is_clean()` or block reconciliation.
 
 **Replica identity.** The UUID that identifies one clone of a file store as a
 writer, also called its replica ID: `FsConfig::with_replica_id` sets it and
-`FileEventStore::replica_id` returns it. See
+`FileEventStore::replica_id` returns it. Ordinary appends use this ID;
+fork resolutions use a synthetic ID. See
 [Store events in files and merge with git](../how-to/file-store.md#replica-identity-and-copied-directories).
 
 **Retry.** Another attempt at a command after a version conflict. `execute`
@@ -473,6 +476,11 @@ database transaction. See
 external system is recorded as an event in your own system's terms. In
 EventCore it is adapter code that parses the input and executes a command. See
 [Event modeling](../foundations/event-modeling.md#translation).
+
+**Unresolved fork.** A fork left open when the resolver returns
+`ResolutionOutcome::Unresolvable(reason)`. `ReconcileReport::unresolved_forks()`
+lists each such fork and its reason. Only the report keeps the reason. See
+[Settle forks with a resolver](../how-to/file-store.md#settle-forks-with-a-resolver).
 
 **Upcasting.** Transforming stored events of an old shape into a new shape as
 they are read. EventCore has no hook for it; old shapes are handled with serde

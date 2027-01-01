@@ -341,8 +341,10 @@ files only after `refresh().await` or reopening. An additive merge gives previou
 unseen events new positions. A checkout that removes transactions can leave
 stale data or cause a resumed projector to skip a restored event. Rebuild
 from scratch when switching histories, or use separate working directories
-and models. Reconciliation can add events, but a decision with no events
-changes fork status without advancing a projector's position.
+and models. Reconciliation can add events. Merging an [identical resolution
+file](../how-to/file-store.md#when-two-clones-resolve-the-same-fork) already
+present adds no new events. A decision without events changes fork status
+without advancing a projector's position.
 [Store events in files and merge with git](../how-to/file-store.md#ordering-after-a-merge)
 has the details.
 

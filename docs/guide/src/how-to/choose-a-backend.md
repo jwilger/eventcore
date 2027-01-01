@@ -100,8 +100,8 @@ as an issue tracker inside a repository or a local-first application that
 synchronizes through `git push` and `git pull`. Within one directory it is a
 single-writer store that reads every transaction file when it opens, so it
 suits histories of thousands of commands better than millions. Routine
-merge checks use the index built at open. Resolving an actual fork still
-requires tracing the branches and reading their events.
+merge checks use the index built at open. `reconcile` must decode the
+branches of every open fork before calling your resolver.
 
 The [default durability policy](file-store.md#open-a-store) requires a Unix
 filesystem that supports directory sync. On Windows, choose another backend
@@ -110,9 +110,12 @@ if writes must survive a power loss.
 Choose it only if your domain can tolerate conflicting decisions until you
 [reconcile them](file-store.md#merge-two-clones). A local version check
 covers read-only streams, but a merge detects competing writes, not stale
-reads on another clone. An ordinary append never settles a fork. Have one
-clone record explicit decisions and share them through git. If you need to
-prevent a double loan rather than settle one later, use a shared store.
+reads on another clone. An ordinary append never settles a fork. On the
+same complete history, [matching resolutions](file-store.md#when-two-clones-resolve-the-same-fork)
+with byte-identical events in the same order produce identical files. If
+inputs or versions differ, have one clone settle the forks and share the
+files. Always run compensating commands just once. If you need to prevent
+a double loan rather than settle one later, use a shared store.
 
 **Upgrading from 3.1.0:** [Review existing forks](file-store.md#upgrading-an-existing-store)
 before resolving them automatically. Earlier settlements have no marker,

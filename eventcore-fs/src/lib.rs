@@ -47,9 +47,8 @@
 //! copy the findings rather than walking the history. Reviewing a fork still
 //! requires identifying its divergent writes and reading their files.
 //!
-//! Merging is the reason to choose this store, and it has tracked defects that
-//! decide how you may merge. Read [Merging clones](#merging-clones) before you
-//! build on it.
+//! See [Merging clones](#merging-clones) for the synchronization steps and
+//! the guarantees for independent decisions.
 //!
 //! # Example
 //!
@@ -110,7 +109,7 @@
 //!
 //! | Path under the root | Contents | Commit to git |
 //! | --- | --- | --- |
-//! | `events/` | One JSON Lines file per append, named after a UUIDv7 | Yes |
+//! | `events/` | One JSON Lines file per transaction, named by UUID | Yes |
 //! | `.gitignore`, `.gitattributes` | Written on first open if absent, never overwritten | Yes |
 //! | `.eventcore/` | Replica identity, its fingerprint, command-state snapshots | No |
 //! | `index/` | The order in which this clone first saw each event | No |
@@ -120,8 +119,8 @@
 //! | `.lock` | The store lock | No |
 //!
 //! The generated `.gitignore` excludes everything marked "No". Each transaction
-//! file starts with a header line that names the clone that wrote it (its
-//! *replica identity*), the newest transactions that clone knew at the time
+//! file starts with a header line that names a *replica identity*, the newest
+//! transactions the writer knew at the time
 //! (its *parents*), and the base version of each stream written. A resolution
 //! also names the fork and the branch writes reviewed, even if no events
 //! follow. Every following line is one event. A file is
@@ -168,8 +167,8 @@
 //!
 //! # Replica identity
 //!
-//! Every clone that writes stamps its transactions with a replica identity, a
-//! UUID kept in `.eventcore/replica_id`. Concurrent writes with one identity
+//! Ordinary appends use fresh UUIDv7 transaction and event IDs and the replica
+//! UUID kept in `.eventcore/replica_id`. Concurrent appends with one identity
 //! can mean a copied directory or two branches in one clone. Check
 //! [`StoreStatus::replica_conflicts`] for these warnings; neither case blocks
 //! detection or resolution of actual stream forks. A `git clone` does not copy
@@ -178,6 +177,12 @@
 //! root's path and the inode of `<root>/.git`, and is regenerated when the
 //! fingerprint changes. [`FsConfig::with_replica_id`] describes when to set the
 //! identity yourself.
+//!
+//! Resolutions instead use content-derived UUIDv8 transaction, event and
+//! synthetic replica IDs. The timestamp comes from the parent headers, not
+//! the clock. These fields cannot identify who decided or when. Identical
+//! histories and serialized decisions produce identical files; see
+//! [`FileEventStore::reconcile`] for the limits of this guarantee.
 //!
 //! # Projections
 //!
@@ -203,7 +208,7 @@
 //! | [`FileCheckpointStore`] | Projector checkpoints as files. |
 //! | [`FileProjectorCoordinator`], [`FileLeadershipGuard`] | Projector leadership through file locks. |
 //! | [`StoreStatus`], [`Fork`], [`ReplicaConflict`], [`DanglingTransaction`], [`IntegrityFailure`], [`TransactionId`] | What a store reports about its merged history. |
-//! | [`ForkContext`], [`BranchView`], [`ResolutionOutcome`], [`ReconcileReport`] | The fork resolver's input, answer and result. |
+//! | [`ForkContext`], [`BranchView`], [`ResolutionOutcome`], [`ReconcileReport`], [`UnresolvedFork`] | The fork resolver's input, answer and result. |
 //! | [`FsEventStoreError`], [`FsCheckpointError`], [`FsCoordinationError`] | Errors. |
 //!
 //! The crate has no feature flags.
@@ -211,8 +216,7 @@
 //! # Further reading
 //!
 //! [Store events in files and merge with git](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/file-store.md) walks
-//! through the git workflow, a startup sequence that works around the defects
-//! above, and projections after a merge.
+//! through the git workflow, startup checks and projections after a merge.
 //! [Choose a backend](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/choose-a-backend.md) compares the four
 //! backends.
 
@@ -244,7 +248,7 @@ pub use coordination::{FileCheckpointStore, FileLeadershipGuard, FileProjectorCo
 pub use error::{FsCheckpointError, FsCoordinationError, FsEventStoreError};
 pub use merge::{
     BranchView, DanglingTransaction, Fork, ForkContext, IntegrityFailure, ReconcileReport,
-    ReplicaConflict, ResolutionOutcome, StoreStatus, TransactionId,
+    ReplicaConflict, ResolutionOutcome, StoreStatus, TransactionId, UnresolvedFork,
 };
 
 use config::Roots;
@@ -279,8 +283,7 @@ struct Shared {
 /// history: [`refresh`](Self::refresh), [`status`](Self::status), [`detect_forks`](Self::detect_forks),
 /// [`reconcile`](Self::reconcile) and
 /// [`topology_generation`](Self::topology_generation). The
-/// [crate documentation](crate) explains the model behind them and the tracked
-/// defects that limit their use.
+/// [crate documentation](crate) explains the model and its limits.
 #[derive(Clone, Debug)]
 pub struct FileEventStore {
     shared: Arc<Shared>,
@@ -610,7 +613,7 @@ impl EventStore for FileEventStore {
                     Ok((entry.stream_id.as_ref().to_owned(), entry.event_type, data))
                 })
                 .collect::<Result<Vec<_>, EventStoreError>>()?;
-            let (envelopes, new_events) = build_envelopes(&index, items);
+            let (envelopes, new_events) = build_envelopes(&index, items, |_| Uuid::now_v7());
 
             let header = TransactionHeader {
                 format_version: FORMAT_VERSION,
@@ -905,8 +908,8 @@ impl EventReader for FileEventStore {
 }
 
 impl FileEventStore {
-    /// Returns the replica identity this store stamps on the transactions it
-    /// writes.
+    /// Returns the replica identity this store stamps on ordinary appends.
+    /// Reconciliation uses a synthetic identity derived from the decision.
     ///
     /// It is the value given to [`FsConfig::with_replica_id`], or else the one
     /// kept in `.eventcore/replica_id`.
@@ -1027,20 +1030,24 @@ impl FileEventStore {
     /// `handle` checks them against your business rules. They may belong to
     /// any stream. An empty list marks the fork settled with nothing to add.
     ///
-    /// Limitations:
-    /// - The reason given with `Unresolvable` is discarded ([#83](https://github.com/jwilger/eventcore/issues/83)).
-    /// - Independent resolutions that write the same stream from the same base
-    ///   fork on the next merge ([#82](https://github.com/jwilger/eventcore/issues/82)). Empty decisions do not.
+    /// On identical histories, identical serialized answers in the same order
+    /// produce byte-identical files, even on independent clones. Different tips,
+    /// output order or JSON bytes (including map key order) can yield separate
+    /// transactions and new forks. Existing decisions are not rewritten.
+    /// Declined forks and reasons are returned in [`ReconcileReport::unresolved_forks`]
+    /// for this call only.
     ///
     /// # Errors
     ///
     /// - [`FsEventStoreError::Corrupted`] before invoking any resolver if
     ///   [`Self::status`] reports missing parents or rejected files. Restore
     ///   the complete history and refresh or reopen before retrying.
-    /// - [`FsEventStoreError::Corrupted`] if a branch event does not
-    ///   deserialize as `E`, which stops the call with earlier forks already
-    ///   resolved ([#84](https://github.com/jwilger/eventcore/issues/84)), or if a resolution event cannot be
-    ///   serialized.
+    /// - [`FsEventStoreError::BranchDecode`] if any branch event does not
+    ///   deserialize as `E`. All contexts are decoded and held in memory
+    ///   before any resolver call or write. Use a compatible event type.
+    /// - [`FsEventStoreError::Corrupted`] if a resolution event cannot be
+    ///   serialized. Each decision commits separately: serialization and I/O
+    ///   errors do not roll back earlier decisions.
     /// - [`FsEventStoreError::InitFailed`] if the resolution cannot be written
     ///   or flushed. A directory flush can fail after the decision is visible;
     ///   check [`Self::status`] before retrying.
@@ -1165,8 +1172,8 @@ impl FileEventStore {
             index.merge.forks.clone()
         };
 
-        let mut resolved = 0usize;
-        let mut unresolved: Vec<StreamId> = Vec::new();
+        // No application callback or decision until *every* branch decodes.
+        let mut pending = Vec::with_capacity(forks.len());
         for fork in forks {
             let decision = {
                 let index = self.read_index(&generation)?;
@@ -1176,9 +1183,18 @@ impl FileEventStore {
                 }
             };
             let context = self.build_fork_context::<E>(&decision)?;
+            pending.push((decision, context));
+        }
+
+        let mut resolved = 0usize;
+        let mut unresolved = Vec::new();
+        for (decision, context) in pending {
             match resolver(&context) {
-                ResolutionOutcome::Unresolvable(_reason) => {
-                    unresolved.push(decision.fork.stream_id);
+                ResolutionOutcome::Unresolvable(reason) => {
+                    unresolved.push(UnresolvedFork {
+                        fork: decision.fork,
+                        reason,
+                    });
                 }
                 ResolutionOutcome::Resolve(events) => {
                     self.write_merge_transaction(decision, &events)?;
@@ -1188,6 +1204,10 @@ impl FileEventStore {
         }
         Ok(ReconcileReport {
             resolved,
+            streams: unresolved
+                .iter()
+                .map(|entry| entry.fork.stream_id.clone())
+                .collect(),
             unresolved,
         })
     }
@@ -1232,11 +1252,10 @@ impl FileEventStore {
                 for envelope in envelopes {
                     if envelope.stream_id == fork.stream_id().as_ref() {
                         let event = serde_json::from_str::<E>(envelope.event_data.get()).map_err(
-                            |error| FsEventStoreError::Corrupted {
-                                path: path.clone(),
-                                detail: format!(
-                                    "branch event does not match resolver type: {error}"
-                                ),
+                            |source| FsEventStoreError::BranchDecode {
+                                stream_id: fork.stream_id().clone(),
+                                transaction_id: TransactionId::new(id),
+                                source,
                             },
                         )?;
                         events.push(event);
@@ -1260,8 +1279,6 @@ impl FileEventStore {
         decision: Decision,
         events: &[E],
     ) -> Result<(), FsEventStoreError> {
-        let transaction_id = Uuid::now_v7();
-
         let mut items = Vec::with_capacity(events.len());
         for event in events {
             let event_data = serde_json::value::to_raw_value(event)
@@ -1286,14 +1303,47 @@ impl FileEventStore {
                     .entry(key.clone())
                     .or_insert_with(|| index.stream_head(key));
             }
-            let (envelopes, new_events) = build_envelopes(&index, items);
+            // The same complete history and serialized answer must produce
+            // identical paths AND bytes, independently of the deciding clone.
+            let created_at = index
+                .tips
+                .iter()
+                .map(|id| &index.headers[id].created_at)
+                .max()
+                .expect("a fork has at least one tip")
+                .clone();
+            let identity = serde_json::to_vec(&(
+                FORMAT_VERSION,
+                &index.tips,
+                &created_at,
+                &decision,
+                &stream_bases,
+                &items,
+            ))
+            .map_err(|error| FsEventStoreError::Corrupted {
+                path: self.shared.roots.root.clone(),
+                detail: format!("failed to encode decision: {error}"),
+            })?;
+            let digest = Sha256::digest(identity);
+            let derive_id = |role: &[u8], ordinal: usize| {
+                let hash = Sha256::new()
+                    .chain_update(b"eventcore-fs/decision/v1/")
+                    .chain_update(role)
+                    .chain_update(digest)
+                    .chain_update((ordinal as u64).to_be_bytes())
+                    .finalize();
+                uuid::Builder::from_custom_bytes(hash[..16].try_into().expect("SHA-256 prefix"))
+                    .into_uuid()
+            };
+            let (envelopes, new_events) =
+                build_envelopes(&index, items, |i| derive_id(b"event", i));
             let header = TransactionHeader {
                 format_version: FORMAT_VERSION,
-                transaction_id,
-                replica_id: self.shared.replica_id,
+                transaction_id: derive_id(b"transaction", 0),
+                replica_id: derive_id(b"replica", 0),
                 parent_transaction_ids: index.tips.clone(),
                 resolves: Some(decision),
-                created_at: chrono::Utc::now().to_rfc3339(),
+                created_at,
                 stream_bases,
                 content_hash: None,
             };
@@ -1322,7 +1372,7 @@ impl FileEventStore {
         let final_path = roots.event_path(transaction_id);
         let fsync = self.shared.config.fsync;
         let durability = match replace_file(
-            &roots.tmp_path(transaction_id),
+            &roots.tmp_path(),
             &final_path,
             &roots.events,
             body.as_bytes(),
@@ -1344,15 +1394,7 @@ impl FileEventStore {
         let generation = self.current_index()?;
         let mut index = generation.write().map_err(|_| self.index_poisoned())?;
         index.record_header(header);
-        let mut new_entries: Vec<(Uuid, u64)> = Vec::with_capacity(new_events.len());
-        for indexed in new_events {
-            index
-                .streams
-                .entry(indexed.stream_id.clone())
-                .or_default()
-                .push(indexed.clone());
-            new_entries.push(index.ingest_appended(indexed));
-        }
+        let new_entries = index.ingest_appended(new_events);
         if index.ingestion_error.is_none()
             && let Err(error) = index.log.persist(roots, &new_entries, fsync)
         {

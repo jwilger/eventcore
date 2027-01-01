@@ -29,8 +29,8 @@ The variant name is the outer key and the fields are its object. The
 document carries no version number, and the type name belongs to the enum,
 not the variant.
 
-The two read paths fail differently when that JSON no longer fits the Rust
-type. A command deserializes every event in the streams it reads, whatever
+Commands and projections fail differently when that JSON no longer fits the
+Rust type. A command deserializes every event in the streams it reads, whatever
 type name they were stored under; one that fails ends the command with
 `EventStoreError::DeserializationFailed`, and every later command on that
 stream fails the same way until the code is fixed.
@@ -41,6 +41,13 @@ If one fails to decode, the default `Projector::on_decode_error` stops the
 run with `ProjectionError::Failed` before saving that position. A projector
 can [skip the event](projections-in-production.md#when-the-event-cannot-be-decoded),
 but once that position is saved, fixing the decoder will not bring it back.
+
+For the file store, also check the [fork resolver](file-store.md#settle-forks-with-a-resolver).
+`reconcile::<E, _>` needs one `E` that can decode every open fork's branch
+events. One incompatible payload returns `FsEventStoreError::BranchDecode`
+before any callback or write. A change that preserves readability but
+changes serialized key order can still cause two versions of a resolver to
+[write different decisions](file-store.md#when-two-clones-resolve-the-same-fork).
 
 A safe change preserves the stored type name, keeps every old document
 readable and preserves its meaning. The table assumes the default decode

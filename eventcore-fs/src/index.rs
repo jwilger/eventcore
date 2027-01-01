@@ -118,14 +118,39 @@ impl Index {
         Some(&self.by_ingestion[offset + 1..])
     }
 
-    /// Extend the same visible prefix used on reopen and return the assignment
-    /// the caller must persist to the ingestion log.
-    pub(crate) fn ingest_appended(&mut self, indexed: IndexedEvent) -> (Uuid, u64) {
-        let event_id = indexed.event_id;
-        let seq = self.log.allocate(event_id);
-        let position = self.delivery_prefix.push(seq, event_id);
-        self.by_ingestion.push((position, indexed));
-        (event_id, seq)
+    /// Ordinary appends extend the visible prefix. Repeating a deterministic
+    /// decision after checkout can instead restore previously hidden events,
+    /// even before the current cursor. Rebuild once for that whole batch.
+    pub(crate) fn ingest_appended(&mut self, events: Vec<IndexedEvent>) -> Vec<(Uuid, u64)> {
+        let mut assignments = Vec::with_capacity(events.len());
+        let mut restored = false;
+        for indexed in events {
+            self.streams
+                .entry(indexed.stream_id.clone())
+                .or_default()
+                .push(indexed.clone());
+            let id = indexed.event_id;
+            let position = if self.log.seq_of(&id).is_some() {
+                restored = true;
+                Uuid::nil() // replaced below while still holding the write lock
+            } else {
+                let seq = self.log.allocate(id);
+                assignments.push((id, seq));
+                self.delivery_prefix.push(seq, id)
+            };
+            self.by_ingestion.push((position, indexed));
+        }
+        if restored {
+            let sequence =
+                |event: &IndexedEvent| self.log.seq_of(&event.event_id).expect("assigned event");
+            self.by_ingestion
+                .sort_unstable_by_key(|(_, event)| sequence(event));
+            self.delivery_prefix = DeliveryPrefix::default();
+            for (position, event) in &mut self.by_ingestion {
+                *position = self.delivery_prefix.push(sequence(event), event.event_id);
+            }
+        }
+        assignments
     }
 }
 
@@ -297,6 +322,7 @@ fn build_index(
 pub(crate) fn build_envelopes(
     index: &Index,
     items: Vec<(String, &'static str, Box<RawValue>)>,
+    event_id_at: impl Fn(usize) -> Uuid,
 ) -> (Vec<EventEnvelope>, Vec<IndexedEvent>) {
     let mut added: HashMap<String, usize> = HashMap::new();
     let mut envelopes: Vec<EventEnvelope> = Vec::with_capacity(items.len());
@@ -306,7 +332,7 @@ pub(crate) fn build_envelopes(
         let offset = added.entry(key.clone()).or_insert(0);
         *offset += 1;
         let stream_version = head + *offset;
-        let event_id = Uuid::now_v7();
+        let event_id = event_id_at(envelopes.len());
         envelopes.push(EventEnvelope {
             record: EventRecord::Event,
             event_id,

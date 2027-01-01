@@ -20,7 +20,7 @@ without any identity having been copied.
   in-memory view of older headers by checking the event envelopes.
 - Missing parents or rejected files leave the surviving history readable
   for diagnosis (ADR-0046), but block appends and reconciliation until
-  restoration and reopen. Otherwise the head count could reuse a surviving
+  restoration and refresh or reopen. Otherwise the head count could reuse a surviving
   writer's historical base and invalidate the cached report.
 - A fork groups transactions that wrote the same stream from the same base.
   Present one branch per competing transaction, in transaction ID order.
@@ -38,13 +38,34 @@ without any identity having been copied.
   application needing command checks can run commands first, inspect the
   result, and then acknowledge the reviewed fork with an empty resolution.
   A multi-stream transaction stays atomic, but the application decides each
-  stream's dispute separately. Coordinate which clone records the decision:
-  independent resolutions can still produce duplicate events ([#82](https://github.com/jwilger/eventcore/issues/82)).
+  stream's dispute separately. Preflight every fork before invoking any
+  resolver. Return declined forks and reasons to the caller only (ADR-0042).
+- On the same complete history, recording the same serialized decisions in
+  the same order produces identical files. Unlike ordinary appends, these
+  transactions use a synthetic replica identity and timestamp. Different
+  histories or serialized results can still duplicate compensation or fork.
 - Check adjacent transactions for each replica in canonical order. If each
   descends from the previous one, transitivity establishes a chain. Report
   breaks as `StoreStatus::replica_conflicts()`; a warning is not proof of a
   copied identity, does not block reconciliation and does not affect
   `is_clean()`. Check provisioning when branch history cannot explain it.
+
+## Decision identity (amendment)
+
+For each decision, hash the compact JSON tuple of format version, ordered
+parent IDs, the lexicographically greatest parent `created_at` string, the
+`resolves` marker, sorted written-stream bases and ordered events (stream,
+routing name, raw single-line JSON) with SHA-256. Derive each UUIDv8 from
+the first 16 bytes of SHA-256 over `eventcore-fs/decision/v1/`, the role
+(`transaction`, `replica` or `event`), the binary digest and a big-endian
+u64 ordinal (zero except for the zero-based event index), setting the UUID
+version and variant bits. Reuse the selected parent timestamp verbatim.
+Neither the timestamp nor the replica identifies the operator. Ordinary
+appends retain UUIDv7 and the local replica ID.
+
+This applies even to empty decisions. The encoding, including JSON key order,
+is part of the contract. Coordinate resolver and writer upgrades and share
+commands once; this does not deduplicate earlier files or ordinary appends.
 
 ## Consequences
 

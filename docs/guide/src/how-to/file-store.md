@@ -19,15 +19,16 @@ on two git branches in the same clone.
 
 `eventcore` does not re-export the file store. Depend on it directly, and on
 `eventcore-types` if you run projections, for the traits you implement on a
-[wrapper](#run-a-projection). The version requirements below also admit
-3.1.0. Check the version Cargo selected: 3.1.0 lacks the decision marker
-and `StoreStatus::replica_conflicts()`.
+[wrapper](#run-a-projection). This chapter describes the development branch,
+not the 3.1 release. In particular, `FsEventStoreError::BranchDecode` breaks
+exhaustive matches and requires a major release. Until then, use the same
+Git revision for all three crates. Commit `Cargo.lock` to pin that revision.
 
 ```toml
 [dependencies]
-eventcore = "3.1"
-eventcore-fs = "3.1"
-eventcore-types = "3.1"
+eventcore = { git = "https://github.com/jwilger/eventcore", branch = "main" }
+eventcore-fs = { git = "https://github.com/jwilger/eventcore", branch = "main" }
+eventcore-types = { git = "https://github.com/jwilger/eventcore", branch = "main" }
 ```
 
 ## Open a store
@@ -77,7 +78,7 @@ to finish or reopen the store before deciding whether to resubmit. Retrying
 at the same expected version cannot commit the same write twice; running
 `execute` again can, since it reads a fresh version.
 
-`with_replica_id` sets the identifier this clone stamps on its transactions.
+`with_replica_id` sets the identifier this clone stamps on ordinary appends.
 [Replica identity](#replica-identity-and-copied-directories) says when you
 need it.
 
@@ -100,20 +101,27 @@ library/
 └── .lock                 the store lock
 ```
 
-Each append that carries events produces exactly one file in `events/`,
-named after a fresh UUIDv7, however many streams it writes to, and the file
-appears by a rename, so a multi-stream write is whole or absent. A command
+An ordinary append with events produces one file in `events/`, however many
+streams it writes to. The transaction and each event get fresh UUIDv7 IDs.
+The filename is the transaction ID followed by `.jsonl`. The file appears
+by a rename, so a multi-stream write is whole or absent. A command
 [without events](../concepts/command-execution.md#commands-that-emit-nothing)
 checks every expected version against this clone's history but creates no
-transaction file. A fork resolution always creates one, even when the
-resolver returns no events: the decision itself must reach other clones.
+transaction file. A resolution always creates one, even for an empty
+`Resolve`: the decision itself must reach other clones.
 
-The file is JSON Lines. Its header identifies the writing replica and lists
-all known tips of the transaction graph as parents. `stream_bases` records the
-version of each stream the transaction **writes**, just before the write.
-A resolution header also names the fork it settles in `resolves`. Each
-following line is one event. The store computes stream order and versions
-from the graph of parents when it opens.
+The file is JSON Lines. Its header lists all known tips of the transaction
+graph as parents. `stream_bases` records the version of each stream the
+transaction **writes**, just before the write. A resolution header also
+names the fork it settles in `resolves`. Each following line is one event.
+The store computes stream order and versions from the graph when it opens.
+
+For a resolution, the store derives UUIDv8 transaction and event IDs from
+the decision's contents and history. Even two equal events in one decision
+get distinct IDs. The replica ID is synthetic and the timestamp comes from
+the parent transactions, not the writing clone's clock. That lets
+[matching decisions](#when-two-clones-resolve-the-same-fork) produce the
+same file. Do not use those fields to identify who resolved a fork or when.
 
 New transactions preserve JSON integers such as `u128::MAX` without first
 converting them to floating point. This also applies to resolution events.
@@ -228,7 +236,20 @@ which operations to suspend until the double loan is settled.
 
 ### Settle forks with a resolver
 
-[`reconcile`][reconcile] calls your *fork resolver* once per unsettled fork.
+[`reconcile::<E, _>`][reconcile] builds the contexts for **all unsettled
+forks** before it calls your *fork resolver* or writes any decisions. There
+is no stream selector. Choose an `E` that can decode every branch event,
+even for forks you intend to leave open or acknowledge without events.
+
+If a branch payload is valid JSON but cannot be decoded as `E`, the call
+returns `FsEventStoreError::BranchDecode { stream_id, transaction_id, source }`.
+The IDs name the stream and the transaction containing the event, which can
+be a later write on the branch. `source` is the `serde_json::Error`. This
+is not evidence of a corrupt file. Even if only the last fork fails, the
+resolver has not run and the call has written nothing. Correct the event
+type or its [decoder](schema-evolution.md) and retry.
+
+After that check, the store calls your resolver once per fork in turn.
 The `ForkContext` gives you the stream, its base version and one `BranchView`
 per competing transaction, sorted by transaction ID. `transaction_id()`
 identifies the write that started the branch. `events()` includes that
@@ -248,9 +269,16 @@ This resolver assumes the only relevant changes are the two loans.
   decision and the events, without running a command. No `handle` checks
   your rules. `Resolve(Vec::new())` records the decision alone and counts
   toward `resolved_count()` without advancing any stream.
-- `Unresolvable(reason)` leaves the fork open and adds its stream to the
-  report's `unresolved_streams()`. Log the reason yourself: the store
-  discards it ([#83](https://github.com/jwilger/eventcore/issues/83)).
+- `ResolutionOutcome::Unresolvable(reason)` leaves the fork open and writes
+  nothing for it. A successful call can therefore leave work to do.
+
+`ReconcileReport::unresolved_forks()` returns `&[UnresolvedFork]` in resolver
+order. Each entry's `fork()` identifies the stream, base version and competing
+transactions; `reason()` gives your explanation. The reason lives only in
+this report, not in `status()` or the transaction files. Save it separately
+if a librarian will need it later. `unresolved_streams()` still returns the
+stream IDs in the same order. A stream can appear more than once if it
+forked at different versions.
 
 Each decision extends **all current tips**, including later local work and
 any preceding resolution. You can settle several forks in one call or over
@@ -261,11 +289,11 @@ forked both streams. Settling the copy does not settle the member. A third
 writer at the same base or a previously unseen continuation of either branch
 requires a fresh decision. Later writes shared by both sides do not.
 
-> **Warning:** A call is not one transaction. A branch event that cannot be
-> decoded as `E` stops `reconcile::<E, _>` with `FsEventStoreError::Corrupted`,
-> even if you intended to return an empty decision. Earlier decisions stand
-> ([#84](https://github.com/jwilger/eventcore/issues/84)). Use an event type
-> that covers all the branches and check `status()` again after a failure.
+> **A call is not one transaction.** Once callbacks begin, the store writes
+> each resolution separately. If a later resolution cannot be serialized or
+> written, earlier decisions stand. Even the last file may be visible after
+> a failed directory flush. Check `status()` and the affected streams before
+> retrying.
 
 ### Settle forks with commands
 
@@ -294,19 +322,36 @@ accounted for all three. In an application, return `Unresolvable` for any
 fork you have not reviewed. If interrupted between the command and the
 acknowledgement, check the stream before repeating the command.
 
-Whichever approach you choose, have **one clone** settle the forks and
-share the new files. If two clones independently write resolution events to
-the same stream from the same base, the resolutions themselves fork on the
-next merge ([#82](https://github.com/jwilger/eventcore/issues/82)). Two
-empty acknowledgements do not write a stream.
+### When two clones resolve the same fork
+
+If the main desk and the bookmobile start with the same complete history
+and their resolvers return a byte-identical `LoanDisputed` event, git sees
+one new file, not two disputes. This works for `Resolve(Vec::new())` too.
+The filenames and contents match byte for byte when both clones make the
+same sequence of decisions and each produces the same serialized events
+in the same order.
+
+The same fork alone is not enough. An unrelated append on one clone changes
+the tips that the decision names as parents. Different outputs, even just a
+different key order in a JSON payload, can also produce distinct files.
+Keep event and map ordering deterministic. Distinct decisions that write
+to the same stream from the same base **fork again** when merged. Empty
+acknowledgements do not write a stream.
+
+If histories, resolver inputs or software versions differ, coordinate:
+have one clone resolve and share the files. Always run an ordinary
+compensating command on just one clone and share its transaction. Ordinary
+appends get fresh IDs even for identical payloads. The store does not
+retroactively combine decisions or remove duplicate events.
 
 ### A startup sequence that works
 
 1. Stop work on the directory, wait for ongoing operations and merge.
 2. Open or refresh the store and call `status()`. Stop on an error, missing parents or
    integrity failures. Investigate unexpected `replica_conflicts()`.
-3. Review `forks()` and settle them on one clone. Check `unresolved_streams()`
-   and take a fresh status before resuming work that depends on those streams.
+3. Review `forks()` and [coordinate decisions](#when-two-clones-resolve-the-same-fork).
+   Check `unresolved_forks()` for any refusals and their reasons. Take a fresh
+   status before resuming work that depends on those streams.
 4. Commit and push the new files in `events/`, including any decisions
    without events, so other clones see the decisions instead of repeating them.
 5. Rebuild any read model that cannot take late arrivals, as described under
@@ -332,8 +377,9 @@ can therefore differ from stream order and from one clone to another.
 ### Projections after a merge
 
 After an additive merge a projector resuming from its checkpoint sees events
-new to this working copy, including new resolution events. An empty decision
-gives it no event.
+new to this working copy, including new resolution events. Merging an
+identical resolution file already present adds no events. An empty decision
+also gives the projector no event.
 That is enough for a projector whose result does not depend on the order in
 which concurrent events reach it, as the catalog's does not: `LoanDisputed`
 overrides whatever the two loans left behind. Any other read model has to be
@@ -452,8 +498,9 @@ renumber IDs or delete the index to try to resolve conflicting histories.
 
 ## Replica identity and copied directories
 
-Every transaction carries the writing clone's replica identity, a UUID.
-`StoreStatus::replica_conflicts()` reports adjacent transactions in that
+An ordinary append carries the writing clone's replica identity, a UUID.
+A resolution uses a synthetic identity, not the clone's.
+`StoreStatus::replica_conflicts()` reports adjacent transactions in a
 replica's canonical history where the second does not descend from the
 first. Each `ReplicaConflict` gives you `replica_id()` and the transaction
 IDs `first()` and `second()` to look up in git.
@@ -492,6 +539,13 @@ streams the transaction only read. It does not rewrite files or infer a
 settlement from parent links: an ordinary command could have joined those
 same histories. A fork that used to look settled may therefore reappear.
 
+Update exhaustive matches on `FsEventStoreError` for `BranchDecode`. If you
+previously treated an event type mismatch as `Corrupted`, handle it by
+[fixing the resolver's event type](#settle-forks-with-a-resolver) instead.
+Check any tooling that assumes every transaction or event ID is UUIDv7.
+Coordinate the upgrade before letting multiple clones resolve independently:
+new deterministic IDs do not deduplicate earlier settlements.
+
 1. Before running any automatic resolver, open the complete history and
    inspect `status()`. Fix missing or damaged files first. If you used to
    catch `ReplicaIdentityConflict`, check `replica_conflicts()` instead,
@@ -525,7 +579,8 @@ The store indexes forks, missing parents and replica warnings on each scan and
 updates the index on local writes. Repeated `status()` and `detect_forks()`
 calls and a `reconcile` with no forks no longer compare every pair of a
 replica's transactions. For each actual fork, `reconcile` still walks the
-history and reads the branch files to build the resolver's input.
+history and reads the branch files. It holds all the decoded fork contexts
+in memory before the first callback.
 
 `open` processes the transaction history one depth at a time. A long chain
 no longer requires a larger thread stack. `store.status()?.dangling()`

@@ -304,24 +304,35 @@ None of the following errors is retried.
 
 ## File store
 
-None of these errors is retried.
+None of these errors is retried. The linked 3.1.0 `FsEventStoreError`
+predates `BranchDecode`; that version reported a branch type mismatch as
+`Corrupted`.
 
 | Type | Variant | Occurs when | What to do |
 | --- | --- | --- | --- |
 | [`FsEventStoreError`](https://docs.rs/eventcore-fs/3.1.0/eventcore_fs/enum.FsEventStoreError.html) | `InitFailed { path, source }` | A directory or file could not be created, read or written, including a resolution file | Check the path, permissions and free space |
 | `FsEventStoreError` | `StoreLocked { path }` | Another process or handle holds the store's root lock | Share one `FileEventStore` for the root instead of opening a second |
-| `FsEventStoreError` | `Corrupted { path, detail }` | A persisted file could not be parsed, transaction parents form a cycle, or an internal lock was poisoned. `reconcile` refuses incomplete history before calling the resolver; restore the missing or rejected files and refresh or reopen. A failed `refresh` disables the stale index until a successful rescan. It also reports this for a branch event that cannot decode as `E` ([#84]), a resolution that cannot serialize or malformed, repeated or out-of-sequence ingestion assignments | Read `detail` before restoring files. A cycle or duplicate transaction or event ID names `events/`; restore the intended transactions, not the index. For a type mismatch, correct the resolver's event type and recheck `status()`; earlier decisions may already be stored |
+| `FsEventStoreError` | `BranchDecode { stream_id, transaction_id, source }` | `reconcile::<E, _>` could not decode a branch event's JSON as `E`. No resolver ran and this call wrote nothing | Inspect `source` and the event in the named stream and transaction. Use an `E` that can read all forked branches; a type mismatch does not mean the file is corrupt |
+| `FsEventStoreError` | `Corrupted { path, detail }` | A persisted file could not be parsed, transaction parents form a cycle, an internal lock was poisoned, a resolution could not be serialized or ingestion assignments were malformed, repeated or out of sequence. `reconcile` rejects incomplete history before calling the resolver. A failed `refresh` disables the stale index until a successful rescan | Read `detail` before restoring files. For missing parents or rejected files, restore them and refresh or reopen. A cycle or duplicate transaction or event ID names `events/`; restore the intended transactions, not the index |
 | `FsEventStoreError` | `ReplicaIdentityConflict { first, second, replica_id }` | Legacy variant. In 3.1.0 concurrent transactions with one replica ID blocked merge operations. They now produce an advisory `ReplicaConflict` instead | Inspect `StoreStatus::replica_conflicts()` even when `is_clean()` is true. Check for [copied identity or shared configuration](../how-to/file-store.md#replica-identity-and-copied-directories) |
 | [`FsCheckpointError`](https://docs.rs/eventcore-fs/3.1.0/eventcore_fs/enum.FsCheckpointError.html) | `Io(std::io::Error)` | A checkpoint read, write, rename or flush failed | Check the path and permissions. A failed directory flush can leave the new position visible; retry the same save |
 | `FsCheckpointError` | `Corrupted { path, detail }` | A checkpoint file holds an unparseable position | Repair or remove the checkpoint file. Removing it makes the projector start from the beginning |
 | [`FsCoordinationError`](https://docs.rs/eventcore-fs/3.1.0/eventcore_fs/enum.FsCoordinationError.html) | `LeadershipNotAcquired { subscription_name }` | Another instance holds the projector's lock file | Treat as normal on a standby instance |
 | `FsCoordinationError` | `Io(std::io::Error)` | A filesystem operation failed | Check the path and permissions |
 
-A fork is not an error. A successful `reconcile` can leave forks open:
-check `unresolved_streams()` and log your resolver's reason before returning
-`Unresolvable` because the report omits it ([#83]). A replica warning does
-not block fork detection or resolution. When [upgrading](../how-to/file-store.md#upgrading-an-existing-store),
-review earlier settlements before emitting any new events.
+[`reconcile`](../how-to/file-store.md#settle-forks-with-a-resolver) prepares
+all fork contexts before the first callback or write. After that, a
+serialization or I/O error can leave earlier decisions in place. A failed
+directory flush can even leave the last decision visible. Check `status()`
+and the streams before retrying.
+
+A fork is not an error. On success, inspect `ReconcileReport::unresolved_forks()`:
+each `UnresolvedFork` pairs `fork()` with the resolver's `reason()` for
+returning `Unresolvable`. Only the report retains the reason.
+`unresolved_streams()` still lists the stream IDs. Replica warnings do not
+block resolution. When [upgrading](../how-to/file-store.md#upgrading-an-existing-store)
+from 3.1.0, add `BranchDecode` to exhaustive matches and review earlier
+settlements before emitting new events.
 
 ## In-memory store
 
@@ -364,8 +375,6 @@ covered in
 [#64]: https://github.com/jwilger/eventcore/issues/64
 [#71]: https://github.com/jwilger/eventcore/issues/71
 [#75]: https://github.com/jwilger/eventcore/issues/75
-[#83]: https://github.com/jwilger/eventcore/issues/83
-[#84]: https://github.com/jwilger/eventcore/issues/84
 [#85]: https://github.com/jwilger/eventcore/issues/85
 [#87]: https://github.com/jwilger/eventcore/issues/87
 [#100]: https://github.com/jwilger/eventcore/issues/100

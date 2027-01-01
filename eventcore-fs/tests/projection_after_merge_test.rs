@@ -123,6 +123,94 @@ async fn assert_rebuild_required(store: &FileEventStore, position: StreamPositio
     );
 }
 
+async fn repeat_decision(stale_stage: bool, decision_seen_first: bool) {
+    use std::fs;
+
+    // Given: two branches and a deterministic decision, kept across checkouts.
+    let root = TempDir::new().expect("root");
+    let peer = TempDir::new().expect("peer");
+    let stream = StreamId::try_new("notes").expect("stream");
+    for (dir, text) in [(&root, "one"), (&peer, "two")] {
+        let store = FileEventStore::open(dir.path()).expect("open");
+        append(&store, &stream, 0, text).await;
+    }
+    union_events(peer.path(), root.path());
+    let resolve = |_: &eventcore_fs::ForkContext<Note>| {
+        ResolutionOutcome::Resolve(vec![Note {
+            stream_id: stream.clone(),
+            text: "decision".into(),
+        }])
+    };
+    let store = FileEventStore::open(root.path()).expect("merged");
+    let _ = store.reconcile(resolve).await.expect("decide");
+    let original = drain(&store, None).await;
+    drop(store);
+    let events = root.path().join("events");
+    let file = fs::read_dir(&events)
+        .expect("files")
+        .map(|entry| entry.expect("entry").path())
+        .find(|path| {
+            fs::read_to_string(path)
+                .expect("transaction")
+                .contains("decision")
+        })
+        .expect("decision");
+    if decision_seen_first {
+        // A partial checkout first exposed the child without its parents.
+        fs::remove_dir_all(root.path().join("index")).expect("clear local order");
+        let hidden = root.path().join("hidden");
+        fs::rename(&events, &hidden).expect("hide history");
+        fs::create_dir(&events).expect("events");
+        let _ = fs::copy(hidden.join(file.file_name().expect("name")), &file).expect("copy");
+        drop(FileEventStore::open(root.path()).expect("partial checkout"));
+        fs::remove_dir_all(&events).expect("remove partial checkout");
+        fs::rename(&hidden, &events).expect("restore");
+    }
+    fs::remove_file(&file).expect("switch to pre-decision history");
+    if stale_stage {
+        let stage = root
+            .path()
+            .join("tmp")
+            .join(file.file_name().expect("name"))
+            .with_extension("jsonl.tmp");
+        fs::write(stage, b"partial transaction").expect("simulate crash");
+    }
+    // When: the same resolution is recorded again, followed by an append.
+    let store = FileEventStore::open(root.path()).expect("checkout");
+    let before = drain(&store, None).await.1.expect("two originals");
+    let _ = store.reconcile(resolve).await.expect("repeat decision");
+    assert!(file.exists());
+    if decision_seen_first {
+        assert_rebuild_required(&store, before).await;
+        assert_eq!(drain(&store, None).await.0[0], "decision");
+    } else {
+        assert_eq!(drain(&store, None).await, original);
+    }
+    append(&store, &stream, 3, "after").await;
+    let live = drain(&store, None).await;
+    assert_eq!(live.0.len(), 4);
+    assert_eq!(live.0.last().expect("last"), "after");
+    drop(store);
+    // Then: no duplicate log assignment, and the live cursor survives reopen.
+    let reopened = FileEventStore::open(root.path()).expect("consistent ingestion log");
+    assert_eq!(drain(&reopened, None).await, live);
+}
+
+#[tokio::test]
+async fn repeated_decision_keeps_its_ingestion_assignment() {
+    repeat_decision(false, false).await;
+}
+
+#[tokio::test]
+async fn repeated_decision_can_precede_visible_events_in_delivery_order() {
+    repeat_decision(false, true).await;
+}
+
+#[tokio::test]
+async fn repeated_decision_is_not_blocked_by_an_abandoned_temporary_file() {
+    repeat_decision(true, false).await;
+}
+
 #[tokio::test]
 async fn rebuilding_an_index_only_preserves_cursors_with_the_same_delivered_prefix() {
     // Given: two independent histories, one with a deeper local transaction.

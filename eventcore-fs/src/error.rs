@@ -34,6 +34,21 @@ pub enum FsEventStoreError {
         /// The store root whose lock is held.
         path: PathBuf,
     },
+    /// A branch payload could not be decoded as the requested resolver event
+    /// type. Choose a compatible schema. No resolver has run or decision been
+    /// written by this call. This does not indicate file corruption.
+    #[error(
+        "cannot decode branch event for stream {stream_id} in transaction {transaction_id} as the resolver's event type: {source}"
+    )]
+    BranchDecode {
+        /// Stream whose branch could not be presented.
+        stream_id: eventcore_types::StreamId,
+        /// Transaction containing the incompatible event, possibly after the fork root.
+        transaction_id: crate::TransactionId,
+        /// The underlying deserialization error.
+        #[source]
+        source: serde_json::Error,
+    },
     /// A file the store depends on does not have the expected content.
     ///
     /// Raised when a transaction file, the replica identity or the ingestion
@@ -50,10 +65,9 @@ pub enum FsEventStoreError {
     /// `reconcile` rejects histories with missing parents or rejected files
     /// before calling the resolver. Inspect `status`, restore the files and
     /// refresh or reopen. An index is unavailable during a refresh or after a failed
-    /// scan. This error also occurs when a branch event does not deserialize
-    /// as the fork resolver's event type ([#84](https://github.com/jwilger/eventcore/issues/84)), and the merge
-    /// methods report it for a poisoned internal lock. In those cases no file
-    /// is damaged and `path` names the file being read or the store root.
+    /// scan. Merge methods also report this for a poisoned internal lock or
+    /// a resolution event that cannot be serialized. In those cases no file
+    /// is damaged.
     #[error("corrupted file at {path}: {detail}")]
     Corrupted {
         /// The file that could not be parsed.

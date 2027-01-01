@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. [ADR-0053](ADR-0053-explicit-file-store-decisions.md) amends the header format for written streams and explicit decisions.
+Accepted. [ADR-0053](ADR-0053-explicit-file-store-decisions.md) amends the header format for written streams and explicit decisions. Its decision identity amendment supersedes the UUID7, replica and timestamp rules below for resolutions only: UUIDv8 IDs and parent-derived time make matching decisions byte-identical.
 
 ## Date
 
@@ -154,7 +154,8 @@ sequence so that `events/` never observes a partial file:
 
 1. Serialize the complete header line plus all event lines into an in-memory
    buffer.
-2. Write the buffer to `tmp/<transaction_id>.jsonl.tmp`.
+2. Write the buffer to `tmp/<fresh-attempt-uuid>.jsonl.tmp`. A retry must
+   not reuse an abandoned staging path, even for a deterministic decision.
 3. `fsync` the tmp file (`File::sync_all`) so its bytes are durable before it is
    linked into the committed directory.
 4. `fs::rename` the tmp file to `events/<transaction_id>.jsonl`. Rename is

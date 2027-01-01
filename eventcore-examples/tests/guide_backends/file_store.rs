@@ -439,7 +439,7 @@ fn dispute(fork: &eventcore_fs::ForkContext<LibraryEvent>) -> ResolutionOutcome<
 }
 
 #[tokio::test]
-async fn two_clones_that_both_reconcile_fork_again() -> Result<(), Box<dyn Error>> {
+async fn two_clones_that_agree_on_a_resolution_record_one_dispute() -> Result<(), Box<dyn Error>> {
     let main_desk = tempfile::tempdir()?;
     let bookmobile = tempfile::tempdir()?;
     {
@@ -469,10 +469,32 @@ async fn two_clones_that_both_reconcile_fork_again() -> Result<(), Box<dyn Error
     merge_events(bookmobile.path(), main_desk.path())?;
     let store = FileEventStore::open(main_desk.path())?;
 
-    // Then: they are a fork of their own, whose branches hold the resolutions
-    let forks = store.detect_forks()?;
-    assert_eq!(forks.len(), 1);
-    assert_eq!(forks[0].stream_id(), &copy_stream("7"));
+    // Then: both loans remain, but the same decision appears only once.
+    assert!(store.status()?.is_clean());
+    let history =
+        eventcore_types::collect_events(store.read_stream::<LibraryEvent>(copy_stream("7")).await?)
+            .await?;
+    assert_eq!(
+        history
+            .iter()
+            .filter(|e| matches!(e, LibraryEvent::CopyLent { .. }))
+            .count(),
+        2
+    );
+    assert_eq!(
+        history
+            .iter()
+            .filter(|e| matches!(e, LibraryEvent::LoanDisputed { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        store
+            .reconcile::<LibraryEvent, _>(dispute)
+            .await?
+            .resolved_count(),
+        0
+    );
     Ok(())
 }
 

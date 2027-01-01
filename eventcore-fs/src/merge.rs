@@ -9,8 +9,8 @@ use uuid::Uuid;
 
 use crate::format::TransactionHeader;
 
-/// Identifies one transaction: the UUIDv7 that also names its file under
-/// `events/`.
+/// Identifies one transaction by the UUID that names its file under `events/`.
+/// Appends use UUIDv7; new fork decisions use content-derived UUIDv8.
 ///
 /// A transaction is the set of events one append, or one fork resolution,
 /// wrote. The file is `events/<id>.jsonl`. Convert with `TransactionId::new`
@@ -255,17 +255,36 @@ pub enum ResolutionOutcome<E> {
     Resolve(Vec<E>),
     /// Leave the fork in place for a person or a later pass.
     ///
-    /// The stream is listed in [`ReconcileReport::unresolved_streams`]. The
-    /// string is a reason for your own use; the store discards it
-    /// ([#83](https://github.com/jwilger/eventcore/issues/83)), so log it before returning.
+    /// The reason is returned in [`ReconcileReport::unresolved_forks`], not
+    /// written to disk or logged.
     Unresolvable(String),
+}
+
+/// A fork declined by the resolver and its explanation for this call only.
+#[derive(Debug, Clone)]
+pub struct UnresolvedFork {
+    pub(crate) fork: Fork,
+    pub(crate) reason: String,
+}
+
+impl UnresolvedFork {
+    /// The stream, base version and competing transactions presented for review.
+    pub fn fork(&self) -> &Fork {
+        &self.fork
+    }
+
+    /// The resolver's explanation, including an empty string if supplied.
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
 }
 
 /// What one call to [`FileEventStore::reconcile`](crate::FileEventStore::reconcile) did.
 #[derive(Debug, Clone)]
 pub struct ReconcileReport {
     pub(crate) resolved: usize,
-    pub(crate) unresolved: Vec<StreamId>,
+    pub(crate) unresolved: Vec<UnresolvedFork>,
+    pub(crate) streams: Vec<StreamId>,
 }
 
 impl ReconcileReport {
@@ -274,10 +293,15 @@ impl ReconcileReport {
         self.resolved
     }
 
-    /// Returns the stream of each fork the resolver called unresolvable, one
-    /// entry per fork.
-    pub fn unresolved_streams(&self) -> &[StreamId] {
+    /// Declined forks in resolver order. Reasons are not persisted in the store.
+    pub fn unresolved_forks(&self) -> &[UnresolvedFork] {
         &self.unresolved
+    }
+
+    /// The stream of each declined fork, in the same order as
+    /// [`Self::unresolved_forks`]. A stream can occur more than once.
+    pub fn unresolved_streams(&self) -> &[StreamId] {
+        &self.streams
     }
 }
 

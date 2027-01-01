@@ -33,7 +33,7 @@ Offline-first collaboration on an event-sourced domain with no server, no online
 
 - **Value** — _Will anyone want this?_ The bet is that local-first / git-backed tooling is a real and growing niche and that "your event log is just files in your repo" is a compelling story for it. Indexing merge facts on open or explicit `refresh` costs memory and time even for a single writer; status checks then copy cached findings. Mitigation: ship Layer 1 (single-writer file backend) standalone first; merge mode is opt-in surface on top.
 - **Usability** — _Can a developer actually use it?_ A resolver returns events directly, without command validation. The library hands over a `ForkContext` (stream, base version and per-branch events); the developer does not touch the DAG, linearization, or version arithmetic. The principal usability hazard is the _idempotence constraint_ on reconciliation commands (see Projection Contract). Mitigation: make the constraint explicit and documented, and provide a topology-generation rebuild safety net for authors who cannot satisfy it.
-- **Feasibility** — _Can it be built deterministically?_ Yes, and the mechanism is shared with Layer 1. A single read-time-linearization path builds a transaction DAG from recorded parent pointers, topologically sorts it, and breaks ties between concurrent transactions with the immutable triple `(created_at, replica_id, transaction_id)`. All inputs are recorded immutable values, so the sort is a pure function of the file set. The residual feasibility risk is _resolver determinism_: convergence of merge _content_ requires the resolver (a `Fn(&ForkContext<E>) -> ResolutionOutcome<E>`) to be a pure function of its `ForkContext`. A non-deterministic resolver merely produces a further reconcilable fork — it degrades, it does not corrupt.
+- **Feasibility** — _Can it be built deterministically?_ Yes, and the mechanism is shared with Layer 1. A single read-time-linearization path builds a transaction DAG from recorded parent pointers, topologically sorts it, and breaks ties between concurrent transactions with the immutable triple `(created_at, replica_id, transaction_id)`. All inputs are recorded immutable values, so the sort is a pure function of the file set. The residual feasibility risk is _resolver determinism_: convergence of merge _content_ requires the resolver (a `Fn(&ForkContext<E>) -> ResolutionOutcome<E>`) to be a pure function of its `ForkContext`. Resolvers must also serialize events identically; different results can create duplicate compensation or another fork.
 - **Viability** — _Should we own this long-term?_ Merge mode is off-trait and crate-local to `eventcore-fs`, so it imposes zero maintenance burden on the postgres/sqlite/memory backends or the shared trait vocabulary. Its on-disk format reserves the merge header fields from Layer 1 day one, so adopting merge mode never forces an on-disk migration. The cost is bounded and isolated; the strategic upside (a differentiated local-first capability) is meaningful.
 
 ### Non-Goals
@@ -76,7 +76,7 @@ Because the inputs are all recorded immutable values, linearization is a pure fu
 
 ### Why git Unions Are Conflict-Free
 
-One file per transaction, UUID7-derived filenames that never collide, and an absolute never-edit rule together mean a `git merge` of `events/` is a **pure additive union**: branch A's files and branch B's files both land in the directory, and git sees no overlapping text to conflict on. The merged history is structurally invalid (it contains a fork) but _textually clean_ — and the read-time linearizer is what turns that clean union into a deterministic, reconcilable history. The discipline that _only_ `events/` is committed (all derived index, checkpoint, lock, and identity state is gitignored) is the load-bearing invariant the whole feature rests on.
+One file per transaction, fresh UUIDv7 names for appends, content-derived UUIDv8 names for decisions, and an absolute never-edit rule together mean a `git merge` of `events/` is a **pure additive union**: branch A's files and branch B's files both land in the directory, and git sees no overlapping text to conflict on. The merged history is structurally invalid (it contains a fork) but _textually clean_ — and the read-time linearizer is what turns that clean union into a deterministic, reconcilable history. The discipline that _only_ `events/` is committed (all derived index, checkpoint, lock, and identity state is gitignored) is the load-bearing invariant the whole feature rests on.
 
 ## Reconciliation API
 
@@ -95,7 +95,7 @@ The reconciliation flow keeps the domain in charge:
 
 1. **Detect.** The library finds a fork: two or more concurrent transactions that each extended a single stream from the same `base_version`.
 2. **Locate the fork point.** The library finds the version both branches built on before diverging — surfaced as the `base_version` on the `ForkContext`. The divergent events each branch contributed after that point are what the resolver inspects; the library supplies no fold of its own and leaves write-model logic to the application.
-3. **Hand over the fork.** The library passes the application a `ForkContext<E>`, one per fork (a stream can fork at several bases). A branch includes later writes on that side in canonical order, even across intervening unrelated commands, but excludes the shared suffix after a join:
+3. **Preflight and hand over the forks.** Before any callback or write, build every `ForkContext<E>`. On a decode failure, return `BranchDecode` naming the stream and transaction. Otherwise present one context per fork (a stream can fork at several bases). A branch includes later writes on that side in canonical order, even across intervening unrelated commands, but excludes the shared suffix after a join:
 
    ```rust
    struct ForkContext<E> {
@@ -113,9 +113,9 @@ The reconciliation flow keeps the domain in charge:
 4. **Resolve to events.** The resolver — a `Fn(&ForkContext<E>) -> ResolutionOutcome<E>` — returns `ResolutionOutcome::Resolve(Vec<E>)` carrying the compensation/merge events its domain logic produced, or `ResolutionOutcome::Unresolvable(reason)`. The resolved events are the application's own domain events; the library records them as the merge transaction's payload. Each fork is presented per-stream, and the resolver owns the merge policy (ADR-0042).
 5. **Record the merge.** Each resolution extends every current tip, including any previous resolution. Its `resolves` field records the stream, base, competing IDs and reviewed branch writes, even when `Resolve` returns no events. A late competitor or divergent continuation requires another review. Older transactions have no marker: inspect any previous compensation before confirming it with an empty decision (ADR-0053).
 
-`ResolutionOutcome::Unresolvable(reason)` is a first-class outcome. When the resolver declines (e.g., a genuine conflict needing a human, or schema-version skew between replicas), both branches stay in place, no merge node is recorded, and the affected stream is surfaced as in-conflict via `status()`. Merge mode never silently picks a winner.
+`ResolutionOutcome::Unresolvable(reason)` is a first-class outcome. When the resolver declines (e.g., a genuine conflict needing a human, or schema-version skew between replicas), both branches stay in place, no merge node is recorded, and the affected stream is surfaced as in-conflict via `status()`. `ReconcileReport::unresolved_forks()` retains the fork and reason for the caller only. Merge mode never silently picks a winner.
 
-**Concurrent decisions.** Two independent resolutions writing from the same base can themselves fork, even with identical output ([#82](https://github.com/jwilger/eventcore/issues/82)). Have one clone decide and share the resulting files. A resolution after an ordinary join may have only one parent.
+**Concurrent decisions.** On the same complete history, identical serialized decisions in the same order produce identical files, including empty decisions. The synthetic replica ID and parent-derived time are not audit evidence of who resolved a fork or when (ADR-0053). Different tips or output bytes can still produce competing same-base writes. A resolution after an ordinary join may have only one parent.
 
 ## Projection Contract After Merge
 
@@ -135,7 +135,7 @@ A merge can insert causally-_earlier_ events behind a projection's checkpoint �
 The integration contract makes git the transport and keeps everything derived out of the commit:
 
 - **`.gitignore` set.** Only `events/` is committed. Ignored: `tmp/` (atomic-write staging), `checkpoints/` (projection progress), `locks/` (coordinator advisory locks), `index/` (local ingestion order), `.eventcore/replica_id` (machine-local identity), and `.lock` (store-wide cross-process lock). The canonical order can be reconstructed from `events/`, but the original local arrival order cannot.
-- **Defensive `.gitattributes`.** `events/** merge=union` is committed belt-and-suspenders. Because filenames never collide, a union merge is already conflict-free; the attribute guards against any future same-path edge case by preferring additive union over a conflict marker.
+- **Defensive `.gitattributes`.** `events/** merge=union` is committed belt-and-suspenders. Because identical paths carry identical bytes, a union merge is already conflict-free; the attribute guards against any future same-path edge case by preferring additive union over a conflict marker.
 - **Scan-time fsck.** On open or refresh, the store validates each transaction file's event payload against its `content_hash` when present. A file whose content does not match its anchor is rejected — this catches illegal hand-edits that a clean textual union could otherwise mask.
 - **`DanglingTransaction` handling.** A partial or aborted git merge can leave a transaction whose `parent_transaction_ids` reference a file that did not come across. The store **never crashes and never silently drops** such a transaction; it reports it as a `DanglingTransaction` via `status()`. Appends and reconciliation stop on missing parents or rejected transactions until the user restores the files and refreshes or reopens the store. Pause work before merging, then rescan and inspect `status()` before resuming; no file watcher or append-time scan detects changes.
 - **Replica-id bootstrap on clone.** A fresh clone has no committed `replica_id` (it is gitignored). On open it generates one bound to a working-copy fingerprint. Concurrent transactions with one ID may indicate a copied identity or legitimate branches of one clone. Check `status()?.replica_conflicts()` even when `is_clean()` is true; the warnings do not block reconciliation.
@@ -168,6 +168,15 @@ Then a fork is reported for account-1 and a fork is reported for account-2
 When the resolver returns ResolutionOutcome::Resolve for each fork
 Then a merge transaction is recorded for each resolved fork
   And every clone linearizes to byte-identical state and version assignments
+```
+
+### Independent matching resolutions converge
+
+```
+Given two clones have the same complete history and the same forks
+When both independently record identical serialized decisions in order
+Then both add identical paths and contents
+  And exchanging files adds no second compensation and no new fork
 ```
 
 ### Recursive merge-of-merges converges and terminates

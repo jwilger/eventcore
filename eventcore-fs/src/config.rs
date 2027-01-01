@@ -75,7 +75,7 @@ impl FsConfig {
         self
     }
 
-    /// Sets the replica identity this store stamps on its transactions,
+    /// Sets the replica identity this store stamps on ordinary appends,
     /// in place of the one the store generates and keeps.
     ///
     /// By default the store generates a UUID on first open, records it in
@@ -243,7 +243,8 @@ impl Roots {
         self.events.join(format!("{transaction_id}.jsonl"))
     }
 
-    pub(crate) fn tmp_path(&self, transaction_id: Uuid) -> PathBuf {
-        self.tmp.join(format!("{transaction_id}.jsonl.tmp"))
+    // A crashed attempt must not occupy the staging name of a later retry.
+    pub(crate) fn tmp_path(&self) -> PathBuf {
+        self.tmp.join(format!("{}.jsonl.tmp", Uuid::now_v7()))
     }
 }

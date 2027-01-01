@@ -66,8 +66,12 @@ stores give each event a UUIDv7 during the append, which is also its
 position. The file store keeps events in transaction files and assigns
 positions when a clone reads those files in. SQLite and PostgreSQL have a
 metadata column and a created-at column, and the file store records metadata
-for each event and a created-at time for each transaction. The in-memory store
-keeps neither.
+for each event and a created-at time for each transaction. For a file-store
+[fork resolution](../how-to/file-store.md#when-two-clones-resolve-the-same-fork),
+that time is synthetic. The store derives UUIDv8 transaction and event IDs
+from the history and decision, so even JSON key order can matter. Ordinary
+file appends use fresh UUIDv7 IDs. The in-memory store keeps neither metadata
+nor a created-at time.
 
 None of that reaches your code. EventCore always writes the metadata as an
 empty JSON object and offers no way to set or read it. The created-at time is

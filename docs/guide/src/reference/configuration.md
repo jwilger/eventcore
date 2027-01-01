@@ -269,7 +269,11 @@ opening either store fails rather than falling back to `None`.
 | --- | --- | --- | --- |
 | Root directory | `new` | Required | A directory path. Created if absent |
 | Fsync policy | `with_fsync(FsyncPolicy)` | `FsyncPolicy::Full` | `Full`, or `None` to skip syncing to disk |
-| Replica identity | `with_replica_id(Uuid)` | Generated and recorded in `<root>/.eventcore/replica_id` | Any `Uuid`. An explicit value is used as given |
+| Replica identity for ordinary appends | `with_replica_id(Uuid)` | Generated and recorded in `<root>/.eventcore/replica_id` | Any `Uuid`. An explicit value is used as given |
+
+[Fork resolutions](../how-to/file-store.md#when-two-clones-resolve-the-same-fork)
+use a synthetic replica ID and timestamp, independent of this setting and the
+local clock. There is no stream selector for `FileEventStore::reconcile`.
 
 A generated replica identity is regenerated when the fingerprint in
 `<root>/.eventcore/replica_fingerprint` no longer matches. The fingerprint is
