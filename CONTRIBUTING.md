@@ -219,16 +219,16 @@ Keep hooks green before pushing.
 ### Best Practices
 
 1. **Small, focused PRs** - Each PR should be independently reviewable
-2. **One task per PR** - Reference the Tiber task ID when applicable
+2. **One task per PR** - Link the relevant GitHub issue (for example, `Fixes #123`) when applicable
 3. **Descriptive branch names** - e.g. `feat/add-user-model`
 4. **Submit early** - Create draft PRs to show intent
 
 ## Task Tracking
 
-This project uses **Tiber** for task tracking. The repository's
-`.development-system.toml` is the authoritative workflow configuration; when
-its Tiber feature is enabled, maintainers use the development-system Tiber
-workflow as the sole project task tracker.
+[GitHub Issues](https://github.com/jwilger/eventcore/issues) is the sole project
+tracker. Search open and closed issues before filing a bug or feature request.
+If an issue already covers the work, add new evidence there rather than opening
+a duplicate. Report vulnerabilities privately following [SECURITY.md](SECURITY.md).
 
 ## Pull Request Process
 

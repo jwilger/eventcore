@@ -16,7 +16,9 @@
 - Treat `.development-system.toml` and the development-system plugin as the
   authoritative workflow configuration; do not duplicate its delivery rules
   here.
-- When `[features].tiber = true`, use Tiber as the sole project task tracker.
+- Use [GitHub Issues](https://github.com/jwilger/eventcore/issues) as the sole
+  project task tracker. Search existing issues before filing new ones. Report
+  vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
 ## Development Rules
 

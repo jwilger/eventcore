@@ -17,7 +17,8 @@ trunk_branch = "main"
 [features]
 agentic_systems = false
 eval_case_reporting = false
-tiber = true
+# Track work in GitHub Issues: https://github.com/jwilger/eventcore/issues
+tiber = false
 
 [scopes.build_output]
 category = "build_output"
@@ -51,6 +52,3 @@ exclude = ["**/*.test.rs"]
 [scopes.tests]
 category = "tests"
 include = ["*/benches/**", "*/src/**/*.test.rs", "*/tests/**"]
-
-[tiber]
-max_queued = 5
