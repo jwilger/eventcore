@@ -217,8 +217,11 @@ run one case at a time within each group:
 
 - `macro-ui`: the `eventcore-macros` trybuild cases share a generated Cargo
   project. Don't run two copies of the suite against the same target directory.
-- `postgres-database`: tests that create and drop databases compete for
-  PostgreSQL checkpoints. Include new database-level fixtures in this group.
+- `postgres-database`: creating and dropping a database forces PostgreSQL
+  checkpoints that can stall even schema-isolated tests. These fixtures
+  reserve all nextest slots and run last. Include new database-level
+  fixtures in this override. Do not run another suite against the same
+  server at the same time; the reservation applies to one nextest run.
 
 Check membership with `cargo nextest show-config test-groups --workspace`.
 The PostgreSQL backend contracts use a separate schema per test, not a new

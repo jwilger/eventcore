@@ -1,7 +1,7 @@
 [test-groups]
 # trybuild cases rewrite the same generated Cargo project in separate processes.
 macro-ui = { max-threads = 1 }
-# Database-level DDL forces checkpoints. Schema-isolated tests can run in parallel.
+# Keep database-level fixtures identifiable via show-config test-groups.
 postgres-database = { max-threads = 1 }
 
 [[profile.default.overrides]]
@@ -15,3 +15,7 @@ filter = '''
   | (package(=eventcore-stress) & binary(=postgres_cli_test) & test(=scenarios_prepare_a_fresh_database_and_keep_credentials_out_of_output))
 '''
 test-group = 'postgres-database'
+# Forced checkpoints also stall unrelated schema-level tests. Run database
+# DDL alone at the end without serializing the schema tests with each other.
+threads-required = 'num-test-threads'
+priority = -100
