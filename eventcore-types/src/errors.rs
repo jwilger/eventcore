@@ -108,10 +108,6 @@ pub enum CommandError {
     /// resolved is never reported. Nothing was written, so the command can be
     /// executed again later, or the caller can report that the system is
     /// busy.
-    ///
-    /// The PostgreSQL backend also reports unrelated unique-constraint
-    /// violations and raised exceptions as version conflicts, which end up
-    /// here ([#105](https://github.com/jwilger/eventcore/issues/105)).
     #[error("concurrency conflict after {0} retry attempts")]
     ConcurrencyError(u32),
 

@@ -156,13 +156,11 @@
 //! The [`EventStore`] and [`EventReader`] methods report
 //! [`EventStoreError`]:
 //!
-//! - SQLSTATE `P0001` and `23505` (unique violation) become
+//! - Only a verified stream version mismatch becomes
 //!   [`EventStoreError::VersionConflict`], which `eventcore::execute` retries.
-//!   The mapping looks only at the code, so a trigger or unique index of your
-//!   own on `eventcore_events` that raises either code is reported as a
-//!   version conflict too, on the stream `unknown-conflict-stream` with both
-//!   versions 0, and `execute` retries it until its policy is exhausted
-//!   ([#105](https://github.com/jwilger/eventcore/issues/105)).
+//!   An insert rejected by the version trigger or stream-version index is
+//!   checked again after rollback. An application trigger or unique index
+//!   does not cause a retry just because it raises `P0001` or `23505`.
 //! - Every other database error, including a pool timeout, a lost connection,
 //!   a missing table and a missing privilege, becomes
 //!   [`EventStoreError::StoreFailure`] with the operation that failed. The
@@ -670,9 +668,9 @@ impl EventStore for PostgresEventStore {
     ///
     /// [`EventStoreError::VersionConflict`] names the first stream, in stream
     /// ID order, whose version differs from the expected one; nothing has been
-    /// written, and `eventcore::execute` retries the command. A database error
-    /// with SQLSTATE `P0001` or `23505` from any other cause is reported the
-    /// same way ([#105](https://github.com/jwilger/eventcore/issues/105)).
+    /// written, and `eventcore::execute` retries the command. If an insert
+    /// races a direct SQL writer, the store checks for a version mismatch
+    /// after rolling back the rejected insert.
     ///
     /// [`EventStoreError::StoreFailure`] reports every other database error.
     /// This includes missing grants on the events table or, if enabled, the
@@ -740,11 +738,31 @@ impl EventStore for PostgresEventStore {
                     .push_bind(Json(event_data))
                     .push_bind(Json(json!({})));
             });
-            let _ = builder
-                .build()
-                .execute(&mut *tx)
-                .await
-                .map_err(|error| map_sqlx_error(error, Operation::AppendEvents))?;
+            if let Err(error) = builder.build().execute(&mut *tx).await {
+                if let Some(db) = error.as_database_error()
+                    && is_version_rejection(
+                        db.code().as_deref(),
+                        db.table(),
+                        db.constraint(),
+                        db.message(),
+                    )
+                {
+                    // A direct SQL writer may bypass the advisory locks. The
+                    // failed transaction cannot read, and an index violation
+                    // has no portable stream/version fields. Recheck the
+                    // original expectations after discarding the whole batch.
+                    tx.rollback()
+                        .await
+                        .map_err(|rollback| map_sqlx_error(rollback, Operation::AppendEvents))?;
+                    let mut check = self
+                        .pool
+                        .begin()
+                        .await
+                        .map_err(|error| map_sqlx_error(error, Operation::BeginTransaction))?;
+                    validate_expected_versions(&mut check, &expected_versions).await?;
+                }
+                return Err(map_sqlx_error(error, Operation::AppendEvents));
+            }
         }
 
         tx.commit()
@@ -1161,74 +1179,41 @@ fn regex_escape(literal: &str) -> String {
     escaped
 }
 
-fn map_sqlx_error(error: sqlx::Error, operation: Operation) -> EventStoreError {
-    if let sqlx::Error::Database(db_error) = &error {
-        let code = db_error.code();
-        let code_str = code.as_deref();
-        // P0001: Custom error from trigger (version_conflict)
-        // 23505: Unique constraint violation (fallback for version conflict)
-        if code_str == Some("P0001") || code_str == Some("23505") {
-            warn!(
-                error = %db_error,
-                "[postgres.version_conflict] optimistic concurrency check failed"
-            );
-            return parse_version_conflict_from_db_error(db_error.message());
-        }
+// SQLSTATE alone is ambiguous: applications can install their own unique
+// indexes and RAISE EXCEPTION defaults to P0001. These are candidates only;
+// the subsequent read, not the database message, supplies the conflict.
+fn is_version_rejection(
+    code: Option<&str>,
+    table: Option<&str>,
+    constraint: Option<&str>,
+    message: &str,
+) -> bool {
+    match code {
+        Some("23505") => matches!(
+            (table, constraint),
+            (
+                Some("eventcore_events"),
+                Some("eventcore_events_stream_version_idx")
+            )
+        ),
+        Some("P0001") => message
+            .strip_prefix("version_conflict: stream \"")
+            .and_then(|rest| rest.rsplit_once("\" expected version "))
+            .and_then(|(_, versions)| versions.split_once(", actual "))
+            .is_some_and(|(expected, actual)| {
+                expected.parse::<u64>().is_ok() && actual.parse::<u64>().is_ok()
+            }),
+        _ => false,
     }
+}
 
+fn map_sqlx_error(error: sqlx::Error, operation: Operation) -> EventStoreError {
     error!(
         error = %error,
         operation = %operation,
         "[postgres.database_error] database operation failed"
     );
     EventStoreError::StoreFailure { operation }
-}
-
-/// Parse version conflict details from the PostgreSQL trigger error message.
-///
-/// The trigger produces messages like:
-///   `version_conflict: stream "my-stream" expected version 0, actual 1`
-///
-/// If parsing fails, falls back to a VersionConflict with a sentinel stream_id
-/// indicating the details could not be extracted.
-fn parse_version_conflict_from_db_error(message: &str) -> EventStoreError {
-    // Pattern: version_conflict: stream "STREAM_ID" expected version EXPECTED, actual ACTUAL
-    if let Some(parsed) = try_parse_conflict_message(message) {
-        return parsed;
-    }
-
-    // Fallback: unique constraint violation (23505) or unparseable trigger message.
-    // Use a sentinel stream_id since we don't have the details.
-    let fallback_stream_id =
-        StreamId::try_new("unknown-conflict-stream").expect("static stream id is valid");
-    EventStoreError::VersionConflict {
-        stream_id: fallback_stream_id,
-        expected: StreamVersion::new(0),
-        actual: StreamVersion::new(0),
-    }
-}
-
-fn try_parse_conflict_message(message: &str) -> Option<EventStoreError> {
-    let rest = message.strip_prefix("version_conflict: stream \"")?;
-    let stream_end = rest.find('"')?;
-    let stream_id_str = &rest[..stream_end];
-    let after_stream = &rest[stream_end..];
-
-    let expected_str = after_stream
-        .strip_prefix("\" expected version ")?
-        .split(',')
-        .next()?;
-    let actual_str = after_stream.rsplit("actual ").next()?;
-
-    let expected = expected_str.trim().parse::<usize>().ok()?;
-    let actual = actual_str.trim().parse::<usize>().ok()?;
-    let stream_id = StreamId::try_new(stream_id_str).ok()?;
-
-    Some(EventStoreError::VersionConflict {
-        stream_id,
-        expected: StreamVersion::new(expected),
-        actual: StreamVersion::new(actual),
-    })
 }
 
 /// Error returned by the PostgreSQL [`CheckpointStore`] implementations and by

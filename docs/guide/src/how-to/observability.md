@@ -91,7 +91,7 @@ leadership.
 | --- | --- | --- |
 | `[<b>.read_stream] reading events from <b>` | INFO | `stream` |
 | `[<b>.append_events] appending events to <b>` | INFO | `stream_count`, `event_count` |
-| `[<b>.version_conflict] optimistic concurrency check failed` | WARN | `stream`, `expected`, `actual`; on PostgreSQL, `error` alone when the database reports the conflict |
+| `[<b>.version_conflict] optimistic concurrency check failed` | WARN | `stream`, `expected`, `actual` |
 | `[postgres.database_error] database operation failed` | ERROR | `error`, `operation` |
 | `[sqlite.<operation>] ... failed`, one per failed database step | ERROR | `error` |
 | `[sqlite] spawn_blocking task failed` | ERROR | `error`, `operation` |
@@ -165,10 +165,9 @@ one stream; the `streams` field of the ERROR event or of the hook's context
 says which, and
 [Concurrency and retries](../concepts/concurrency.md#stream-design-decides-contention)
 has the remedies. Retries per executed command is the early warning, because
-it rises well before commands start failing. On PostgreSQL a command that
-exhausts its retries every time may be hitting a database error that the
-store [misreports as a conflict](postgres.md#failure-modes)
-([#105](https://github.com/jwilger/eventcore/issues/105)).
+it rises well before commands start failing. PostgreSQL logs an application
+constraint or trigger rejection as `[postgres.database_error]`, not as a
+[version conflict](postgres.md#failure-modes).
 
 Alert on store errors. `EventStoreError::StoreFailure` is usually an
 infrastructure failure; on SQLite it is also how an append that lost a race

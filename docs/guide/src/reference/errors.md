@@ -50,7 +50,7 @@ re-exported by `eventcore` ([#64]). It reaches an application inside
 
 | Variant | Occurs when | Retried | What to do |
 | --- | --- | --- | --- |
-| `VersionConflict { stream_id, expected, actual }` | An append finds a stream at a different version than the command read, even if there are no events to write. PostgreSQL also reports unrelated database errors this way, on the stream `unknown-conflict-stream` with both versions 0: SQLSTATE `23505` (unique violation) and `P0001` (the default for `RAISE EXCEPTION`) on insert ([#105]) | Yes, by `execute` | Do nothing under `execute`, which rereads and reruns the command. Reread and retry yourself when you call a store directly |
+| `VersionConflict { stream_id, expected, actual }` | An append finds a stream at a different version than the command read, even if there are no events to write. A PostgreSQL unique violation or trigger exception alone is not evidence of a version conflict | Yes, by `execute` | Do nothing under `execute`, which rereads and reruns the command. Reread and retry yourself when you call a store directly |
 | `ConflictingExpectedVersions { stream_id, first_version, second_version }` | One write batch registers the same stream with two different expected versions | No | Fix the code that builds `StreamWrites`. Applications that use `execute` never build it |
 | `UndeclaredStream { stream_id }` | A write batch holds an event for a stream that was not registered with an expected version. Through `execute`, `handle` emitted an event to a stream the command did not declare | No | Declare the stream with `#[stream]` or discover it through a `StreamResolver` |
 | `SerializationFailed { stream_id, detail }` | An event could not be serialized for storage | No | Fix the event type's `Serialize` implementation |
@@ -341,5 +341,4 @@ covered in
 [#88]: https://github.com/jwilger/eventcore/issues/88
 [#95]: https://github.com/jwilger/eventcore/issues/95
 [#100]: https://github.com/jwilger/eventcore/issues/100
-[#105]: https://github.com/jwilger/eventcore/issues/105
 [#115]: https://github.com/jwilger/eventcore/issues/115

@@ -365,7 +365,8 @@ the server's log second.
 | `CommandError::EventStoreError` wrapping `StoreFailure` | Any other database error: pool timeout, lost connection, missing table, insufficient privilege, disk full. | `execute` does not retry these. Read the logged error. |
 | The same on event insert, with "permission denied" (SQLSTATE `42501`) | A grant is missing or the version function still requires `UPDATE` because migration 9 has not run. | Verify migration 9, then check the [runtime grants](#give-the-application-a-restricted-role), including [delivery tables](postgres-transactional-projections.md#the-two-sides) if installed. Do not grant `UPDATE` on the event log. |
 | The same on every command, right after deployment | The migrations have not run. The log says `relation "eventcore_events" does not exist`. | Run `try_migrate`. |
-| `CommandError::ConcurrencyError` on every execution of a command | A trigger or unique index of your own on `eventcore_events` refused the row. The store reports every SQLSTATE `23505` and `P0001` as `VersionConflict`, which `execute` retries until the policy is exhausted, a known defect ([#105]). | Read the `error` field of the logged `[postgres.version_conflict]` warning, which holds the database's message. |
+| `StoreFailure` on insert with SQLSTATE `23505` or `P0001` | A unique index or trigger rejected an event. Unlike 3.1.0, the store does not infer a conflict from the code alone. | Check the constraint or trigger in `[postgres.database_error]`. `execute` does not retry a `StoreFailure`. |
+| `CommandError::ConcurrencyError` | Another writer changed a registered stream on every attempt. If the version trigger or stream-version index rejects an insert, the store rolls back and verifies the mismatch before reporting a conflict. | Check `stream`, `expected` and `actual` in `[postgres.version_conflict]` and review which commands write that stream. |
 | `ProjectionError::LeadershipBusy` | Another session holds the lock. | Try again later. |
 | `ProjectionError::CoordinationFailed` | The pool was exhausted or the lock request failed. | Inspect the source, connectivity and pool size. |
 | `ProjectionError::LeadershipLost` | The leadership session failed a check during the run. | Inspect the source and restore connectivity. Expect possible replay when a runner takes over. |
@@ -383,4 +384,3 @@ and metrics, as [Observe execution](observability.md) shows.
 [#67]: https://github.com/jwilger/eventcore/issues/67
 [#85]: https://github.com/jwilger/eventcore/issues/85
 [#95]: https://github.com/jwilger/eventcore/issues/95
-[#105]: https://github.com/jwilger/eventcore/issues/105

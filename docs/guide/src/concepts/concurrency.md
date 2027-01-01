@@ -141,8 +141,6 @@ versions involved; the PostgreSQL and SQLite backends log those as `tracing`
 warnings when they detect the conflict. Nothing was written, and
 [Errors](errors.md#concurrencyerror) covers what a caller can do next. A
 steady rate of this error means some stream is in too many boundaries at once.
-On PostgreSQL it can also be a database error that is not a conflict at all, a
-known defect ([#105]) described in the same section.
 
 ## Stream design decides contention
 
@@ -243,5 +241,4 @@ append reaches the store first wins. There is no queue and no priority.
 [#63]: https://github.com/jwilger/eventcore/issues/63
 [#70]: https://github.com/jwilger/eventcore/issues/70
 [#88]: https://github.com/jwilger/eventcore/issues/88
-[#105]: https://github.com/jwilger/eventcore/issues/105
 [#93]: https://github.com/jwilger/eventcore/issues/93

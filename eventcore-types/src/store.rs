@@ -274,9 +274,7 @@ impl Default for StreamWrites {
 /// reported as `VersionConflict` and every other failure as
 /// [`EventStoreError::StoreFailure`] with the [`Operation`] that failed. The
 /// SQLite backend reports one kind of lost race as `StoreFailure`
-/// ([#88](https://github.com/jwilger/eventcore/issues/88)), and the PostgreSQL
-/// backend reports some unrelated database errors as `VersionConflict`
-/// ([#105](https://github.com/jwilger/eventcore/issues/105)).
+/// ([#88](https://github.com/jwilger/eventcore/issues/88)).
 ///
 /// The three methods with default implementations are optional improvements:
 /// [`read_stream_after`](Self::read_stream_after) lets a store seek, and the
@@ -956,10 +954,6 @@ pub enum EventStoreError {
     /// one of the registered streams after the writer read it. Nothing was
     /// written. The remedy is to read the streams again and decide again,
     /// which `execute` does automatically within its retry policy.
-    ///
-    /// When the PostgreSQL backend cannot tell which stream conflicted, it
-    /// reports the stream `unknown-conflict-stream` with both versions zero
-    /// ([#105](https://github.com/jwilger/eventcore/issues/105)).
     #[error("version conflict on stream {stream_id}: expected version {expected}, found {actual}")]
     VersionConflict {
         /// The first stream found at an unexpected version.

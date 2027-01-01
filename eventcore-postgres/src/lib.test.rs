@@ -1,4 +1,27 @@
-use super::{StreamPattern, regex_escape};
+use super::{StreamPattern, is_version_rejection, regex_escape};
+
+#[test]
+fn only_version_rejections_warrant_rechecking_the_streams() {
+    let table = Some("eventcore_events");
+    let index = Some("eventcore_events_stream_version_idx");
+    let unique = Some("23505");
+    assert!(is_version_rejection(unique, table, index, ""));
+    assert!(!is_version_rejection(unique, table, Some("app_once"), ""));
+    assert!(!is_version_rejection(unique, Some("other"), index, ""));
+    assert!(!is_version_rejection(None, table, index, ""));
+
+    let trigger = Some("P0001");
+    let message = r#"version_conflict: stream "chapter "A"" expected version 12, actual 13"#;
+    assert!(is_version_rejection(trigger, None, None, message));
+    assert!(!is_version_rejection(unique, None, None, message));
+    for other in [
+        "not allowed",
+        &message.replace("12", "?"),
+        &message.replace("13", "?"),
+    ] {
+        assert!(!is_version_rejection(trigger, None, None, other));
+    }
+}
 
 fn glob_to_anchored_regex(pattern: &str) -> String {
     super::glob_to_anchored_regex(&StreamPattern::try_new(pattern).unwrap())

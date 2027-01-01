@@ -146,9 +146,9 @@ An implementation must do all of the following.
    `execute` retries only `VersionConflict`, so a lost race reported as
    `StoreFailure` reaches the caller as an error where a retry would have
    succeeded, and an unrelated error reported as `VersionConflict` is
-   retried to no purpose. The shipped SQLite store makes the first mistake
-   ([#88]) and the PostgreSQL store the second ([#105]), so map your
-   database's "duplicate key" and "serialization failure" errors with care.
+   retried to no purpose. The SQLite store still has the first problem
+   ([#88]). For a duplicate key error, check which constraint failed and
+   verify that a registered stream changed before reporting a conflict.
 
 `LedgerStore` satisfies all five by holding one mutex from the first check to
 the last push. The return value, `EventStreamSlice`, is a unit struct.
@@ -393,5 +393,4 @@ Last, run your application's commands and a projection on the store through
 [#77]: https://github.com/jwilger/eventcore/issues/77
 [#88]: https://github.com/jwilger/eventcore/issues/88
 [#95]: https://github.com/jwilger/eventcore/issues/95
-[#105]: https://github.com/jwilger/eventcore/issues/105
 [#108]: https://github.com/jwilger/eventcore/issues/108

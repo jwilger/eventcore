@@ -161,6 +161,132 @@ impl ContractSchema {
     }
 }
 
+fn write_at(id: &StreamId, version: usize) -> StreamWrites {
+    StreamWrites::new()
+        .register_stream(id.clone(), StreamVersion::new(version))
+        .expect("register stream")
+        .append(ContractTestEvent::new(id.clone()))
+        .expect("build append")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_application_unique_violation_is_not_a_version_conflict() {
+    // Given an application rule allowing only one event per stream
+    let schema = ContractSchema::create().await;
+    let pool = (schema.factory(std::convert::identity).await)();
+    let _ = sqlx::query("CREATE UNIQUE INDEX app_once ON eventcore_events (stream_id)")
+        .execute(&pool)
+        .await
+        .expect("create application index");
+    let store = PostgresEventStore::from_pool(pool);
+    let id = StreamId::try_new("once").expect("id");
+    let _ = store
+        .append_events(write_at(&id, 0))
+        .await
+        .expect("first event");
+    // When a second event violates the index at the correct version
+    let result = store.append_events(write_at(&id, 1)).await.map(|_| ());
+    // Then execute must not retry this permanent failure
+    assert!(
+        matches!(
+            result,
+            Err(EventStoreError::StoreFailure {
+                operation: Operation::AppendEvents,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_application_trigger_is_not_a_version_conflict() {
+    // Given an application trigger raising PostgreSQL's default P0001
+    let schema = ContractSchema::create().await;
+    let pool = (schema.factory(std::convert::identity).await)();
+    let _ = sqlx::raw_sql(
+        "CREATE FUNCTION app_refuse() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF NEW.stream_id = 'unchanged' THEN
+                RAISE EXCEPTION 'version_conflict: stream \"unchanged\" expected version 0, actual 1';
+            END IF;
+            RAISE EXCEPTION 'not allowed';
+        END $$;
+        CREATE TRIGGER app_refuse BEFORE INSERT ON eventcore_events
+        FOR EACH ROW EXECUTE FUNCTION app_refuse()",
+    )
+    .execute(&pool)
+    .await
+    .expect("create application trigger");
+    let store = PostgresEventStore::from_pool(pool);
+    for stream in ["forbidden", "unchanged"] {
+        // When the trigger rejects an append to an empty stream
+        let id = StreamId::try_new(stream).expect("id");
+        let result = store.append_events(write_at(&id, 0)).await.map(|_| ());
+        // Then even a well-formed conflict message is not evidence of contention
+        assert!(
+            matches!(
+                result,
+                Err(EventStoreError::StoreFailure {
+                    operation: Operation::AppendEvents,
+                    ..
+                })
+            ),
+            "{stream}: {result:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_racing_direct_insert_reports_the_real_version_conflict() {
+    // Given a direct writer that does not take EventCore's advisory lock
+    let schema = ContractSchema::create().await;
+    let pool = (schema.factory(std::convert::identity).await)();
+    let store = PostgresEventStore::from_pool(pool.clone());
+    let id = StreamId::try_new(schema.name.clone()).expect("id");
+    let mut writer = pool.begin().await.expect("direct transaction");
+    let _ = sqlx::query(
+        "INSERT INTO eventcore_events (event_id, stream_id, event_type, event_data)
+         VALUES ($1, $2, 'External', '{}')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(id.as_ref())
+    .execute(&mut *writer)
+    .await
+    .expect("pending insert");
+    // When the store passes validation and blocks on the stream-version index
+    let append = store.append_events(write_at(&id, 0));
+    let commit = async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // pg_stat_activity caches the backend list for the transaction;
+            // pg_locks also sees a store connection established after our first poll.
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+                 AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+            )
+            .fetch_one(&mut *writer)
+            .await
+            .expect("observe blocked insert")
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("store waited for direct writer");
+        writer.commit().await.expect("direct writer wins");
+    };
+    let (result, ()) = tokio::join!(append, commit);
+    // Then the loser reports the stream and versions, not a placeholder
+    assert_eq!(
+        result.map(|_| ()).expect_err("lost race"),
+        EventStoreError::VersionConflict {
+            stream_id: id,
+            expected: StreamVersion::new(0),
+            actual: StreamVersion::new(1),
+        }
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn positioned_decode_failure() {
     let schema = ContractSchema::create().await;
