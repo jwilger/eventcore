@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.0](https://github.com/jwilger/eventcore/compare/eventcore-check-v3.1.0...eventcore-check-v4.0.0) - 2027-01-01
+
+### Bug Fixes
+
+- *(ci)* gate documentation and check feature-specific Rustdoc
+- *(projection)* account for every selected row before advancing
+
+### Documentation
+
+- rewrite the API documentation for every crate
+- retire the old manual and point the READMEs at the guide
+
 ## [3.1.0](https://github.com/jwilger/eventcore/compare/eventcore-check-v3.0.0...eventcore-check-v3.1.0) - 2026-12-31
 
 ### Experimental TEML checker
