@@ -24,7 +24,7 @@ encryption = ["rusqlite/bundled-sqlcipher-vendored-openssl"]
 
 [dependencies]
 async-stream = "0.3.6"
-eventcore-types = { version = "3.1.0", path = "../eventcore-types" }
+eventcore-types = { version = "4.0.0", path = "../eventcore-types" }
 fs4 = { version = "1.1.0", default-features = false, features = ["sync"] }
 futures = "0.3.32"
 glob = "0.3.3"
