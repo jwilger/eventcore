@@ -23,8 +23,9 @@
 //! crate root: `ModelInput`, `ModelCommand`, `ModelEvent`, `ModelState`,
 //! `ModelReadModel`, `ModelEffect` or `ModelOutput`. Each derive implements
 //! the marker trait of the same name in this module and generates a builder,
-//! `Type::model_builder()`, whose setters accept only a [`FieldValue`]
-//! produced for that exact field. A value that came out of a builder is
+//! `Type::model_builder()`. Setters for origins and named assumptions take
+//! plain values. Other setters accept only a [`FieldValue`] produced for
+//! that exact field. A value that came out of a builder is
 //! wrapped in [`Modeled`], or in [`ModeledCommand`] for a command.
 //!
 //! A modeled command implements [`ModelCommandLogic`] where an ordinary
@@ -160,9 +161,8 @@
 //!
 //! # Known limitations
 //!
-//! Modeled types cannot be generic and must be declared at module level
-//! ([#118](https://github.com/jwilger/eventcore/issues/118)). A
-//! [`ModeledCommand`] does not forward the command-state snapshot methods,
+//! Modeled types cannot be generic. A [`ModeledCommand`] does not forward
+//! the command-state snapshot methods,
 //! so a modeled command always replays its streams in full. The projector
 //! that [`checked_projection`] returns treats every failure as fatal.
 //! Nothing in EventCore calls [`ModelView::render`].
@@ -208,6 +208,14 @@ pub trait ModelField {
     type Value;
 }
 
+/// Resolves a generated field marker through the owner, even if imported
+/// under another name. Indices are internal to one expansion, not stable IDs.
+#[doc(hidden)]
+pub trait ModelFieldAt<const INDEX: usize> {
+    /// The distinct marker used by this field's builder or enum constructor.
+    type Marker: ModelField;
+}
+
 /// Typestate used by generated modeled builders before a field is assigned.
 #[doc(hidden)]
 pub struct Unset;
@@ -239,10 +247,9 @@ impl<T> Set<T> {
 /// it to any other setter is a type error, which is how the builders keep a
 /// value from reaching a field no mapping declared for it.
 ///
-/// Mappings are the supported way to obtain one. A field marked
-/// `#[model(assumption = "...")]` has no mapping, and its value can be
-/// wrapped only with a constructor that is hidden from this documentation
-/// ([#113](https://github.com/jwilger/eventcore/issues/113)).
+/// Mappings are the supported way to obtain one. For `#[model(origin)]`
+/// and `#[model(assumption = "...")]`, pass the plain field value directly
+/// to the setter instead.
 ///
 /// **Experimental:** see the [module documentation](self).
 #[repr(transparent)]
@@ -273,7 +280,7 @@ impl<F: ModelField> FieldValue<F> {
     }
 }
 
-/// The bound on a generated builder setter: a value that can become the
+/// The bound on a mapped field's builder setter: a value that can become the
 /// [`FieldValue`] of field `F`.
 ///
 /// The only implementor is `FieldValue<F>` itself. A setter called with a
@@ -987,8 +994,8 @@ mod graph;
 
 /// Which assumptions a model check accepts.
 ///
-/// A field marked `#[model(assumption = "name")]` has no mapping: its value
-/// is produced where the modeling layer cannot follow. The default options
+/// A field marked `#[model(assumption = "name")]` may receive values from
+/// outside the model, even if it also has a mapping. The default options
 /// accept none, so every such field is the error `ECM008`. Permit them by
 /// name or all at once and pass the options to [`check_with`].
 ///
@@ -1010,7 +1017,7 @@ impl CheckOptions {
         self
     }
 
-    /// Accepts the assumption registered under `name`.
+    /// Accepts every field's assumption registered under `name`.
     ///
     /// Call it once per name. A name that no field uses is ignored.
     #[must_use]
@@ -1020,7 +1027,10 @@ impl CheckOptions {
     }
 }
 
-/// The result of a model check that found no errors.
+/// Structural evidence for a successful model check or an individual field.
+///
+/// The variants below describe the overall result. For individual fields,
+/// see [`CheckReport::field_status`].
 ///
 /// Either status means that, among the descriptors checked, every field that
 /// is not a root is the target of at least one mapping or is a permitted
@@ -1070,24 +1080,22 @@ pub enum CheckFailureStatus {
 /// | Code | Stage | Meaning |
 /// | --- | --- | --- |
 /// | `ECM001` | 1 | No descriptors were found: the running binary links no modeled types |
-/// | `ECM002` | 2 | Two descriptors share an identifier. A field is identified as `Type.field` by the type's bare name, and mapping and assumption names share the same namespace, so one assumption name on two fields is this error ([#114](https://github.com/jwilger/eventcore/issues/114)) |
+/// | `ECM002` | 2 | A repeated identifier in the shared namespace of `Type.field` labels and mapping names, or a repeated assumption `(name, target)` pair |
 /// | `ECM009` | 2 | A descriptor is malformed. Only hand-built descriptors produce it |
 /// | `ECM003` | 3 | A field that is not a root has no mapping and no assumption |
 /// | `ECM004` | 3 | A mapping names a source that is not a modeled field |
 /// | `ECM005` | 3 | A mapping or assumption names a target that is not a modeled field |
 /// | `ECM006` | 3 | Mappings form a cycle without `previous`. The trace lists the fields on the cycle |
-/// | `ECM007` | 3 | A `previous(...)` source cannot be produced from roots through mappings that use no `previous` source |
+/// | `ECM007` | 3 | A `previous(...)` source cannot be produced from roots or permitted assumptions without using `previous` |
 /// | `ECM008` | 3 | A field is an assumption that the options do not permit |
 /// | `ECM101` | warning | No modeled field has the output role |
 /// | `ECM102` | warning | A root field is not the source of any mapping |
 /// | `ECM103` | warning | An event field is not the source of any mapping |
 ///
-/// Two help texts mislead. The one for `ECM103` recommends a marker that
-/// does not exist ([#99](https://github.com/jwilger/eventcore/issues/99)),
-/// and the one for `ECM003` lists markers that most affected fields cannot
-/// take ([#112](https://github.com/jwilger/eventcore/issues/112)): for a
-/// field outside a `ModelInput` or `ModelState`, the fix is a mapping or an
-/// assumption.
+/// Supply missing event payloads through a mapping. Named struct fields can
+/// also declare an assumption. To resolve `ECM103`, consume the struct field
+/// in a downstream mapping. Enum payloads are targets only; review their
+/// warnings or model the data as a struct to use it as a source.
 ///
 /// **Experimental**, behind `experimental-model-check`: see the
 /// [module documentation](self).
@@ -1146,6 +1154,11 @@ impl std::fmt::Display for CheckDiagnostic {
 pub struct CheckReport {
     /// Whether the graph passed outright or with permitted assumptions.
     pub status: CheckStatus,
+    /// Structural status by field label. A field is `Assumed` if it is an
+    /// assumption target or any of its producers depends on one, even through
+    /// `previous` or an alternative mapping. All other fields are `Verified`.
+    /// This describes possible dependencies, not the path taken at run time.
+    pub field_status: BTreeMap<&'static str, CheckStatus>,
     /// The warnings, sorted by code and then by subject.
     pub warnings: Vec<CheckDiagnostic>,
 }
@@ -1274,11 +1287,22 @@ pub fn check_with(options: CheckOptions) -> Result<CheckReport, CheckError> {
 /// Checks an explicit set of descriptors and ignores those registered by the
 /// running binary.
 ///
-/// The rules and the result are those of [`check_with`]. The function exists
-/// for EventCore's own tests and benchmarks of the checker: the descriptor
-/// type and its constructors are hidden from this documentation
-/// ([#120](https://github.com/jwilger/eventcore/issues/120)), and
-/// application code has no reason to build descriptors by hand.
+/// The rules and the result are those of [`check_with`]. Use [`Descriptor`]
+/// to check a small graph independently of the types linked into the binary.
+///
+/// ```
+/// use eventcore::model::{CheckOptions, CheckStatus, Descriptor, check_descriptors};
+///
+/// let graph = [
+///     Descriptor::field("read_model", "Row.balance", false),
+///     Descriptor::assumption("sql", "Row.balance"),
+///     Descriptor::field("output", "View.amount", false),
+///     Descriptor::mapping("Show", &["Row.balance"], "View.amount", &[false]),
+/// ];
+/// let report = check_descriptors(&graph, CheckOptions::default().allow_assumption("sql"))?;
+/// assert_eq!(report.field_status["View.amount"], CheckStatus::Assumed);
+/// # Ok::<(), eventcore::model::CheckError>(())
+/// ```
 ///
 /// # Errors
 ///
@@ -1308,7 +1332,7 @@ fn check_references(
                 "ECM001",
                 "registry",
                 "no modeled descriptors were supplied for checking",
-                "enable `experimental-model-check` and link the application model, or provide benchmark descriptors explicitly",
+                "enable `experimental-model-check` and link the application model, or supply descriptors to check_descriptors",
             )],
         });
     }
@@ -1319,6 +1343,7 @@ fn check_references(
     let mut mappings: BTreeMap<&str, Vec<&Descriptor>> = BTreeMap::new();
     let mut assumptions: BTreeMap<&str, Vec<&Descriptor>> = BTreeMap::new();
     let mut identifiers = BTreeSet::new();
+    let mut assumption_pairs = BTreeSet::new();
 
     for descriptor in descriptors {
         if let Some(reason) = graph::invalid_descriptor(descriptor) {
@@ -1330,7 +1355,17 @@ fn check_references(
                 descriptor.location(),
             ));
         }
-        if !identifiers.insert(descriptor.stable_id()) {
+        if let DescriptorKind::Assumption { name, target, .. } = descriptor.kind {
+            if !assumption_pairs.insert((name, target)) {
+                errors.push(diagnostic_at(
+                    "ECM002",
+                    name,
+                    format!("duplicate assumption registration for `{target}`"),
+                    "register this assumption only once for this field",
+                    descriptor.location(),
+                ));
+            }
+        } else if !identifiers.insert(descriptor.stable_id()) {
             errors.push(diagnostic_at(
                 "ECM002",
                 descriptor.stable_id(),
@@ -1375,7 +1410,15 @@ fn check_references(
         }
     }
 
-    graph::validate(&fields, &mappings, &assumptions, &options, &mut errors);
+    let consumers = graph::consumers(&mappings);
+    graph::validate(
+        &fields,
+        &mappings,
+        &assumptions,
+        &consumers,
+        &options,
+        &mut errors,
+    );
     if !errors.is_empty() {
         sort_diagnostics(&mut errors);
         return Err(CheckError {
@@ -1383,19 +1426,16 @@ fn check_references(
         });
     }
 
-    let consumed_fields: BTreeSet<&str> = mappings
-        .values()
-        .flatten()
-        .flat_map(|descriptor| match descriptor.kind {
-            DescriptorKind::Mapping { sources, .. } => sources.to_vec(),
-            _ => Vec::new(),
-        })
-        .collect();
+    let field_status = graph::field_status(
+        fields.keys().copied(),
+        &consumers,
+        assumptions.keys().copied(),
+    );
     for (field, descriptor) in &fields {
         let DescriptorKind::Field { root, role, .. } = descriptor.kind else {
             continue;
         };
-        if root && !consumed_fields.contains(field) {
+        if root && !consumers.contains_key(field) {
             warnings.push(diagnostic(
                 "ECM102",
                 *field,
@@ -1403,12 +1443,12 @@ fn check_references(
                 "remove the unused field or add an executable mapping that consumes it",
             ));
         }
-        if role == "event" && !consumed_fields.contains(field) {
+        if role == "event" && !consumers.contains_key(field) {
             warnings.push(diagnostic(
                 "ECM103",
                 *field,
                 "modeled event field is not consumed downstream",
-                "add a projection/view mapping or mark the event boundary intentionally opaque",
+                "consume a struct field in a downstream mapping; enum payloads are targets only",
             ));
         }
     }
@@ -1424,12 +1464,13 @@ fn check_references(
             "ECM101",
             "model",
             "the linked model has no modeled output",
-            "add a ModelOutput/ModelView boundary when this model renders a view",
+            "declare a ModelOutput with at least one field when this model renders a view",
         ));
     }
 
     sort_diagnostics(&mut warnings);
     Ok(CheckReport {
+        field_status,
         status: if assumptions.is_empty() {
             CheckStatus::Verified
         } else {
@@ -1527,16 +1568,26 @@ pub enum DescriptorKind {
     },
 }
 
-/// A checker descriptor registered in the linked program image.
+/// A declaration for [`check_descriptors`]. Derives and mappings register
+/// equivalent declarations automatically for [`check`].
+///
+/// All names must be nonblank. Field labels and mapping names must be unique
+/// across both kinds of declaration. Assumptions have their own namespace.
+/// Construction does not validate the graph; the checker reports errors.
+///
+/// **Experimental**, behind `experimental-model-check`.
 #[cfg(feature = "experimental-model-check")]
-#[doc(hidden)]
 pub struct Descriptor {
     kind: DescriptorKind,
 }
 
 #[cfg(feature = "experimental-model-check")]
 impl Descriptor {
-    #[doc(hidden)]
+    /// Declares a field. `role` is `input`, `state`, `command`, `event`,
+    /// `read_model`, `effect` or `output`. Use `Owner.field` as the field
+    /// label, matching the derive's bare type name and field name. Only
+    /// inputs and state may be roots (available without a producer).
+    /// A root's registered updates are still checked.
     #[must_use]
     pub const fn field(role: &'static str, field: &'static str, root: bool) -> Self {
         Self::field_at(role, field, root, "<explicit descriptor>")
@@ -1560,7 +1611,10 @@ impl Descriptor {
         }
     }
 
-    #[doc(hidden)]
+    /// Declares a named mapping from one or more source labels to `target`.
+    /// Declare each field separately. Supply one `temporal_sources` flag per
+    /// source, in order: `true` for `previous(...)`, `false` for this step.
+    /// A previous value needs a seed independent of previous values.
     #[must_use]
     pub const fn mapping(
         name: &'static str,
@@ -1597,7 +1651,9 @@ impl Descriptor {
         }
     }
 
-    #[doc(hidden)]
+    /// Declares that the field labeled `target` relies on the named source.
+    /// One [`CheckOptions::allow_assumption`] approves every target using
+    /// `name`. Register each `(name, target)` pair only once.
     #[must_use]
     pub const fn assumption(name: &'static str, target: &'static str) -> Self {
         Self::assumption_at(name, target, "<explicit descriptor>")

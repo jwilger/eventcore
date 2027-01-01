@@ -15,3 +15,7 @@ pub enum AuditEvent {
     /// The amount recorded by the executable mapping.
     Recorded(u64),
 }
+
+eventcore::mapping! {
+    pub PublishAmount: RecordedAmount.amount => AuditEvent.Recorded using copy;
+}

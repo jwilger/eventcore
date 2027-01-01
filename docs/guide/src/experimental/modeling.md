@@ -97,11 +97,14 @@ comes from outside the model. Declare such values on a struct that derives
 `actor`, `session` or `generated`. The label is for the reader: the macro
 checks its spelling and discards it.
 
+You can declare modeled types inside a function, including in a test.
+Struct fields and enum payloads can use types local to that function.
+
 Every `Model*` derive on a struct generates a builder, `Type::model_builder()`,
 with one setter per field. `build()` exists only when every field is set, so a
-forgotten field is a compile error. An origin field's setter takes the plain
-value. Every other setter takes only a value produced for that exact field,
-which in practice means the result of a mapping.
+forgotten field is a compile error. Setters for origins and
+[assumed fields](#assumptions) take plain values. Every other setter takes
+only a value produced for that exact field, usually by a mapping.
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_experimental/modeling.rs:command}}
@@ -115,7 +118,14 @@ run time declare it once. `mapping!` declares one arrow:
 mapping! { Name: SOURCES => Owner.field using TRANSFORM; }
 ```
 
-`Name` becomes a unit struct with one function, `Name::apply`. `SOURCES` is one
+`Name` becomes a unit struct with one function, `Name::apply`. Both are
+`pub(crate)` by default. To export a mapping, write `mapping! { pub Name: … }`
+and expose its owners and any error type. To narrow visibility, put a
+restriction such as `pub(super)` before `Name`. Source and target owners can
+be imported, renamed or qualified: the checker uses the original type's name
+regardless of the alias.
+
+`SOURCES` is one
 `Owner.field` or a parenthesised, comma-separated list of them. `TRANSFORM` is
 one of:
 
@@ -144,8 +154,8 @@ fails with the mapping's own error type before a command exists.
 
 ## Model an event and the decision
 
-An event derives `ModelEvent` in addition to implementing `Event`. Its fields
-are not roots, so each needs a mapping:
+An event derives `ModelEvent` in addition to implementing `Event`. Neither
+field here is a root or an assumption, so each needs a mapping:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_experimental/modeling.rs:event}}
@@ -240,21 +250,44 @@ form. Call it from a test:
 One call covers every modeled type in that test target. Integration tests in
 separate files are separate binaries, each with its own descriptors.
 
+To check a graph in isolation, pass a slice of `eventcore::model::Descriptor`
+values and `CheckOptions` to `eventcore::model::check_descriptors`. It applies
+the same checks as `check_with` but ignores the linked descriptors. Build the
+slice with these constructors:
+
+- `Descriptor::field(role, field, root)` declares a field such as
+  `"AcquisitionForm.title"`. The roles are `"input"`, `"command"`, `"state"`,
+  `"event"`, `"effect"`, `"read_model"` and `"output"`. Only inputs and state
+  can be roots.
+- `Descriptor::mapping(name, sources, target, temporal_sources)` declares a
+  mapping. Supply at least one source field and one flag per source, in the
+  same order: `true` means `previous(...)`, `false` means the current step.
+- `Descriptor::assumption(name, target)` declares an assumption for one field.
+  As with a mapping, declare the target field separately.
+
 ### Reading the report
 
 `check()` returns `Result<CheckReport, CheckError>`. On success,
 `CheckReport::status` is `CheckStatus::Verified` or `CheckStatus::Assumed`, and
-`CheckReport::warnings` lists non-fatal diagnostics. On failure,
-`CheckError::diagnostics` lists the errors. `CheckError` displays only as
-"event model is incomplete", so print the diagnostics. Both lists are sorted by
-code, then subject.
+`CheckReport::warnings` lists non-fatal diagnostics.
 
-A `CheckDiagnostic` has a `code`, a `subject` (the field or mapping), a
+To see which fields rely on trust, look up `Type.field` in
+`CheckReport::field_status`, a `BTreeMap<&'static str, CheckStatus>`. A field
+is `Assumed` if it has an approved assumption or depends on one through any
+chain of mappings. This includes `previous(...)` sources and applies even if
+another mapping can produce the same field without the assumption. Every
+other field is `Verified`, even when the report as a whole is `Assumed`.
+
+On failure, `CheckError::diagnostics` lists the errors. `CheckError` displays
+only as "event model is incomplete", so print the diagnostics. Both lists are
+sorted by code, then subject.
+
+A `CheckDiagnostic` has a `code`, a `subject` (for example a field, mapping or assumption name), a
 `message`, a `help` line, a `trace` (up to eight fields showing where the
 subject is consumed) and, for every error except `ECM001`, the `location` of
-the derive or `mapping!` that registered the subject. Warnings carry no
-location; an error prints its `trace:` and `location:` as two more lines. The
-library example passes with two warnings, which display as:
+the derive or `mapping!` that registered the subject, or `<explicit descriptor>`
+for the constructors above. Warnings carry no location. The library example
+passes with two warnings, which display as:
 
 ```text
 ECM102: ShelfState.title
@@ -263,22 +296,13 @@ help: remove the unused field or add an executable mapping that consumes it
 
 ECM103: CopyAcquired.copy
   modeled event field is not consumed downstream
-help: add a projection/view mapping or mark the event boundary intentionally opaque
+help: consume a struct field in a downstream mapping; enum payloads are targets only
 ```
 
 Both show the limits of the graph: `ShelfState.title` is read by `decide` to
 enforce a rule, `CopyAcquired.copy` identifies the stream, and neither use is a
 mapping. A warning cannot be acknowledged, so assert the exact list you have
 reviewed, as the test does, and a new one fails it.
-
-Two help lines mislead, and both are known defects. The "intentionally opaque"
-marker that `ECM103` recommends does not exist
-([#99](https://github.com/jwilger/eventcore/issues/99)). The `ECM003` help,
-"add a mapping, default, absence, or explicit origin", mostly does not apply
-([#112](https://github.com/jwilger/eventcore/issues/112)): `default` and
-`absence` are accepted only on `ModelState` fields, which never raise `ECM003`,
-and `origin` only on `ModelInput` fields. For any other field the fix is a
-mapping or an [assumption](#assumptions).
 
 ### Diagnostic codes
 
@@ -287,62 +311,73 @@ can reveal the next.
 
 | Code | Stage | Meaning |
 | --- | --- | --- |
-| `ECM001` | 1 | No descriptors were found: the running binary links no modeled types |
-| `ECM002` | 2 | Two descriptors have the same identifier. A field is identified as `Type.field` by the type's bare name, so same-named modeled types in different modules or crates collide. Mapping names and assumption names share the namespace |
+| `ECM001` | 1 | No descriptors were found: the binary links no modeled types or the explicit slice is empty |
+| `ECM002` | 2 | A field identifier, mapping name or assumption `(name, target)` pair is repeated. Field identifiers use the type's bare name (`Type.field`), so fields can collide across modules or crates. Assumptions have their own namespace |
 | `ECM009` | 2 | A descriptor is malformed. Only hand-built descriptors produce it; the derives and `mapping!` do not |
 | `ECM003` | 3 | A non-root field has no mapping and no assumption |
 | `ECM004` | 3 | A mapping names a source that is not a modeled field |
 | `ECM005` | 3 | A mapping or assumption names a target that is not a modeled field |
 | `ECM006` | 3 | Mappings form a cycle without `previous`. The trace lists the fields on the cycle |
-| `ECM007` | 3 | A `previous(...)` source has no seed: the field cannot be produced from roots through mappings that use no `previous` source |
+| `ECM007` | 3 | A `previous(...)` source has no seed: the field cannot be produced from roots or permitted assumptions without using `previous` |
 | `ECM008` | 3 | A field is marked as an assumption and the check was not told to allow it |
+
+For `ECM003`, the suggested fix depends on the field's role. Only a
+`ModelInput` field can declare `#[model(origin)]`. Only a `ModelState` field
+can declare an initial value with `default`, `absence` or `constant` (the
+state derive already requires one). For other roles, supply a mapping.
+A named struct field can instead declare an [assumption](#assumptions);
+an enum payload cannot.
 
 Warnings do not change the status.
 
-| Code | Meaning |
-| --- | --- |
-| `ECM101` | No modeled field has the output role: there is no `ModelOutput` struct with at least one field |
-| `ECM102` | A root field is not the source of any mapping |
-| `ECM103` | An event field is not the source of any mapping |
+| Code | Meaning | How to resolve it |
+| --- | --- | --- |
+| `ECM101` | No modeled field has the output role | If the model renders a view, declare a `ModelOutput` with at least one field and map the data it displays |
+| `ECM102` | A root field is not the source of any mapping | Remove the unused field or add a mapping that consumes it |
+| `ECM103` | An event field is not the source of any mapping | Consume the struct field in a downstream mapping. For an enum payload, review the warning or use a modeled struct instead if the data must be a source |
 
 ### Assumptions
 
 Some values are produced where the modeling layer cannot follow: a SQL view, a
 third-party service, a hand-written sink. Mark such a field with
 `#[model(assumption = "name")]` on any modeled struct except a `ModelState`.
-The plain `check()` rejects every assumption with `ECM008`. To accept them,
-call `check_with`:
+Pass the value directly to the builder, just as you would for an origin. If
+upgrading from 3.1.0, remove the `FieldValue::from_value` wrapper from calls
+to assumed fields' setters. If you were supplying a mapping result, pass
+`Name::apply(source).into_inner()` to extract the plain value instead.
 
 ```rust,ignore
 {{#include ../../../../eventcore/tests/model_checker_assumption_test.rs:assumption_field}}
 
+{{#include ../../../../eventcore/tests/model_checker_assumption_test.rs:build_assumed}}
+```
+
+The plain `check()` rejects every assumption with `ECM008`. To accept a
+trusted source, call `check_with`:
+
+```rust,ignore
 {{#include ../../../../eventcore/tests/model_checker_assumption_test.rs:allow_assumption}}
 ```
 
-`allow_assumption(name)` permits one named assumption and `allow_assumptions()`
-permits all of them. When any assumption is registered and permitted, the
-status is `Assumed` and never `Verified`, so a report cannot hide that part of
-the graph was taken on trust.
-
-Two known defects limit assumptions. A name can mark only one field: a second
-field with the same name fails with `ECM002`, so two fields filled from one
-source need two names and two approvals
-([#114](https://github.com/jwilger/eventcore/issues/114)). The builder also has
-no plain-value setter for an assumed field: the only way to supply the value is
-`FieldValue::from_value`, which is hidden from the documentation
-([#113](https://github.com/jwilger/eventcore/issues/113)). EventCore's own test
-of this feature uses it.
+One call to `allow_assumption(name)` approves every field marked with that
+name, here both `balance` and `updated_at`. A mapping can use the same name
+without a collision. For assumptions, only a repeated `(name, target)` pair
+is a duplicate (`ECM002`).
+`allow_assumptions()` permits all names. A successful check reports `Assumed`
+whenever the graph contains an assumption, not merely because the options
+allow one.
 
 ## What the result establishes
 
 The check is a graph analysis over declarations. It never runs a mapping and
 never observes your application.
 
-`Verified` means that, among the descriptors linked into this binary: every
-non-root field is the target of at least one mapping, every mapping's sources
+An overall `Verified` means that among the descriptors checked, every non-root
+field is the target of at least one mapping, every mapping's sources
 and target are declared fields, mappings without `previous` form no cycle,
 every `previous` source has a seed, and no assumption is registered. `Assumed`
-means the same with at least one permitted assumption.
+means at least one assumption was permitted and can stand in for a mapping
+on its target field. The other checks still apply.
 
 Neither status means any of the following.
 
@@ -381,9 +416,6 @@ source when the model changed. To test what a decision does, write examples
 - **No generics.** `Model*` and `StreamIdentity` derives reject generic types.
 - **Structs with named fields only**, apart from the enum form described
   above. `#[model(...)]` and `#[stream]` are rejected on enum variants.
-- **Mappings are crate-private.** `mapping!` always generates a `pub(crate)`
-  struct, so a modeled type cannot be built outside the crate that declares
-  its mappings.
 - **No command-state snapshots.** `ModeledCommand` does not forward
   `command_state_snapshot_id` or the snapshot serialization methods, so a
   modeled command always replays its full history. See

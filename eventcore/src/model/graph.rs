@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    CheckDiagnostic, CheckOptions, Descriptor, DescriptorKind, diagnostic_at,
+    CheckDiagnostic, CheckOptions, CheckStatus, Descriptor, DescriptorKind, diagnostic_at,
     diagnostic_with_trace_at,
 };
 
@@ -40,11 +40,56 @@ pub(super) fn invalid_descriptor(descriptor: &Descriptor) -> Option<&'static str
     }
 }
 
+type Consumers = BTreeMap<&'static str, Vec<&'static str>>;
+
+pub(super) fn consumers(mappings: &Recipes<'_>) -> Consumers {
+    let mut consumers = Consumers::new();
+    for recipe in mappings.values().flatten() {
+        if let DescriptorKind::Mapping {
+            target, sources, ..
+        } = recipe.kind
+        {
+            for &source in sources {
+                consumers.entry(source).or_default().push(target);
+            }
+        }
+    }
+    consumers
+}
+
+// Follow all possible updates, not just the recipe that established a seed.
+// Mark each field once so feedback through previous values terminates.
+pub(super) fn field_status(
+    fields: impl Iterator<Item = &'static str>,
+    consumers: &Consumers,
+    assumptions: impl Iterator<Item = &'static str>,
+) -> BTreeMap<&'static str, CheckStatus> {
+    let mut pending: Vec<_> = assumptions.collect();
+    let mut assumed = BTreeSet::new();
+    while let Some(source) = pending.pop() {
+        if assumed.insert(source)
+            && let Some(targets) = consumers.get(source)
+        {
+            pending.extend(targets);
+        }
+    }
+    fields
+        .map(|field| {
+            let status = if assumed.contains(field) {
+                CheckStatus::Assumed
+            } else {
+                CheckStatus::Verified
+            };
+            (field, status)
+        })
+        .collect()
+}
+
 // Keep one deterministic consumer chain, not a path per possible consumer.
 const TRACE_LIMIT: usize = 8;
 
 fn dependency_trace(
-    consumers: &BTreeMap<&str, &'static str>,
+    consumers: &Consumers,
     mut field: &'static str,
     missing: Option<&str>,
 ) -> Vec<String> {
@@ -54,7 +99,7 @@ fn dependency_trace(
     }
     while trace.len() < TRACE_LIMIT && !trace.iter().any(|item| item == field) {
         trace.push(field.to_owned());
-        let Some(&consumer) = consumers.get(field) else {
+        let Some(&consumer) = consumers.get(field).and_then(|targets| targets.first()) else {
             break;
         };
         field = consumer;
@@ -67,20 +112,10 @@ pub(super) fn validate(
     fields: &BTreeMap<&'static str, &Descriptor>,
     mappings: &Recipes<'_>,
     assumptions: &Recipes<'_>,
+    consumers: &Consumers,
     options: &CheckOptions,
     errors: &mut Vec<CheckDiagnostic>,
 ) {
-    let mut consumers = BTreeMap::new();
-    for recipe in mappings.values().flatten() {
-        if let DescriptorKind::Mapping {
-            target, sources, ..
-        } = recipe.kind
-        {
-            for &source in sources {
-                let _ = consumers.entry(source).or_insert(target);
-            }
-        }
-    }
     let mut grounded = BTreeSet::new();
     for (&field, descriptor) in fields {
         if matches!(descriptor.kind, DescriptorKind::Field { root: true, .. }) {
@@ -90,8 +125,14 @@ pub(super) fn validate(
                 "ECM003",
                 field,
                 "non-root modeled field has no declared producer",
-                "add a mapping, default, absence, or explicit origin",
-                dependency_trace(&consumers, field, None),
+                match descriptor.kind {
+                    DescriptorKind::Field { role: "input", .. } =>
+                        "add a mapping, mark an external input #[model(origin)], or declare #[model(assumption = \"name\")]",
+                    DescriptorKind::Field { role: "state", .. } =>
+                        "add a mapping or declare an initial value such as #[model(default)]",
+                    _ => "add a mapping targeting this field or, for a struct field, declare #[model(assumption = \"name\")]",
+                },
+                dependency_trace(consumers, field, None),
                 descriptor.location(),
             ));
         }
@@ -131,7 +172,7 @@ pub(super) fn validate(
                     name,
                     format!("mapping source `{source}` is not a modeled field"),
                     "derive a modeled component for the source owner or correct the mapping path",
-                    dependency_trace(&consumers, target, Some(source)),
+                    dependency_trace(consumers, target, Some(source)),
                     recipe.location(),
                 ));
             } else if previous {

@@ -430,7 +430,7 @@ fn expand_stream_identity(input: &DeriveInput) -> syn::Result<TokenStream2> {
 /// let _ = Payload::model_builder().amount(42);
 /// ```
 ///
-/// A field without `origin` is not a root. Its setter accepts only a value
+/// An unmarked field is not a root. Its setter accepts only a value
 /// produced for that exact field, which a [`mapping!`] returns, so passing a
 /// plain value fails with E0277 (`IntoFieldValue` is not implemented):
 ///
@@ -447,11 +447,19 @@ fn expand_stream_identity(input: &DeriveInput) -> syn::Result<TokenStream2> {
 /// records that the field's value is produced where the modeling layer cannot
 /// follow, under a name that the model check must be told to allow
 /// (`CheckOptions::allow_assumption`). The name must be a non-blank string
-/// literal, and one name can mark only one field
-/// ([#114](https://github.com/jwilger/eventcore/issues/114)). The setter of
-/// an assumed field still takes only a value made for that field, and the
-/// only way to make one is the hidden `FieldValue::from_value`
-/// ([#113](https://github.com/jwilger/eventcore/issues/113)).
+/// literal. Use the same name for fields from the same trusted source;
+/// one approval covers them all. As with `origin`, the setter accepts the
+/// field's plain value. This does not grant approval to the checker.
+///
+/// ```
+/// #[derive(eventcore::ModelReadModel)]
+/// struct Account {
+///     #[model(assumption = "native-sql")]
+///     balance: u64,
+/// }
+/// let account = Account::model_builder().balance(42).build();
+/// assert_eq!(account.as_ref().balance, 42);
+/// ```
 ///
 /// A field carries at most one `#[model(...)]` marker.
 ///
@@ -486,11 +494,22 @@ fn expand_stream_identity(input: &DeriveInput) -> syn::Result<TokenStream2> {
 ///
 /// # Restrictions shared by the modeling derives
 ///
-/// The type cannot be generic. Declare it at module level: the generated
-/// marker module reaches the field types through `use super::*`, which does
-/// not see types local to a function body, so a modeled struct declared there
-/// with such a field type fails with `cannot find type`
-/// ([#118](https://github.com/jwilger/eventcore/issues/118)).
+/// The type cannot be generic. It may be local to a function, including a
+/// test. Field and variant payload types resolve in the owner's scope.
+///
+/// ```
+/// use eventcore::ModelInput;
+/// fn main() {
+///     struct Local(u8);
+///     #[derive(ModelInput)]
+///     struct Form {
+///         #[model(origin)]
+///         value: Local,
+///     }
+///     let input = Form::model_builder().value(Local(7)).build();
+///     assert_eq!(input.as_ref().value.0, 7);
+/// }
+/// ```
 ///
 /// `#[model(...)]` belongs on named struct fields only, and every modeling
 /// derive rejects it on the type itself, on enum variants and on variant
@@ -738,9 +757,9 @@ pub fn model_state(input: TokenStream) -> TokenStream {
 /// `#[model(assumption = "...")]` marker only.
 ///
 /// No read-model field is a root. A field that an effect updates from its own
-/// earlier value needs two mappings: one that uses `previous(Type.field)` as
-/// a source, and one without any `previous` source that supplies the starting
-/// value. [`mapping!`] shows the pair.
+/// earlier value needs an independent starting value. An approved assumption
+/// can supply it, or a mapping without any `previous` source can supply it.
+/// [`mapping!`] shows a seed mapping and a step using `previous(Type.field)`.
 #[cfg(feature = "experimental-modeling")]
 #[proc_macro_derive(ModelReadModel, attributes(model))]
 pub fn model_read_model(input: TokenStream) -> TokenStream {
@@ -923,16 +942,25 @@ fn expand_model_component(
         .map(|field| format_ident!("__eventcore_model_field_{field}"))
         .collect();
 
+    let indexes = field_idents
+        .iter()
+        .map(|field| format_ident!("__eventcore_model_index_{field}"));
+    let ordinals = 0..field_idents.len();
     let field_markers = quote! {
         #[doc(hidden)]
         #visibility mod #module_ident {
-            use super::*;
-
             #( #marker_visibility struct #marker_idents; )*
-            #( impl ::eventcore::model::ModelField for #marker_idents {
-                type Value = #field_types;
-            } )*
         }
+        #( impl ::eventcore::model::ModelField for #module_ident::#marker_idents {
+            type Value = #field_types;
+        }
+        impl ::eventcore::model::ModelFieldAt<#ordinals> for #ident {
+            type Marker = #module_ident::#marker_idents;
+        }
+        impl #ident {
+            #[doc(hidden)]
+            #visibility const fn #indexes() -> usize { #ordinals }
+        } )*
     };
 
     let accessors = quote! {
@@ -965,7 +993,12 @@ fn expand_model_component(
         visibility,
         accepts_raw_values: &markers
             .iter()
-            .map(|marker| matches!(marker, Some(ModelMarker::Origin)))
+            .map(|marker| {
+                matches!(
+                    marker,
+                    Some(ModelMarker::Origin | ModelMarker::Assumption(_))
+                )
+            })
             .collect::<Vec<_>>(),
         is_command: matches!(kind, ModelComponentKind::Command),
     });
@@ -1109,6 +1142,10 @@ fn expand_modeled_enum(
         .map(|(variant, _)| variant)
         .collect();
     let payload_types: Vec<_> = payload_variants.iter().map(|(_, ty)| ty).collect();
+    let indexes = payload_variants_idents
+        .iter()
+        .map(|variant| format_ident!("__eventcore_model_index_{variant}"));
+    let ordinals = 0..payload_variants_idents.len();
     let payload_value_fns: Vec<_> = payload_variants_idents
         .iter()
         .map(|variant| format_ident!("__eventcore_model_value_{variant}"))
@@ -1137,12 +1174,18 @@ fn expand_modeled_enum(
 
         #[doc(hidden)]
         #visibility mod #module_ident {
-            use super::*;
             #( #marker_visibility struct #payload_markers; )*
-            #( impl ::eventcore::model::ModelField for #payload_markers {
-                type Value = #payload_types;
-            } )*
         }
+        #( impl ::eventcore::model::ModelField for #module_ident::#payload_markers {
+            type Value = #payload_types;
+        }
+        impl ::eventcore::model::ModelFieldAt<#ordinals> for #ident {
+            type Marker = #module_ident::#payload_markers;
+        }
+        impl #ident {
+            #[doc(hidden)]
+            #visibility const fn #indexes() -> usize { #ordinals }
+        } )*
 
         impl #ident {
             #( #[doc(hidden)]
@@ -1324,7 +1367,16 @@ fn pascal_case(ident: &syn::Ident) -> syn::Ident {
 #[cfg(feature = "experimental-modeling")]
 fn marker_visibility(visibility: &syn::Visibility) -> TokenStream2 {
     match visibility {
+        // The marker is one module below its owner. Resolve relative scopes
+        // from the owner's module, not from that generated child.
         syn::Visibility::Inherited => quote! { pub(super) },
+        syn::Visibility::Restricted(scope) if scope.path.segments[0].ident == "self" => {
+            quote! { pub(super) }
+        }
+        syn::Visibility::Restricted(scope) if scope.path.segments[0].ident == "super" => {
+            let path = &scope.path;
+            quote! { pub(in super::#path) }
+        }
         _ => quote! { #visibility },
     }
 }
@@ -1346,17 +1398,20 @@ fn marker_visibility(visibility: &syn::Visibility) -> TokenStream2 {
 /// mapping! { Name: SOURCES => Owner.field using TRANSFORM; }
 /// ```
 ///
-/// `Name` becomes a `pub(crate)` unit struct with one associated function,
-/// `Name::apply`. Mapping names are also identifiers in the model check, so
-/// each must be unique in the program.
+/// `Name` becomes a unit struct with one associated function, `Name::apply`.
+/// Both default to `pub(crate)`. To specify their visibility, put a Rust
+/// visibility before `Name` inside the invocation, for example `pub` or
+/// `pub(super)`. Mapping names must be unique across the checked program.
 ///
 /// `SOURCES` is one `Owner.field`, or a parenthesised, comma-separated list
 /// of them. `Owner` is a path to a type with a modeling derive and `field` is
-/// one of its named fields. A source may be wrapped as
+/// one of its named fields. Source and target owners may use qualified paths,
+/// imports, re-exports or type aliases. A source may be wrapped as
 /// `previous(Owner.field)` to say that the mapping reads the value the field
 /// had before this step. That is how a field is computed from its own earlier
-/// value without forming a cycle. The model check then requires that the field
-/// can also be produced by mappings that use no `previous` source.
+/// value without forming a cycle. The model check requires an independent
+/// seed from roots or approved assumptions, directly or through mappings
+/// that use no `previous` source.
 ///
 /// The target, `Owner.field`, is a named field of a modeled struct or a
 /// payload variant of a modeled enum. It cannot be wrapped in `previous`.
@@ -1379,10 +1434,26 @@ fn marker_visibility(visibility: &syn::Visibility) -> TokenStream2 {
 /// `Name::apply` takes a reference to the source's owner, or for several
 /// sources one tuple of references to their owners in the order listed. It
 /// returns an `eventcore::model::FieldValue` tagged with the target field,
-/// which the target's builder setter (or `model_variant_*` constructor)
-/// accepts and no other setter does. The struct and the function are
-/// `pub(crate)`, so a modeled value can be assembled only inside the crate
-/// that declares its mappings.
+/// which only the corresponding mapped setter or `model_variant_*`
+/// constructor accepts. Origin and assumption setters take plain values;
+/// use `.into_inner()` to pass a mapping result to one. To expose a mapping
+/// to another crate, make its owners and any error type public and export it:
+///
+/// ```
+/// mod types {
+///     #[derive(eventcore::ModelInput)]
+///     pub struct Input { #[model(origin)] pub title: String }
+///     #[derive(eventcore::ModelOutput)]
+///     pub struct Output { pub title: String }
+/// }
+/// use types::{Input, Output as View};
+/// eventcore::mapping! { pub Show: Input.title => View.title using clone; }
+/// fn main() {
+///     let input = Input::model_builder().title("Dune".into()).build();
+///     let view = View::model_builder().title(Show::apply(input.as_ref())).build();
+///     assert_eq!(view.as_ref().title, "Dune");
+/// }
+/// ```
 ///
 /// ```
 /// use eventcore::{ModelEffect, ModelInput, ModelReadModel, mapping};
@@ -1486,6 +1557,7 @@ pub fn mapping(input: TokenStream) -> TokenStream {
 
 #[cfg(feature = "experimental-modeling")]
 struct MappingDefinition {
+    visibility: syn::Visibility,
     name: syn::Ident,
     sources: Vec<MappingField>,
     target: MappingField,
@@ -1510,6 +1582,11 @@ enum MappingTransform {
 #[cfg(feature = "experimental-modeling")]
 impl Parse for MappingDefinition {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let visibility = if input.peek(Token![pub]) {
+            input.parse()?
+        } else {
+            syn::parse_quote!(pub(crate))
+        };
         let name = input.parse()?;
         let _ = input.parse::<Token![:]>()?;
         let sources = if input.peek(syn::token::Paren) {
@@ -1567,6 +1644,7 @@ impl Parse for MappingDefinition {
         }
 
         Ok(Self {
+            visibility,
             name,
             sources,
             target,
@@ -1619,8 +1697,12 @@ impl Parse for MappingField {
 #[cfg(feature = "experimental-modeling")]
 fn expand_mapping(definition: &MappingDefinition) -> syn::Result<TokenStream2> {
     let name = &definition.name;
-    let target_marker = model_field_marker_path(&definition.target)?;
+    let visibility = &definition.visibility;
     let target_owner = &definition.target.owner;
+    let index = format_ident!("__eventcore_model_index_{}", definition.target.field);
+    let target_marker = quote! {
+        <#target_owner as ::eventcore::model::ModelFieldAt<{ #target_owner::#index() }>>::Marker
+    };
     let target_value = format_ident!("__eventcore_model_value_{}", definition.target.field);
     let target_label = format_ident!("__eventcore_model_field_{}", definition.target.field);
     let source_types: Vec<_> = definition
@@ -1671,10 +1753,10 @@ fn expand_mapping(definition: &MappingDefinition) -> syn::Result<TokenStream2> {
             let arguments = source_values.iter();
             let signature = mapping_signature(&source_idents, &source_types);
             return Ok(quote! {
-                pub(crate) struct #name;
+                #visibility struct #name;
 
                 impl #name {
-                    pub(crate) fn apply(#signature) -> ::core::result::Result<::eventcore::model::FieldValue<#target_marker>, #error> {
+                    #visibility fn apply(#signature) -> ::core::result::Result<::eventcore::model::FieldValue<#target_marker>, #error> {
                         #function(#(#arguments),*) .map(#target_owner::#target_value)
                     }
                 }
@@ -1698,10 +1780,10 @@ fn expand_mapping(definition: &MappingDefinition) -> syn::Result<TokenStream2> {
     let signature = mapping_signature(&source_idents, &source_types);
 
     Ok(quote! {
-        pub(crate) struct #name;
+        #visibility struct #name;
 
         impl #name {
-            pub(crate) fn apply(#signature) -> ::eventcore::model::FieldValue<#target_marker> {
+            #visibility fn apply(#signature) -> ::eventcore::model::FieldValue<#target_marker> {
                 #target_owner::#target_value(#transform)
             }
         }
@@ -1725,21 +1807,4 @@ fn mapping_signature(source_idents: &[syn::Ident], source_types: &[&Path]) -> To
     } else {
         quote! { (#(#source_idents),*): (#(&#source_types),*) }
     }
-}
-
-#[cfg(feature = "experimental-modeling")]
-fn model_field_marker_path(field: &MappingField) -> syn::Result<TokenStream2> {
-    let mut owner = field.owner.clone();
-    let Some(last) = owner.segments.last_mut() else {
-        return Err(Error::new_spanned(
-            &field.owner,
-            "EventCore: mapping owner path is empty",
-        ));
-    };
-    last.ident = format_ident!(
-        "__eventcore_model_{}",
-        last.ident.to_string().to_lowercase()
-    );
-    let marker = format_ident!("{}Field", pascal_case(&field.field));
-    Ok(quote! { #owner::#marker })
 }

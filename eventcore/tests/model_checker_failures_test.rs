@@ -9,6 +9,27 @@ struct UnproducedBalance {
     balance: u64,
 }
 
+#[derive(eventcore::ModelEffect)]
+enum Notification {
+    Sent(u64),
+}
+
+#[test]
+fn missing_enum_payload_requires_a_mapping_not_a_field_attribute() {
+    // Given a modeled enum whose payload has no source.
+    let Notification::Sent(value) = Notification::Sent(1);
+    assert_eq!(value, 1);
+    // When the linked graph is checked, then help limits markers to structs.
+    let error = eventcore::model::check().expect_err("no payload producer");
+    let diagnostic = error
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code == "ECM003" && diagnostic.subject == "Notification.Sent")
+        .expect("payload diagnostic");
+    assert!(diagnostic.help.contains("mapping"));
+    assert!(diagnostic.help.contains("struct field"));
+}
+
 #[test]
 fn checker_reports_a_non_root_field_without_an_executable_producer() {
     let model = UnproducedBalance::model_builder()

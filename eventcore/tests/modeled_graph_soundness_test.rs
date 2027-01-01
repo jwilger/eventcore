@@ -32,6 +32,121 @@ fn verified_describes_the_linked_graph_not_use_of_a_mapping() {
 }
 
 #[test]
+fn one_named_source_can_supply_multiple_fields_without_claiming_other_names() {
+    // Given assumption names that also identify a field and a mapping.
+    let mut graph = vec![
+        D::field("input", "Input.x", true),
+        D::field("read_model", "Row.x", false),
+        D::field("read_model", "Row.y", false),
+        D::field("output", "View.x", false),
+        D::mapping("native", &["Row.x"], "View.x", &[false]),
+        D::assumption("native", "Row.x"),
+        D::assumption("native", "Row.y"),
+        D::assumption("Input.x", "Row.y"),
+    ];
+    // When both names are permitted, then all three pairs are valid.
+    let options = CheckOptions::default()
+        .allow_assumption("native")
+        .allow_assumption("Input.x");
+    assert_eq!(
+        check_descriptors(&graph, options.clone()).unwrap().status,
+        CheckStatus::Assumed
+    );
+
+    // Only the same pair registered twice is a duplicate.
+    graph.push(D::assumption("native", "Row.x"));
+    let error = check_descriptors(&graph, options).unwrap_err();
+    assert_eq!(error.diagnostics.len(), 1);
+    let duplicate = &error.diagnostics[0];
+    assert_eq!(duplicate.code, "ECM002");
+    assert_eq!(duplicate.subject, "native");
+    assert!(duplicate.message.contains("Row.x"));
+    assert!(duplicate.help.contains("assumption"));
+}
+
+#[test]
+fn field_status_follows_every_branch_including_temporal_updates_but_not_upstream() {
+    // Given an independently seeded recurrence with one assumed update source.
+    let mut graph = [
+        D::field("input", "I", true),
+        D::field("read_model", "A", false),
+        D::field("state", "S", true),
+        D::field("output", "V", false),
+        D::field("output", "W", false),
+        D::field("output", "X", false),
+        D::mapping("update", &["I", "A"], "S", &[false, false]),
+        D::mapping("previous", &["S"], "V", &[true]),
+        D::mapping("loop", &["V"], "S", &[true]),
+        D::mapping("alternative", &["I"], "V", &[false]),
+        D::mapping("unrelated", &["I"], "W", &[false]),
+        D::mapping("fanout", &["A"], "X", &[false]),
+        D::assumption("native", "A"),
+    ];
+    // When checking either order, then all and only reachable fields are assumed.
+    for _ in 0..2 {
+        let report =
+            check_descriptors(&graph, CheckOptions::default().allow_assumptions()).unwrap();
+        use CheckStatus::{Assumed, Verified};
+        assert_eq!(
+            report.field_status,
+            std::collections::BTreeMap::from([
+                ("A", Assumed),
+                ("I", Verified),
+                ("S", Assumed),
+                ("V", Assumed),
+                ("W", Verified),
+                ("X", Assumed),
+            ])
+        );
+        graph.reverse();
+    }
+}
+
+#[test]
+fn missing_producer_help_names_markers_the_field_accepts() {
+    // Given unproduced fields with different roles.
+    for role in [
+        "input",
+        "command",
+        "event",
+        "read_model",
+        "effect",
+        "output",
+        "state",
+    ] {
+        let field = D::field(role, "Owner.x", false);
+        // When checking, then only applicable remedies are suggested.
+        let error = check_descriptors(&[field], CheckOptions::default()).unwrap_err();
+        let diagnostic = &error.diagnostics[0];
+        assert_eq!(diagnostic.code, "ECM003");
+        assert!(diagnostic.help.contains("mapping"));
+        assert_eq!(diagnostic.help.contains("origin"), role == "input");
+        assert_eq!(diagnostic.help.contains("default"), role == "state");
+        assert_eq!(diagnostic.help.contains("assumption"), role != "state");
+    }
+}
+
+#[test]
+fn unused_event_help_suggests_a_consumer_not_a_nonexistent_marker() {
+    // Given a valid but unconsumed event.
+    let graph = [
+        D::field("event", "Event.x", false),
+        D::assumption("external", "Event.x"),
+    ];
+    // When inspecting the warning, then its remedy is a real mapping.
+    let report = check_descriptors(&graph, CheckOptions::default().allow_assumptions()).unwrap();
+    let warning = report
+        .warnings
+        .iter()
+        .find(|warning| warning.code == "ECM103")
+        .unwrap();
+    assert_eq!(
+        warning.help,
+        "consume a struct field in a downstream mapping; enum payloads are targets only"
+    );
+}
+
+#[test]
 fn recurrence_requires_an_independent_seed_regardless_of_names_or_order() {
     // Given the same recurrence in both lexical orientations.
     for (field, source) in [("A", &["A"][..]), ("Z", &["Z"][..])] {
