@@ -59,21 +59,19 @@ A crate that does not appear in this table defines no features.
 | `eventcore` | `macros` | On | Re-exports `#[derive(Command)]` from `eventcore-macros` |
 | `eventcore` | `postgres` | Off | Adds the `eventcore::postgres` module, a re-export of `eventcore-postgres` |
 | `eventcore` | `sqlite` | Off | Adds the `eventcore::sqlite` module, a re-export of `eventcore-sqlite` with its default features |
+| `eventcore` | `sqlite-encryption` | Off | Enables `sqlite` and `eventcore-sqlite/encryption` for encryption at rest |
 | `eventcore` | `experimental-modeling` | Off | Adds the `eventcore::model` module, the modeling derives, and `mapping!`. Enables `macros` |
 | `eventcore` | `experimental-model-check` | Off | Adds the model check. Enables `experimental-modeling` |
 | `eventcore-macros` | `experimental-modeling` | Off | Compiles the modeling derives. Set it through `eventcore` |
 | `eventcore-sqlite` | `bundled` | On | Compiles SQLite from source instead of linking a system library |
-| `eventcore-sqlite` | `encryption` | Off | Compiles SQLCipher with a vendored OpenSSL so that `SqliteConfig::encryption_key` takes effect ([#78]) |
+| `eventcore-sqlite` | `encryption` | Off | Compiles SQLCipher with a vendored OpenSSL for use with `SqliteConfig::encryption_key` |
 | `eventcore-check` | `experimental-check` | Off | Compiles the library API: `Application`, `Binding`, `Scope`, and the `probe` module |
 | `eventcore-check` | `experimental-teml` | Off | Adds the `teml` module and the `eventcore-check` binary. Enables `experimental-check` |
 
 `eventcore` has no feature for `eventcore-fs` or `eventcore-memory`; add those
-crates as direct dependencies. Its `sqlite` feature cannot turn on
-`encryption`: to encrypt a SQLite database, add `eventcore-sqlite` as a direct
-dependency with `features = ["encryption"]`. Without that feature, an
-encryption key in `SqliteConfig` is ignored without an error, a known defect
-([#78]). `eventcore-check` compiles to an empty library with its default
-features.
+crates as direct dependencies. For [SQLite encryption](../how-to/sqlite.md#encrypt-the-database),
+use `sqlite-encryption` instead of `sqlite`. `eventcore-check` compiles to
+an empty library with its default features.
 
 Features that begin with `experimental-` are outside the semantic versioning
 guarantee, and docs.rs does not render the API they gate ([#100]).
@@ -196,6 +194,5 @@ release is tested.
 
 [#64]: https://github.com/jwilger/eventcore/issues/64
 [#75]: https://github.com/jwilger/eventcore/issues/75
-[#78]: https://github.com/jwilger/eventcore/issues/78
 [#100]: https://github.com/jwilger/eventcore/issues/100
 [#109]: https://github.com/jwilger/eventcore/issues/109

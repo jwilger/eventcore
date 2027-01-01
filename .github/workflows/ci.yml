@@ -78,6 +78,13 @@ jobs:
         with:
           tool: cargo-nextest@${{ env.CARGO_NEXTEST_VERSION }}
 
+      # The all-features run links SQLCipher, so it cannot cover the
+      # plain SQLite case where a configured key must be rejected.
+      - name: Check keyed stores with plain SQLite
+        run: >-
+          cargo nextest run -p eventcore-examples --test guide_backends
+          -E 'test(=sqlite::a_keyed_store_requires_sqlcipher)'
+
       - name: Run tests
         env:
           POSTGRES_VERSION: "17"

@@ -217,7 +217,7 @@ configuration.
 | Field | Type | Default | Valid values |
 | --- | --- | --- | --- |
 | `path` | `PathBuf` | Required | The database file's path |
-| `encryption_key` | `Option<String>` | Required | `None`, or a SQLCipher key. A key is silently ignored unless `eventcore-sqlite` is compiled with the `encryption` feature, leaving the database unencrypted ([#78](https://github.com/jwilger/eventcore/issues/78)) |
+| `encryption_key` | `Option<String>` | Required | `None` for a plain database, or a SQLCipher key. With a key, both store constructors return `ConnectionFailed` if SQLCipher is unavailable. Enable `sqlite-encryption` on `eventcore` |
 
 | Fixed value | Setting |
 | --- | --- |

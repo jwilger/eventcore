@@ -3,7 +3,9 @@
 use std::sync::{Arc, Mutex};
 
 use eventcore::sqlite::rusqlite::OptionalExtension;
-use eventcore::sqlite::{SqliteConfig, SqliteEventStore, rusqlite};
+use eventcore::sqlite::{
+    SqliteCheckpointStore, SqliteConfig, SqliteEventStore, SqliteEventStoreError, rusqlite,
+};
 use eventcore::{ProjectionConfig, RetryPolicy, execute, run_projection};
 
 use crate::domain::{
@@ -175,43 +177,68 @@ async fn a_projection_resumes_from_its_checkpoint() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
-// ANCHOR: cipher_check
-/// The SQLCipher version this binary links, or `None` when it links plain
-/// SQLite and would ignore an encryption key.
+/// Check the linked engine independently of Cargo feature unification.
 fn sqlcipher_version() -> rusqlite::Result<Option<String>> {
     let probe = rusqlite::Connection::open_in_memory()?;
     probe
         .query_row("PRAGMA cipher_version", [], |row| row.get(0))
         .optional()
 }
-// ANCHOR_END: cipher_check
 
 #[tokio::test]
-async fn a_keyed_store_opens_whether_or_not_sqlcipher_is_linked()
--> Result<(), Box<dyn std::error::Error>> {
+async fn a_keyed_store_requires_sqlcipher() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("library.db");
 
-    // Given: a binary that can tell which SQLite it links
-    let linked = sqlcipher_version()?;
+    // Given: a key is configured, regardless of the linked engine
+    let key = "test-key".to_string();
+    let config = SqliteConfig {
+        path: path.clone(),
+        encryption_key: Some(key.clone()),
+    };
 
-    // When: a store is opened with an encryption key
+    // When: plain SQLite is linked, both constructors must fail before migration
+    if sqlcipher_version()?.is_none() {
+        for result in [
+            SqliteEventStore::new(config.clone()).map(drop),
+            SqliteCheckpointStore::new(config).map(drop),
+        ] {
+            let err = result.expect_err("a key must never be ignored");
+            assert!(matches!(err, SqliteEventStoreError::ConnectionFailed(_)));
+            assert!(err.to_string().contains("SQLCipher"));
+            assert!(!format!("{err:?}").contains(&key));
+        }
+        assert!(!path.exists() || path.metadata()?.len() == 0);
+        return Ok(());
+    }
+
+    // When: SQLCipher is linked, open and migrate with the configured key
     // ANCHOR: encrypted
     let store = SqliteEventStore::new(SqliteConfig {
         path: path.clone(),
-        encryption_key: Some("correct horse battery staple".to_string()),
+        encryption_key: Some(key),
     })?;
     store.migrate().await?;
     // ANCHOR_END: encrypted
     drop(store);
 
-    // Then: the file is readable without the key exactly when SQLCipher is
-    // absent, which is the silent failure the probe exists to catch
+    // Then: both stores can reopen the file with that key, but not without it
+    drop(SqliteEventStore::new(config.clone())?);
+    drop(SqliteCheckpointStore::new(config.clone())?);
+    let wrong_key = SqliteConfig {
+        encryption_key: Some("wrong-key".to_string()),
+        ..config
+    };
+    assert!(SqliteEventStore::new(wrong_key.clone()).is_err());
+    assert!(SqliteCheckpointStore::new(wrong_key).is_err());
     let without_key = rusqlite::Connection::open(&path)?.query_row(
         "SELECT count(*) FROM eventcore_events",
         [],
         |row| row.get::<_, i64>(0),
     );
-    assert_eq!(without_key.is_ok(), linked.is_none());
+    assert_eq!(
+        without_key.unwrap_err().sqlite_error_code(),
+        Some(rusqlite::ErrorCode::NotADatabase)
+    );
     Ok(())
 }

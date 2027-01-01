@@ -43,9 +43,9 @@ Opening a store means creating it and migrating it. Both steps go in
 `SqliteEventStore::new` opens the file, creating it if it does not exist, and
 switches it to write-ahead logging. `migrate` creates EventCore's tables when
 they are missing and does nothing when they are present, so call it every
-time the application starts. The `encryption_key` field needs a build feature
-to have any effect; [Run on SQLite](../how-to/sqlite.md#encrypt-the-database)
-explains it.
+time the application starts. If you supply an `encryption_key` without
+SQLCipher, opening the store fails. [Run on SQLite](../how-to/sqlite.md#encrypt-the-database)
+explains how to enable it.
 
 Add the chapter's modules to `src/lib.rs`. As in
 [One decision, two streams](03-multi-stream.md), the crate compiles again once

@@ -159,6 +159,7 @@ crates share one version number, so use the same version for each. The
 | `macros`                   | on      | Re-exports `#[derive(Command)]`                                |
 | `postgres`                 | off     | Adds the PostgreSQL backend as `eventcore::postgres`           |
 | `sqlite`                   | off     | Adds the SQLite backend as `eventcore::sqlite`                 |
+| `sqlite-encryption`        | off     | Enables `sqlite` and links SQLCipher for encryption at rest    |
 | `experimental-modeling`    | off     | Adds the experimental modeling layer, `eventcore::model`       |
 | `experimental-model-check` | off     | Adds the experimental model check on top of the modeling layer |
 
@@ -258,10 +259,8 @@ pass the same contract test suite.
 It also has known defects, and some change what you can rely on. For example,
 on the three durable stores a command that emits no events is not checked
 against concurrent changes
-([#58](https://github.com/jwilger/eventcore/issues/58)), an encryption key
-given to SQLite is ignored without an error unless the `encryption` feature of
-`eventcore-sqlite` is enabled ([#78](https://github.com/jwilger/eventcore/issues/78)), and merging
-in the file store has defects that
+([#58](https://github.com/jwilger/eventcore/issues/58)), and merging in the
+file store has defects that
 [its chapter](docs/guide/src/how-to/file-store.md#merge-two-clones) describes.
 Every known defect is tracked in the
 [issue tracker](https://github.com/jwilger/eventcore/issues), and the guide

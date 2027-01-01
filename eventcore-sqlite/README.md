@@ -23,9 +23,8 @@ Most applications do not name this crate. They enable the `sqlite` feature of
 eventcore = { version = "3.1", features = ["sqlite"] }
 ```
 
-Add `eventcore-sqlite` as a direct dependency in two cases: to turn on
-encryption, which `eventcore` has no feature for, and to link a SQLite
-library other than the bundled one.
+Use `sqlite-encryption` instead for SQLCipher. To link a system SQLite
+library rather than the bundled one, depend on `eventcore-sqlite` directly.
 
 ## Usage
 
@@ -58,33 +57,14 @@ projector leadership within the process.
 | `bundled`    | on      | Compiles SQLite from source and links it statically, so the target machine needs no SQLite library and the build machine needs a C compiler   |
 | `encryption` | off     | Compiles SQLCipher with a vendored OpenSSL, so that `SqliteConfig::encryption_key` takes effect. The build machine also needs `make` and Perl |
 
-To encrypt the database, enable `encryption` on a direct dependency. Cargo
-unifies it with the copy `eventcore` re-exports:
+To encrypt a new database, enable `sqlite-encryption` on `eventcore` (or
+`encryption` on this crate) and supply a key in `SqliteConfig`. Without a
+key the database remains plain even in a SQLCipher build.
 
-```toml
-[dependencies]
-eventcore = { version = "3.1", features = ["sqlite"] }
-eventcore-sqlite = { version = "3.1", features = ["encryption"] }
-```
-
-**Without the `encryption` feature an encryption key is ignored without an
-error**, a known defect
-([#78](https://github.com/jwilger/eventcore/issues/78)). The crate then links
-plain SQLite, which does not know `PRAGMA key`, and writes the database
-unencrypted. Check at startup that the binary links SQLCipher, and refuse to
-run with a key when it does not. `PRAGMA cipher_version` returns a row only
-under SQLCipher:
-
-```rust
-use eventcore::sqlite::rusqlite::{self, OptionalExtension};
-
-fn sqlcipher_version() -> rusqlite::Result<Option<String>> {
-    let probe = rusqlite::Connection::open_in_memory()?;
-    probe
-        .query_row("PRAGMA cipher_version", [], |row| row.get(0))
-        .optional()
-}
-```
+With a key, `SqliteEventStore::new` and `SqliteCheckpointStore::new` check
+`PRAGMA cipher_version` and fail with `SqliteEventStoreError::ConnectionFailed`
+if SQLCipher is absent. Opening an existing plain database with a key does
+not encrypt it in place.
 
 To link a system SQLite, depend on `eventcore-sqlite` without its default
 features, and do not enable the `sqlite` feature of `eventcore`, which would

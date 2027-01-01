@@ -92,42 +92,28 @@ re-export `eventcore::sqlite::rusqlite`, as the example does, and do not add
 ## Encrypt the database
 
 The backend can encrypt the database file at rest with
-[SQLCipher](https://www.zetetic.net/sqlcipher/). That takes a key in the
-configuration and a build that links SQLCipher, and the second is easy to
-miss.
+[SQLCipher](https://www.zetetic.net/sqlcipher/). Enable `sqlite-encryption`
+on `eventcore` instead of `sqlite`. This enables both `sqlite` and the
+`encryption` feature of `eventcore-sqlite`. Supply a key from your secret
+manager when opening the store:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_backends/sqlite.rs:encrypted}}
-```
-
-The `encryption` feature belongs to `eventcore-sqlite`, and `eventcore` has
-no feature that forwards to it. Add the backend crate as a direct dependency
-with the feature enabled; Cargo unifies it with the one `eventcore`
-re-exports.
-
-```toml
-[dependencies]
-eventcore = { version = "3.1", features = ["sqlite"] }
-eventcore-sqlite = { version = "3.1", features = ["encryption"] }
 ```
 
 The feature replaces the bundled SQLite with a bundled SQLCipher and a
 vendored OpenSSL, both compiled from source, for which the build machine
 needs a C compiler, `make` and Perl.
 
-> **Warning:** Without the `encryption` feature the key is silently ignored,
-> a known defect ([#78]). The crate links plain SQLite, which does not know
-> `PRAGMA key`, reports no error, and writes the database unencrypted. The
-> snippet above compiles, runs and passes its tests either way. Verify at
-> startup that the binary links SQLCipher, and refuse to run when it does
-> not.
+When a key is configured, `SqliteEventStore::new` and `SqliteCheckpointStore::new`
+check `PRAGMA cipher_version` before reading the schema or enabling write-ahead
+logging. If the linked library is plain SQLite, opening the store fails with
+`SqliteEventStoreError::ConnectionFailed`. With `encryption_key: None`, new
+databases are unencrypted even when SQLCipher is linked.
 
-```rust,ignore
-{{#include ../../../../eventcore-examples/tests/guide_backends/sqlite.rs:cipher_check}}
-```
-
-`PRAGMA cipher_version` returns a row only under SQLCipher, so stop when
-this function returns `None` and a key is configured.
+> **Upgrading from 3.1.0:** That release accepted keys on plain SQLite
+> ([#78]). If you previously ran that combination, treat the file and its
+> backups as unencrypted. Supplying a key does not encrypt an existing file.
 
 With SQLCipher linked, `new` applies the key before anything else and then
 reads the schema table to prove the key fits. A wrong key, or a key given for

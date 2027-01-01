@@ -176,6 +176,7 @@
 //! | `macros` | On | Re-exports `#[derive(Command)]` from `eventcore-macros` |
 //! | `postgres` | Off | Adds the `eventcore::postgres` module, a re-export of the `eventcore-postgres` crate |
 //! | `sqlite` | Off | Adds the `eventcore::sqlite` module, a re-export of the `eventcore-sqlite` crate with its default features |
+//! | `sqlite-encryption` | Off | Enables `sqlite` and `eventcore-sqlite/encryption` to link SQLCipher for encryption at rest |
 //! | `experimental-modeling` | Off | Adds the `eventcore::model` module, the `Model*` and `StreamIdentity` derives and the `mapping!` macro. Enables `macros` |
 //! | `experimental-model-check` | Off | Adds the model check, `eventcore::model::check`, and the `inventory` dependency. Enables `experimental-modeling` |
 //!

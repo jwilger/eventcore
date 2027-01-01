@@ -5,8 +5,7 @@
 //! device, or a service that runs as a single process. There is no server to
 //! operate, and the file can be encrypted at rest with SQLCipher. Applications
 //! usually reach the crate as `eventcore::sqlite`, through the `sqlite` feature
-//! of `eventcore`; depend on `eventcore-sqlite` directly to enable the
-//! `encryption` feature.
+//! of `eventcore`. Use `sqlite-encryption` instead to link SQLCipher.
 //!
 //! # What it guarantees
 //!
@@ -96,7 +95,7 @@
 //! | Field | Type | Default | Valid values |
 //! | --- | --- | --- | --- |
 //! | `path` | `PathBuf` | Required | Path of the database file, which is created if absent |
-//! | `encryption_key` | `Option<String>` | Required | `None`, or a SQLCipher key. Ignored without the `encryption` feature ([#78](https://github.com/jwilger/eventcore/issues/78)) |
+//! | `encryption_key` | `Option<String>` | Required | `None`, or a key that requires SQLCipher at runtime |
 //!
 //! [`SqliteEventStore::new`] sets the journal mode to write-ahead logging and
 //! applies the key. Nothing else is configurable there; for any other pragma,
@@ -111,9 +110,9 @@
 //! | `bundled` | yes | Compiles SQLite from source and links it statically, so the target machine needs no SQLite library. Disable it to link a system SQLite. |
 //! | `encryption` | no | Links a bundled SQLCipher with a vendored OpenSSL in place of plain SQLite, which makes `encryption_key` take effect. |
 //!
-//! Without `encryption`, a configured key is silently ignored and the database
-//! is written unencrypted ([#78](https://github.com/jwilger/eventcore/issues/78)). [`SqliteConfig::encryption_key`]
-//! shows how to detect that at startup.
+//! Enable `sqlite-encryption` on `eventcore` or `encryption` on this crate.
+//! Both store constructors reject a configured key if the linked library
+//! does not support SQLCipher. See [`SqliteConfig::encryption_key`].
 //!
 //! # Items
 //!
@@ -172,8 +171,8 @@ pub enum SqliteEventStoreError {
     /// The database could not be opened or prepared.
     ///
     /// Causes are a path that cannot be opened or created, a failure to switch
-    /// to write-ahead logging, and, when SQLCipher is linked, a key that does
-    /// not fit the file (a wrong key, or a key given for an unencrypted file).
+    /// to write-ahead logging, a key supplied without SQLCipher, or a key that
+    /// does not fit the file (a wrong key, or a key for an unencrypted file).
     /// Check the path, its permissions and the key.
     #[error("failed to open SQLite connection: {0}")]
     ConnectionFailed(#[source] rusqlite::Error),
@@ -287,11 +286,10 @@ pub struct SqliteConfig {
     /// SQLCipher key for encryption at rest, or `None` for a plain database.
     /// There is no default.
     ///
-    /// The key takes effect only when this crate is compiled with the
-    /// `encryption` feature. Without it the crate links plain SQLite, which
-    /// accepts `PRAGMA key` without an error and writes the database
-    /// unencrypted ([#78](https://github.com/jwilger/eventcore/issues/78)). To detect that, run `PRAGMA cipher_version`
-    /// on a connection at startup: it returns a row only under SQLCipher.
+    /// Enable `sqlite-encryption` on `eventcore` or `encryption` on this
+    /// crate to link SQLCipher. Both constructors check `PRAGMA cipher_version`
+    /// when a key is supplied and return [`SqliteEventStoreError::ConnectionFailed`]
+    /// if SQLCipher is unavailable, before setting up the database.
     ///
     /// With SQLCipher linked, the key is applied before anything else and
     /// checked by reading the schema table, so a wrong key, or a key given for
@@ -353,7 +351,22 @@ fn apply_encryption_key(
     key: &str,
 ) -> Result<(), SqliteEventStoreError> {
     conn.pragma_update(None, "key", key)
-        .map_err(SqliteEventStoreError::ConnectionFailed)
+        .map_err(SqliteEventStoreError::ConnectionFailed)?;
+    // Plain SQLite silently accepts unknown pragmas, including `key`. Check
+    // the actual linked engine before touching the schema or enabling WAL.
+    let version: Option<String> = conn
+        .pragma_query_value(None, "cipher_version", |row| row.get(0))
+        .optional()
+        .map_err(SqliteEventStoreError::ConnectionFailed)?;
+    if version.is_none() {
+        return Err(SqliteEventStoreError::ConnectionFailed(
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                Some("an encryption key requires SQLCipher; enable eventcore/sqlite-encryption or eventcore-sqlite/encryption".into()),
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Map a `JoinError` from `spawn_blocking` into an `EventStoreError`.
@@ -482,15 +495,14 @@ impl SqliteEventStore {
     /// The connection is prepared in this order: the encryption key, if one is
     /// configured, is applied and checked; then the journal mode is set to
     /// write-ahead logging. No tables are created; call
-    /// [`migrate`](Self::migrate) next. A configured key has no effect unless
-    /// the crate is compiled with the `encryption` feature
-    /// ([#78](https://github.com/jwilger/eventcore/issues/78)); see [`SqliteConfig::encryption_key`].
+    /// [`migrate`](Self::migrate) next. A configured key requires SQLCipher;
+    /// see [`SqliteConfig::encryption_key`].
     ///
     /// # Errors
     ///
     /// Returns [`SqliteEventStoreError::ConnectionFailed`] if the file cannot
-    /// be opened or created, if the key does not fit the file, or if the
-    /// journal mode cannot be changed.
+    /// be opened or created, if a key is supplied without SQLCipher or does
+    /// not fit the file, or if the journal mode cannot be changed.
     ///
     /// # Examples
     ///
@@ -1369,8 +1381,8 @@ impl SqliteCheckpointStore {
     /// # Errors
     ///
     /// Returns [`SqliteEventStoreError::ConnectionFailed`] if the file cannot
-    /// be opened or created, if the key does not fit the file, or if the
-    /// journal mode cannot be changed.
+    /// be opened or created, if a key is supplied without SQLCipher or does
+    /// not fit the file, or if the journal mode cannot be changed.
     pub fn new(config: SqliteConfig) -> Result<Self, SqliteEventStoreError> {
         let conn = open_connection(&config.path, config.encryption_key.as_deref())?;
         Ok(Self {
