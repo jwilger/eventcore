@@ -22,9 +22,9 @@ experimental-check = [
 experimental-teml = ["experimental-check", "dep:serde-saphyr", "dep:sha2"]
 
 [dependencies]
-eventcore = { version = "3.1.0", path = "../eventcore", default-features = false, optional = true }
-eventcore-types = { version = "3.1.0", path = "../eventcore-types", optional = true }
-eventcore-memory = { version = "3.1.0", path = "../eventcore-memory", optional = true }
+eventcore = { version = "3.1.1", path = "../eventcore", default-features = false, optional = true }
+eventcore-types = { version = "3.1.1", path = "../eventcore-types", optional = true }
+eventcore-memory = { version = "3.1.1", path = "../eventcore-memory", optional = true }
 serde = { version = "1.0.228", features = ["derive"], optional = true }
 serde_json = { version = "1.0.157", optional = true }
 schemars = { version = "1.2", optional = true }
