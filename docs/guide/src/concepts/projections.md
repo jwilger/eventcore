@@ -9,10 +9,9 @@ applying an event fails. It also has several known defects that can leave a
 read model incomplete without an error, and each is named where it applies.
 The tutorial chapter [Read models](../tutorial/05-read-models.md) comes first.
 
-The PostgreSQL backend has a second runner with a stronger guarantee,
-described [near the end](#the-postgresql-transactional-runner). If your read
-model lives in PostgreSQL, read this chapter for the vocabulary and use that
-runner.
+On PostgreSQL, `run_projection` is deprecated. Use the
+[transactional runner](#the-postgresql-transactional-runner) instead. The
+vocabulary below applies to both, but their delivery guarantees differ.
 
 ## The `Projector` trait
 
@@ -172,7 +171,7 @@ previous one stopped.
 
 Delivery is at least once: the runner advances only after `apply` succeeds
 or the projector explicitly skips the event. This relies on the store not
-adding events behind a saved position. On PostgreSQL a late commit can break
+adding events behind a saved position. On PostgreSQL a late commit or clock skew can break
 that assumption ([#67], [below](#ordering-and-the-postgresql-caveat)).
 
 If a checkpoint save fails, the runner retries **only the save**, at the same
@@ -334,8 +333,8 @@ streams, such as an open-loans read model that takes a loan from `LoanOpened`
 in a member's stream and a title from `CopyAcquired` in a copy's stream,
 should cope with either arriving first.
 
-> **Warning:** On PostgreSQL, `run_projection` can permanently miss events, a
-> known defect ([#67]). A position there is a UUIDv7 that the writing process generates
+> **Deprecated on PostgreSQL:** `run_projection` can permanently miss events
+> ([#67]). A position there is a UUIDv7 that the writing process generates
 > from its own clock, inside its transaction and before the commit. The
 > projector reads in position order and resumes after its checkpoint. If
 > transaction A generates its IDs first and commits after transaction B, the
@@ -343,23 +342,18 @@ should cope with either arriving first.
 > never read A's events once they become visible. No error is raised and the
 > read model is short by those events until it is rebuilt.
 >
-> Any two appends that overlap in time can produce this, whether they come
-> from two tasks in one process or from two servers. With more than one
-> writing host the exposure is larger: a host whose clock runs behind
+> Appends to disjoint streams can overlap this way even in one process.
+> Appends sharing a stream take the same lock before generating their IDs,
+> but that lock cannot synchronize clocks. A host whose clock runs behind
 > generates positions that sort below events another host committed seconds
 > earlier, so its events can land behind the checkpoint even when no two
 > transactions overlapped, and events of a single stream can be delivered out
 > of version order.
 >
-> `run_projection` on PostgreSQL is sound with one writing process that never
-> has two appends in flight at once. It is also sound with one writing process
-> and a projector that runs only while no append is in flight, such as a batch
-> job after writers have stopped. A read model that tolerates missing events
-> between periodic rebuilds is a weaker option. Writes that "rarely overlap"
-> do not qualify: with several instances of a service behind a load balancer,
-> assume events will be missed. In every other case use the
-> [transactional runner](../how-to/postgres-transactional-projections.md),
-> which reads in commit order.
+> The legacy runner warns at startup, not when a particular event is missed.
+> Waiting for the writers to stop does not repair an existing checkpoint.
+> [Move to the transactional runner](../how-to/postgres-transactional-projections.md#move-from-run_projection)
+> by replaying into an empty model. The two positions are not interchangeable.
 
 ## Rebuilding a read model
 

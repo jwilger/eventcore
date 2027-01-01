@@ -345,9 +345,9 @@ DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres cargo test pos
 docker stop library-postgres
 ```
 
-Projections on PostgreSQL carry a caveat of their own: `run_projection` can
-pass over an event there when two commands commit at nearly the same moment, a
-known defect ([#67](https://github.com/jwilger/eventcore/issues/67)) that
+`run_projection` is deprecated on PostgreSQL. Overlapping appends or a clock
+difference between writers can make it permanently miss events, a limitation
+([#67](https://github.com/jwilger/eventcore/issues/67)) that
 [Projections](../concepts/projections.md#ordering-and-the-postgresql-caveat)
 explains. `eventcore::postgres` provides a second runner that closes the gap
 and commits each read-model update with its checkpoint in one transaction,

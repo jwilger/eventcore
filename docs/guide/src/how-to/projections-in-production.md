@@ -10,12 +10,12 @@ You need a working projector ([Read models](../tutorial/05-read-models.md))
 and the semantics in [Projections](../concepts/projections.md), which this
 guide applies.
 
-> **Warning:** On PostgreSQL, `run_projection` can permanently miss an event
-> when commands commit concurrently, a known defect
+> **Deprecated on PostgreSQL:** `run_projection` can permanently miss events
+> when appends overlap or writers' clocks differ
 > ([#67](https://github.com/jwilger/eventcore/issues/67); see the
 > [ordering caveat](../concepts/projections.md#ordering-and-the-postgresql-caveat)).
-> If a read model there must not miss events, use the runner in
-> [Project transactionally in PostgreSQL](postgres-transactional-projections.md).
+> [Move to the transactional runner](postgres-transactional-projections.md#move-from-run_projection)
+> by replaying into an empty read model.
 
 ## Treat the projector's name as its identity
 

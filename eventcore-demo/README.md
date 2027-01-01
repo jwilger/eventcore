@@ -81,6 +81,11 @@ an ordered log of transactions. `eventcore::run_projection` drives it. The
 read model is computed separately from the state each command folds for its
 own decision, so the two can change independently.
 
+On PostgreSQL the demo uses a deprecated runner. The runner emits a tracing
+warning, which the demo does not display. Its UUID checkpoint can miss
+events if writes overlap or clocks differ. For a
+production PostgreSQL read model, use the [transactional runner](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres-transactional-projections.md).
+
 ### Domain types
 
 | Concept        | Type                  | Notes                                                      |

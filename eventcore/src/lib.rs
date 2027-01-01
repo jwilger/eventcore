@@ -11,7 +11,9 @@
 //! re-exports the types an application names from `eventcore-types`. It also
 //! provides [`run_projection`], which feeds stored events to a projector: the
 //! code that builds a read model, a view of the events shaped for queries.
-//! Event stores are separate crates.
+//! Event stores are separate crates. On PostgreSQL only, [`run_projection`]
+//! is deprecated because its UUID cursor can miss events. Use
+//! `eventcore::postgres::projections::run_transactional_projection` instead.
 //!
 //! # A first command
 //!

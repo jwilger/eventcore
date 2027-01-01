@@ -54,7 +54,12 @@ and none of the three events, a known defect
 | WARN | `Retrying checkpoint save` | `projector`, `position`, `error`, `retry` | The runner will retry the save, not `apply` |
 | ERROR | `Checkpoint save retries exhausted` | `projector`, `position`, `error` | The runner stops without processing the next event |
 
-The runner does not log startup, leadership decisions, successful applies or
+With `PostgresEventStore` the runner logs `run_projection on PostgreSQL is
+deprecated` at WARN with `projector` once per call, before acquiring leadership.
+It cannot detect which events a UUID checkpoint has missed. See
+[Move from `run_projection`](postgres-transactional-projections.md#move-from-run_projection).
+
+The runner does not otherwise log startup, leadership decisions, successful applies or
 individual `apply` retries. Count failed attempts in `on_error` if you need
 that detail. Terminal `apply` failures include the error's `Debug` output
 in both the log and the returned `ProjectionError::Failed` message. Decode
@@ -206,7 +211,7 @@ load from the `FileCheckpointStore` and read from the `FileEventStore`.
 With a positive `cap`, zero means no selected event was visible after the
 checkpoint. It does not prove every earlier event was applied: an explicit
 skip advances the checkpoint too, and on PostgreSQL an event can commit
-late at a lower position ([#67](https://github.com/jwilger/eventcore/issues/67)).
+at a lower position because of overlapping writes or clock skew ([#67](https://github.com/jwilger/eventcore/issues/67)).
 [Rebuild a read model](projections-in-production.md#rebuild-a-read-model)
 shows a stricter check.
 

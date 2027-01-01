@@ -1,9 +1,9 @@
 //! A projection runner that commits each read-model change and the projector's
 //! progress in one PostgreSQL transaction.
 //!
-//! `eventcore::run_projection` saves its checkpoint after the projector has
-//! applied an event, so a crash between the two repeats the event, and on
-//! PostgreSQL its reader can miss one ([#67](https://github.com/jwilger/eventcore/issues/67)). The runner in this
+//! `eventcore::run_projection` is deprecated on PostgreSQL. It checkpoints
+//! separately from `apply`, so a crash can repeat an event. Its UUID cursor
+//! can also miss one ([#67](https://github.com/jwilger/eventcore/issues/67)). The runner in this
 //! module closes both gaps for a read model that lives in PostgreSQL. Both the
 //! event store and the read model must be PostgreSQL; they may be the same
 //! database.

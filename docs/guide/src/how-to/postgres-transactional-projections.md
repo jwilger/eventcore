@@ -30,6 +30,30 @@ model still
 Both the event store and the database that holds the read model must be
 PostgreSQL; they may be the same database.
 
+## Move from `run_projection`
+
+`run_projection` is deprecated on PostgreSQL. Its UUID checkpoint can be
+higher than an event that commits later, either because writes overlap or
+because writers' clocks differ. **Do not translate the UUID into a delivery
+position.** Even a checkpoint at the newest event cannot tell you which
+earlier events were missed.
+
+1. Schedule the [source migration](#schedule-the-source-migration) and set up
+   the destination. Check the backfill order against your model's needs.
+2. Port `apply` to `PostgresProjector`, using the supplied transaction for
+   every read-model change. Keep non-repeatable external effects out of replay.
+3. Stop the old runner on all instances before transferring ownership. The two
+   runners use different locks and progress tables. Use a new projector name
+   and empty tables, or [reset and replay](#reset-and-replay) an existing
+   transactional projection. Do not replay over the legacy model's contents.
+4. Run a batch from the beginning, check the rebuilt data, then switch reads
+   to it and start continuous processing. The legacy UUID checkpoint stays
+   unused. Batch catch-up covers the frontier at the start of that batch.
+
+If the read model is outside PostgreSQL, this runner cannot commit changes
+there atomically. One option is to build a PostgreSQL outbox in `apply` and
+forward its rows to an idempotent consumer.
+
 ## Dependencies
 
 The API is part of the `postgres` feature. You write the read-model SQL
@@ -324,11 +348,8 @@ plus your own queries on that pool, and connect it directly or through a
 pooler in session mode, as for
 [`run_projection`](postgres.md#size-it-for-what-holds-connections).
 
-Do not run the same projector name under both runners. They take different
-locks and keep their progress in different tables, so they neither exclude
-each other nor share a position. To move a read model from `run_projection`,
-start the transactional projector under its own name on an empty read model
-and let it replay.
+The lock does not exclude a legacy runner. Follow the
+[migration steps](#move-from-run_projection) before switching runners.
 
 ## Monitor progress
 

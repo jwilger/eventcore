@@ -27,6 +27,13 @@ the first one unless the projector explicitly chooses to skip it. This
 choice does not apply to the transactional runner. Legacy batch runs drain
 until an empty page without capturing a high-water mark.
 
+Use of `run_projection` with `PostgresEventStore` is now deprecated
+([#67](https://github.com/jwilger/eventcore/issues/67)). It warns once per
+run and retains the legacy UUID cursor, not the delivery frontier. A blanket
+Rust deprecation would incorrectly warn on other backends. Existing users
+must [replay into an empty model](../guide/src/how-to/postgres-transactional-projections.md#move-from-run_projection):
+no UUID records which lower IDs were actually delivered.
+
 ## Context
 
 PostgreSQL `EventReader` in EventCore 2.0.1 uses a UUID event identifier as a
@@ -41,7 +48,8 @@ UUIDs are allocated before their append transaction commits. If transaction A
 allocates a lower UUID and commits after transaction B, a reader can observe B,
 checkpoint its higher UUID, and permanently exclude A when it later commits.
 UUID version 7 improves approximate creation ordering but does not establish a
-commit frontier.
+commit frontier. Even with sequential commits, clock skew between writers
+can put the next version of a stream below the previous version's UUID.
 
 Replacing UUIDs with `BIGSERIAL`, `nextval`, timestamps, transaction IDs, or
 commit timestamps does not by itself solve the problem. PostgreSQL sequence

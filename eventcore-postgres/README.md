@@ -57,9 +57,12 @@ run it after every EventCore upgrade, before the new code serves traffic.
 `migrate()` and `ping()` are the same operations, and panic on an error. The
 store is `Clone`, and a clone shares the pool.
 
-The same store value serves `eventcore::run_projection`: it reads events,
-keeps checkpoints in the table `eventcore_subscription_versions`, and grants
-projector leadership through a session-scoped advisory lock.
+**`eventcore::run_projection` is deprecated on PostgreSQL.** Its UUID
+checkpoint in `eventcore_subscription_versions` can permanently miss events
+when writes overlap or writers' clocks differ, even on one stream. It warns
+at startup, not when an event is missed. Use [transactional projections](#transactional-projections)
+and [replay into an empty model](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres-transactional-projections.md#move-from-run_projection)
+instead of copying a legacy checkpoint.
 
 ## Configuration
 

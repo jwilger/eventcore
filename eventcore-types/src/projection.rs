@@ -115,7 +115,8 @@ pub enum FailureStrategy {
 /// UUID back with `into_inner`. The in-memory, SQLite and PostgreSQL backends
 /// use the UUIDv7 they generate for each event at append time, and the
 /// filesystem backend assigns positions as a clone reads transaction files
-/// in. [`EventReader`] states what the order must guarantee.
+/// in. The PostgreSQL UUID is not a commit frontier: a later commit can
+/// have a smaller ID. See [`EventReader`] for the ordering contract.
 ///
 /// A [`StreamVersion`](crate::StreamVersion), by contrast, places an event
 /// within its own stream.
@@ -215,7 +216,9 @@ pub enum DecodeFailureStrategy {
 /// [`apply`](Self::apply) for each in position order, saving the checkpoint
 /// after every event.
 ///
-/// Delivery is at least once. The checkpoint is saved separately from
+/// Delivery is at least once only if the reader satisfies [`EventReader`]'s
+/// ordering guarantees. The legacy PostgreSQL reader does not; use its
+/// transactional runner instead. The checkpoint is saved separately from
 /// whatever `apply` does, so an event can be applied again after a crash, and
 /// `apply` should leave the read model unchanged when it sees an event a
 /// second time.
@@ -779,8 +782,10 @@ impl EventFilter {
 ///    later must have a greater position than every event that a read could
 ///    already have returned. A runner resumes strictly after its checkpoint
 ///    and never sees an event that turns up below it. The PostgreSQL backend
-///    assigns positions before commit and breaks this rule when appends
-///    overlap ([#67](https://github.com/jwilger/eventcore/issues/67)).
+///    assigns positions before commit and breaks this rule with overlapping
+///    appends to disjoint streams or, with clock skew, even sequential writes
+///    to one stream. Its use with `run_projection`
+///    is deprecated ([#67](https://github.com/jwilger/eventcore/issues/67)).
 /// 3. **Append order within a store.** Events appended through one store
 ///    value are returned in the order they were appended, which keeps the
 ///    events of a stream in version order and the events of one command in
@@ -809,6 +814,11 @@ impl EventFilter {
 ///
 /// `&T` implements the trait whenever `T` does.
 pub trait EventReader {
+    /// A warning for `run_projection` to emit once when a run starts, if the
+    /// reader is deprecated for checkpointed projections. Wrappers should
+    /// forward their underlying reader's warning.
+    const PROJECTION_DEPRECATION: Option<&'static str> = None;
+
     /// The error a failed read returns.
     ///
     /// `run_projection` requires it to implement `Display`. The shipped
@@ -893,6 +903,8 @@ pub trait EventReader {
 /// wherever an [`EventReader`] is expected.
 // cargo-mutants: skip (trivial forwarding impl)
 impl<T: EventReader + Sync> EventReader for &T {
+    const PROJECTION_DEPRECATION: Option<&'static str> = T::PROJECTION_DEPRECATION;
+
     type Error = T::Error;
 
     async fn read_events<E: crate::Event>(

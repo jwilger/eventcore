@@ -90,7 +90,7 @@ The crate root of `eventcore` exports these items and no others.
 | `MetricsHook` | Trait | `eventcore` | |
 | `RetryContext` | Struct | `eventcore` | |
 | `COMMAND_STATE_SNAPSHOT_REFRESH_THRESHOLD` | Constant | `eventcore` | |
-| `run_projection` | Function | `eventcore` | |
+| `run_projection` | Function | `eventcore` | Deprecated on PostgreSQL only; [move to the transactional runner](../how-to/postgres-transactional-projections.md#move-from-run_projection) |
 | `ProjectionConfig` | Struct | `eventcore` | |
 | `ProjectionError` | Enum | `eventcore` | |
 | `require!` | Macro | `eventcore` | |

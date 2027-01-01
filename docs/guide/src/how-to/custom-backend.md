@@ -56,8 +56,9 @@ appended later must compare greater than every event a reader could already
 have been given. If your database lets a transaction obtain its position
 before it commits, a later position can become visible first, and a
 projector that has moved past it never sees the earlier one. The shipped
-PostgreSQL store has this defect ([#67]), so do not copy its scheme: assign
-positions in commit order.
+PostgreSQL UUID reader has this defect ([#67]). Its use with `run_projection`
+is deprecated. Forward `EventReader::PROJECTION_DEPRECATION` if you wrap it.
+For a new backend, assign positions in commit order.
 
 Each event is stored as JSON plus its type name. EventCore serializes the
 event before it calls you and hands you the text.

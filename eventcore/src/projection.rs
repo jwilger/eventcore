@@ -512,8 +512,12 @@ impl ProjectionConfig {
 /// projector's checkpoint.
 ///
 /// A projector builds a read model from events that commands have recorded.
-/// `run_projection` is the polling runner that works with every backend. It
-/// takes the projector by value and borrows a backend that can read events
+/// **Deprecated on PostgreSQL only.** This runner can permanently miss events
+/// there. Use `eventcore::postgres::projections::run_transactional_projection`
+/// and [replay into an empty read model](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres-transactional-projections.md#move-from-run_projection).
+/// A PostgreSQL UUID checkpoint cannot be converted safely.
+///
+/// This polling runner takes the projector by value and borrows a backend that can read events
 /// across streams ([`EventReader`]), store checkpoints ([`CheckpointStore`])
 /// and grant leadership
 /// ([`ProjectorCoordinator`](eventcore_types::ProjectorCoordinator)). The
@@ -577,17 +581,18 @@ impl ProjectionConfig {
 /// if the model is correct without that event. The runner warns and saves
 /// its position, so even an entire page of skips makes progress.
 ///
-/// The meaning of position order is set by the backend. On PostgreSQL, a
-/// transaction that commits late can leave its events behind the checkpoint,
-/// where this runner never reads them
-/// ([#67](https://github.com/jwilger/eventcore/issues/67)); the
-/// transactional runner in `eventcore::postgres::projections` reads in commit
-/// order and does not have that problem.
+/// PostgreSQL orders by writer-generated UUID, not commit order. Overlapping
+/// appends to disjoint streams can put a new event behind the checkpoint.
+/// With clock skew, even sequential appends to one stream can do this.
+/// This runner never reads the missed event
+/// ([#67](https://github.com/jwilger/eventcore/issues/67)). It warns once at
+/// startup with `PostgresEventStore`; it does not detect individual omissions.
 ///
 /// # Checkpoints and at-least-once delivery
 ///
 /// The checkpoint is saved after every event, as a separate operation from
-/// `apply`. The two are not atomic, so delivery is at least once: an event is
+/// `apply`. With a reader that meets the [`EventReader`] ordering contract
+/// (not the legacy PostgreSQL reader), delivery is at least once: an event is
 /// passed to `apply` until `apply` succeeds for it, and it can be applied
 /// again when the process stops between `apply` and the save. Write `apply`
 /// so that applying an event twice leaves the read model as it was after the
@@ -772,6 +777,10 @@ where
     B: EventReader + CheckpointStore + eventcore_types::ProjectorCoordinator,
     <B as EventReader>::Error: std::fmt::Display,
 {
+    if let Some(warning) = B::PROJECTION_DEPRECATION {
+        tracing::warn!(projector = projector.name(), "{warning}");
+    }
+
     // Acquire leadership for this projector
     let _guard = backend
         .try_acquire(projector.name())

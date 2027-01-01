@@ -179,6 +179,7 @@ async fn a_page_of_explicit_skips_does_not_hide_the_next_event() {
 }
 
 #[tokio::test]
+#[tracing_test::traced_test]
 async fn a_single_batch_drains_more_than_two_pages() {
     // Given more than two pages of valid events
     let store = history(false, 0, 2001).await;
@@ -191,6 +192,10 @@ async fn a_single_batch_drains_more_than_two_pages() {
 
     // Then no tail remains for a second run
     assert_eq!(accounts.applied.load(Ordering::SeqCst), 2001);
+    assert!(
+        !logs_contain("deprecated"),
+        "in-memory runs remain supported"
+    );
 }
 
 struct UnreliableSaves {

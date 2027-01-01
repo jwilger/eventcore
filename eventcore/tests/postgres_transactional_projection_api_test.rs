@@ -304,6 +304,7 @@ impl Projector for LegacyAccountProjector {
 // Break caught: hiding facade vocabulary or SQLx signature types forces consumers to depend on
 // eventcore-postgres/a guessed SQLx version; using one pool for both arguments hides topology bugs.
 #[tokio::test]
+#[tracing_test::traced_test]
 async fn facade_runs_transactional_projection_across_distinct_pools_and_schemas() {
     let source = IsolatedSchema::create("source")
         .await
@@ -357,6 +358,21 @@ async fn facade_runs_transactional_projection_across_distinct_pools_and_schemas(
                 describe_result(&source_cleanup),
                 describe_result(&destination_cleanup),
             );
+            // Only the legacy run warns, once per run rather than once per page.
+            logs_assert(|lines| {
+                let mut warnings = lines
+                    .iter()
+                    .filter(|line| line.contains("run_projection on PostgreSQL is deprecated"));
+                if let Some(line) = warnings.next()
+                    && line.contains("WARN")
+                    && line.contains("legacy-account-total")
+                    && line.contains("run_transactional_projection")
+                    && warnings.next().is_none()
+                {
+                    return Ok(());
+                }
+                Err("expected one actionable deprecation warning for the legacy projector".into())
+            });
         }
     }
 }

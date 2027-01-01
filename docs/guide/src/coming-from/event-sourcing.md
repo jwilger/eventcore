@@ -202,8 +202,8 @@ at a time. Leadership reaches as far as the backend's lock, which on SQLite
 covers only runners sharing one store value ([#68]). There are no partitions,
 no competing consumers, and no projections that commit with the append.
 
-> **Warning:** On PostgreSQL, `run_projection` uses a UUID position generated
-> before the writing transaction commits. With concurrent writers an event can
+> **Deprecated on PostgreSQL:** `run_projection` uses a UUID position generated
+> before commit. With overlapping appends or clock skew an event can
 > sort below an already saved checkpoint and never be delivered ([#67]). The
 > [transactional runner](../how-to/postgres-transactional-projections.md)
 > reads in commit order and commits read-model changes with progress.

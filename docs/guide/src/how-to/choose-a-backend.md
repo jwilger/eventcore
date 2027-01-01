@@ -37,7 +37,8 @@ of each lock.
 The row above it decides what you pass to
 [`run_projection`][run-projection], which takes one value that reads events,
 stores checkpoints and grants leadership. The in-memory, SQLite and
-PostgreSQL stores are such a value. For the file store you
+PostgreSQL stores are such a value, but `run_projection` is deprecated on
+PostgreSQL because its UUID checkpoint can miss events. For the file store you
 [combine three types](file-store.md#run-a-projection) in a struct of your
 own.
 

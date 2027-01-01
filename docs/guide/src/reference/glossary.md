@@ -23,7 +23,7 @@ event is passed to the projector's `apply` until `apply` succeeds for it,
 possibly several times, because the checkpoint is saved separately, after the
 event is applied. A decoding failure stops the run by default. An explicit
 skip lets the checkpoint advance without a successful apply. On PostgreSQL
-an event can be passed over
+`run_projection` is deprecated because an event can be passed over
 ([#67](https://github.com/jwilger/eventcore/issues/67)). See
 [Projections](../concepts/projections.md#checkpoints-and-the-delivery-guarantee).
 

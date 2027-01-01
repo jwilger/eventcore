@@ -205,6 +205,10 @@ projector on it takes a small wrapper, which its chapter shows.
 | PostgreSQL | A service that runs as several processes, or read models that must change in the same transaction as the projector's progress |
 | File store | A tool whose data lives in a git repository and synchronizes through `git push` and `git pull`                                |
 
+On PostgreSQL, use [transactional projections](docs/guide/src/how-to/postgres-transactional-projections.md).
+`run_projection` is deprecated on that backend: its UUID checkpoint can miss
+later commits when writes overlap or writers' clocks differ.
+
 [Choose a backend](docs/guide/src/how-to/choose-a-backend.md) compares them in
 detail, including the places where they behave differently. If none fits,
 [Write an event store backend](docs/guide/src/how-to/custom-backend.md) shows

@@ -178,12 +178,15 @@ form, which has a separate key space and cannot collide with them.
 
 ## Run projections
 
-[`run_projection`][run-projection] takes the store itself and behaves as
-[Projections](../concepts/projections.md) describes for every backend:
-delivery is at least once, and batch mode reads pages of up to 1,000 events
+Use [transactional projections](postgres-transactional-projections.md) on
+PostgreSQL. [`run_projection`][run-projection] is **deprecated on this backend**:
+it can miss events permanently, so even at-least-once delivery is not guaranteed.
+[Moving an existing projector](postgres-transactional-projections.md#move-from-run_projection)
+requires replay, not copying the checkpoint.
+
+For existing applications, the legacy call below still takes the store itself.
+It emits a `WARN` at startup. Batch mode reads pages of up to 1,000 events
 until it sees an empty page. With sustained writes that may never happen.
-For a batch with a fixed end point, use the
-[transactional runner](postgres-transactional-projections.md#run-in-batch-mode).
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_backends/postgres.rs:projection}}
@@ -224,7 +227,10 @@ a side effect ([#90]).
 generates before the transaction commits. With concurrent writers, a
 transaction that generates its identifiers early and commits late can land
 behind a checkpoint that has already moved past it, and the projector never
-sees its events. This is a known defect ([#67]);
+sees its events. Even sequential writes to one stream can do this when the
+second writer's clock runs behind the first writer's. A fresh UUID-ordered
+scan can then return version 2 before version 1. `read_stream` still reads
+by version. The startup warning is not a detector for missed events ([#67]);
 [Projections](../concepts/projections.md#ordering-and-the-postgresql-caveat)
 describes the window. This differs from a selected event that fails to
 decode: by default, that [stops the run](projections-in-production.md#when-the-event-cannot-be-decoded)
