@@ -173,7 +173,9 @@
 //!
 //! When `apply` fails, [`PostgresProjector::on_error`] chooses a
 //! [`ProjectionFailureDecision`]: retry, skip the event, stop the run, or fail
-//! it. Every way a run can fail is a variant of
+//! it. [`PostgresProjector::on_commit_error`] makes the same choice when
+//! PostgreSQL rejects the application commit. A lost acknowledgement stops
+//! the run without a retry. Every way a run can fail is a variant of
 //! [`TransactionalProjectionError`].
 //!
 //! To rebuild a read model, implement [`PostgresProjectionReset`] and call

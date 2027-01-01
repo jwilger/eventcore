@@ -332,6 +332,10 @@ the next event it applies.
 
 ## Shut down gracefully
 
+For the PostgreSQL **transactional** runner,
+[cancel its token and await the task](postgres-transactional-projections.md#run-continuously)
+so the current transaction and after-commit action can finish.
+
 `run_projection` takes no cancellation token and returns no handle. A
 continuous run ends when it fails or when its future is dropped, so stop one
 by dropping the future: race it against a shutdown signal with

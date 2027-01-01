@@ -3,7 +3,26 @@ use std::error::Error;
 use eventcore_types::{DeliveryPosition, DeliverySourceId, ProjectionSelectionId, ProjectorName};
 use thiserror::Error;
 
-use super::ProjectionConfigurationError;
+// An absent or malformed SQLSTATE is not proof of rollback. Neither are
+// success, connection exceptions (class 08) or completion unknown (40003).
+fn rejection_code(code: &str) -> bool {
+    code.len() == 5
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && !code.starts_with("00")
+        && !code.starts_with("08")
+        && code != "40003"
+}
+
+pub(super) fn commit_rejected(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(|db| db.try_downcast_ref::<sqlx_postgres::PgDatabaseError>())
+        .is_some_and(|db| {
+            db.severity() == sqlx_postgres::PgSeverity::Error && rejection_code(db.code())
+        })
+}
 
 /// A boxed error of any type, used as the `source` of the projection error
 /// variants.
@@ -20,7 +39,7 @@ pub type BoxedProjectionError = Box<dyn Error + Send + Sync>;
 /// Returned by [`run_transactional_projection`](crate::projections::run_transactional_projection)
 /// and by the methods of [`PostgresProjectionStore`](crate::projections::PostgresProjectionStore).
 /// Every variant ends the run; the runner retries nothing except an event
-/// whose [`on_error`](crate::projections::PostgresProjector::on_error) asks for it. Unless a
+/// whose `on_error` or `on_commit_error` asks for it. Unless a
 /// variant says otherwise, the transaction of the event in progress was rolled
 /// back, the stored progress still points before that event, and the next run
 /// starts there. The enum is `#[non_exhaustive]`.
@@ -84,19 +103,19 @@ pub enum TransactionalProjectionError {
         #[source]
         source: BoxedProjectionError,
     },
-    /// `on_error` answered [`Retry`](crate::projections::ProjectionFailureDecision::Retry)
+    /// A failure hook answered [`Retry`](crate::projections::ProjectionFailureDecision::Retry)
     /// when the [`ProjectionRetryPolicy`](crate::projections::ProjectionRetryPolicy) had no
     /// retries left.
     ///
     /// With the default policy of zero retries this happens on the first
     /// `Retry`, with `attempts` equal to 1.
-    #[error("transactional projection retries exhausted at position {position:?}")]
+    #[error("transactional projection retries exhausted at position {position:?} after {attempts} attempt(s){}", if *.attempts == 1 { " (max_retries = 0; configure with_retry_policy to enable retries)" } else { "" })]
     RetryExhausted {
         /// Failed position.
         position: DeliveryPosition,
         /// Total application invocations, including the initial attempt.
         attempts: u32,
-        /// Last application error.
+        /// Last application or commit error.
         #[source]
         source: BoxedProjectionError,
     },
@@ -134,20 +153,24 @@ pub enum TransactionalProjectionError {
         #[source]
         source: BoxedProjectionError,
     },
-    /// `COMMIT` returned an error for the event at `position`.
+    /// PostgreSQL rejected the event commit and `on_commit_error` returned
+    /// `Fatal`, or the commit recording a skip was itself rejected. Neither
+    /// the effect nor progress was committed. No after-commit action ran.
+    #[error("transactional projection commit rejected at position {position:?}")]
+    CommitRejected {
+        /// Failed position.
+        position: DeliveryPosition,
+        /// The database's response to `COMMIT`.
+        #[source]
+        source: sqlx::Error,
+    },
+    /// The connection failed or the server could not confirm the outcome of
+    /// `COMMIT`. Neither failure hook runs; no automatic retry is safe.
     ///
-    /// If the connection failed, the client cannot know whether the server
-    /// committed. The variant also carries a commit the server refused, such
-    /// as a deferred constraint or a serialization failure raised at commit,
-    /// after which nothing was stored; read `source` to tell the two apart.
-    /// [`on_error`](crate::projections::PostgresProjector::on_error) is not
-    /// consulted, so an error raised at commit is never retried within the run
-    /// ([#141](https://github.com/jwilger/eventcore/issues/141)).
-    ///
-    /// Nothing needs repair: the effect and the progress are either both stored
-    /// or both absent, and the next run continues from whichever is true. The
-    /// after-commit action for this event did not run and will not be run
-    /// later.
+    /// A fresh run checks durable progress. An application commits its effect
+    /// and progress together; a skip commits only progress. The runner discards
+    /// this attempt's after-commit action. If progress did not advance, a new
+    /// attempt may still apply the event and run its own action.
     #[error("transactional projection commit acknowledgement is indeterminate")]
     CommitIndeterminate {
         /// Position whose transaction may or may not have committed.
@@ -189,17 +212,6 @@ pub enum TransactionalProjectionError {
         persisted: ProjectionSelectionId,
         /// Selection identity configured for this invocation.
         configured: ProjectionSelectionId,
-    },
-    /// The configuration cannot be run safely.
-    ///
-    /// Reserved for a retry count that overflows during a run, which
-    /// [`ProjectionRetryPolicy::new`](crate::projections::ProjectionRetryPolicy::new) already
-    /// rules out, so no current code path returns it.
-    #[error("transactional projection configuration is invalid")]
-    Configuration {
-        /// Invalid configuration detail.
-        #[source]
-        source: ProjectionConfigurationError,
     },
     /// The event at `committed_position` was committed, and its
     /// [`AfterCommit`](crate::projections::AfterCommit) action then returned an error.
@@ -291,13 +303,18 @@ pub enum ProjectionResetError {
         #[source]
         source: BoxedProjectionError,
     },
-    /// `COMMIT` returned an error. If the connection failed, the client cannot
-    /// know whether the reset was committed; a commit the server refused is
-    /// reported the same way and changed nothing
-    /// ([#141](https://github.com/jwilger/eventcore/issues/141)).
+    /// PostgreSQL rejected `COMMIT`. Neither the read model nor progress was reset.
+    #[error("transactional projection reset commit rejected")]
+    CommitRejected {
+        /// The database's response to `COMMIT`.
+        #[source]
+        source: sqlx::Error,
+    },
+    /// The connection failed or PostgreSQL could not confirm the outcome of the reset.
     ///
     /// The read model and the progress are either both reset or both untouched.
-    /// Check the progress row: if it is gone, the reset took effect.
+    /// Inspect both before retrying. A missing progress row alone tells you
+    /// nothing if there was no row before the reset.
     #[error("transactional projection reset commit acknowledgement is indeterminate")]
     CommitIndeterminate {
         /// Underlying database error.
@@ -326,4 +343,21 @@ pub enum ProjectionResetAndReplayError {
     /// do not reset again unless you want to start over.
     #[error("transactional projection replay phase failed")]
     Replay(#[source] TransactionalProjectionError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rejection_code;
+
+    #[test]
+    fn a_missing_or_malformed_sqlstate_cannot_confirm_rollback() {
+        for code in [
+            "", "2350", "235050", "23_05", "xx000", "00000", "08007", "40003",
+        ] {
+            assert!(!rejection_code(code), "unexpected rejection: {code:?}");
+        }
+        for code in ["40001", "23505", "P0001", "XX000"] {
+            assert!(rejection_code(code), "missed rejection: {code:?}");
+        }
+    }
 }

@@ -400,9 +400,15 @@ has the full procedure, including how to tell that the rebuild has finished.
 `eventcore::postgres::projections` contains a second runner for read models
 kept in PostgreSQL. It opens a transaction on the read model's database,
 passes it to an asynchronous `apply`, writes the projector's new position into
-the same transaction, and commits. The effect of an event and the progress
-past it are stored together or not at all, so each event changes the read
-model exactly once.
+the same transaction, and commits. A retry can call `apply` again, but its
+writes and progress commit together exactly once. An explicit skip commits
+only progress.
+
+The distinction between a rejected commit and a lost reply matters here.
+If PostgreSQL rejects the transaction, the projector can
+[choose to retry or skip](../how-to/postgres-transactional-projections.md#decide-what-happens-when-an-event-fails)
+just as it can for a failed `apply`. If the outcome is unknown, the runner
+stops instead. A fresh run reads stored progress to find out where to resume.
 
 It also reads differently. Events are delivered in the order their
 transactions committed, through a sequence the backend maintains for the

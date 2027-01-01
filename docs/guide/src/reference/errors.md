@@ -243,8 +243,16 @@ by the runner ends the run. The enum is `#[non_exhaustive]`. Most `source` field
 [`BoxedProjectionError`](https://docs.rs/eventcore-postgres/3.1.0/eventcore_postgres/projections/type.BoxedProjectionError.html),
 an alias for `Box<dyn std::error::Error + Send + Sync + 'static>`.
 
-In continuous mode the transactional runner ignores cancellation until it has
-caught up ([#87]), so no variant reports a cancelled run before then.
+[Cancelling a continuous run](../how-to/postgres-transactional-projections.md#run-continuously)
+returns `Ok(ProjectionRunOutcome::Cancelled { processed, skipped })`, not an
+error. Both counts cover committed work only.
+
+> **Upgrading from 3.1.0 (breaking change):** Remove match arms for
+> `TransactionalProjectionError::Configuration`. The runner could never
+> return it. Keep handling [`ProjectionConfigurationError`](#projectionconfigurationerror)
+> when you build the configuration. Check for `CommitRejected` in both the
+> run and reset errors: 3.1.0 reported even definite rejections as
+> `CommitIndeterminate`.
 
 | Variant | Occurs when | Retried | What to do |
 | --- | --- | --- | --- |
@@ -253,15 +261,21 @@ caught up ([#87]), so no variant reports a cancelled run before then.
 | `Source { source }` | The event source could not provide a page or a high-water mark | No | Run again |
 | `Decode { position, source }` | `PostgresProjector::decode` returned an error for a selected event | No | Fix `decode` or the stored payload, then run again |
 | `Application { position, source }` | `apply` failed and `on_error` returned `Fatal`, which is the default | No | Fix the cause and run again. The event's transaction was rolled back |
-| `RetryExhausted { position, attempts, source }` | `on_error` asked for a retry after the `ProjectionRetryPolicy` was used up. `attempts` counts every call to `apply`, including the first | Already retried | Fix the cause and run again. The event's transaction was rolled back |
+| `RetryExhausted { position, attempts, source }` | `on_error` or `on_commit_error` requested `Retry` with no retries left. `attempts` includes the initial call to `apply` | Up to `max_retries` (default 0) | Check the cause and the [shared retry budget](configuration.md#projectionretrypolicy). With `attempts: 1`, the diagnostic explicitly reports zero configured retries |
 | `Progress { position, source }` | Progress could not be loaded or advanced for the position being processed | No | Run again |
 | `MigrationFailed { source }` | `PostgresProjectionStore::migrate` failed. In 3.1.0 this was `ProgressStore { source }` | No | Inspect the underlying error and [destination grants](../how-to/postgres-transactional-projections.md#the-two-sides). Apply pending migrations as the owner |
 | `ProgressStore { source }` | A progress operation outside an event transaction failed or `PostgresProjectionStore::new` could not connect | No | Check the connection, then run again |
-| `CommitIndeterminate { position, source }` | PostgreSQL did not acknowledge a commit, so the event's effect may or may not be stored | No | Check the read model and the stored progress before relying on either, then run again |
+| `CommitRejected { position, source }` | PostgreSQL rejected the event transaction and `on_commit_error` returned `Fatal`, or PostgreSQL rejected the progress-only commit for a skip | No | Inspect `source` and fix the cause. Progress still precedes the event |
+| `CommitIndeterminate { position, source }` | A transport failure, fatal session error or ambiguous response left the event or skip commit in doubt | No hook or retry | Start a fresh run to reload durable progress. Do not assume rollback or replay the event yourself |
 | `SourceIdentityMismatch { projector, persisted, configured }` | Stored progress belongs to a different delivery source | No | Correct the configured source, or reset the projection |
 | `SelectionIdentityMismatch { projector, persisted, configured }` | Stored progress belongs to a different projection selection | No | Correct the selection ID, or reset the projection |
-| `Configuration { source }` | The configuration cannot start a projection safely. No code path in 3.1.0 can return it: its one use guards an overflow that `ProjectionRetryPolicy::new` already prevents | No | None: no code path returns it |
 | `AfterCommitFailed { committed_position, source }` | The event committed and its after-commit action then failed | No | Handle the missed action yourself. The read model is current through `committed_position` |
+
+For a rejected application commit, `on_commit_error` can request a retry
+instead of returning `Fatal`. A rejected skip commit goes straight to the
+caller. Neither a rejected nor an indeterminate commit runs the after-commit
+action. See [failure decisions](../how-to/postgres-transactional-projections.md#decide-what-happens-when-an-event-fails)
+for the default `on_commit_error` behavior.
 
 ### `ProjectionResetError` and `ProjectionResetAndReplayError`
 
@@ -279,7 +293,8 @@ by `reset_and_replay_transactional_projection`. Both enums are
 | `ProjectionResetError` | `SelectionIdentityMismatch { .. }` | Stored progress belongs to a different selection | Correct the selection ID |
 | `ProjectionResetError` | `Callback { source }` | Your reset code failed. Its transaction was rolled back | Fix the reset code |
 | `ProjectionResetError` | `Progress { source }` | Progress validation or deletion failed before the commit | Run the reset again |
-| `ProjectionResetError` | `CommitIndeterminate { source }` | PostgreSQL did not acknowledge the reset's commit | Check the read model and progress |
+| `ProjectionResetError` | `CommitRejected { source }` | PostgreSQL rejected the reset's commit. The read model and progress are unchanged | Fix the cause before resetting again. No projector hook runs |
+| `ProjectionResetError` | `CommitIndeterminate { source }` | The reset may or may not have committed | Check the read model and progress before deciding whether to reset again |
 | `ProjectionResetAndReplayError` | `Reset(ProjectionResetError)` | The reset phase failed | Handle the inner `ProjectionResetError` |
 | `ProjectionResetAndReplayError` | `Replay(TransactionalProjectionError)` | The reset committed and the replay then failed | Handle the inner error, then run the projection to finish the replay |
 
@@ -390,5 +405,4 @@ covered in
 [#64]: https://github.com/jwilger/eventcore/issues/64
 [#75]: https://github.com/jwilger/eventcore/issues/75
 [#85]: https://github.com/jwilger/eventcore/issues/85
-[#87]: https://github.com/jwilger/eventcore/issues/87
 [#100]: https://github.com/jwilger/eventcore/issues/100

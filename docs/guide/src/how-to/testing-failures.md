@@ -265,6 +265,21 @@ Test leadership loss separately. Have `check_leadership` fail after a retry
 sleep. Expect `ProjectionError::LeadershipLost` with the original source
 and no further attempt, even with retries left.
 
+### Test a PostgreSQL commit rejection
+
+For a [transactional projection](postgres-transactional-projections.md#decide-what-happens-when-an-event-fails),
+test a failure that occurs **after** `apply` succeeds. Give the read-model
+table a `UNIQUE` constraint declared `DEFERRABLE INITIALLY DEFERRED` and
+project three events that insert keys 1, 1 and 2. PostgreSQL rejects the
+second event at `COMMIT`, not at `INSERT`.
+
+Have `on_commit_error` choose `Skip` for that constraint. Assert that the run
+reports two processed events and one skip, the table contains keys 1 and 2,
+and only the first and third events ran their after-commit actions. A second
+run should have nothing left to process. This tests a definite rejection;
+dropping the connection during `COMMIT` can leave the outcome unknown and
+must not trigger a skip.
+
 ## Test an automation's crash windows
 
 An [automation](automations.md) can be interrupted between observing work and

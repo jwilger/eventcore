@@ -209,10 +209,11 @@ validate return a `ProjectionConfigurationError` for an invalid value.
 | Retry sleeper | `with_retry_sleeper(impl ProjectionRetrySleeper)` | `TokioProjectionRetrySleeper` | Any implementation; replace it to control time in tests |
 | Poll sleeper | `with_poll_sleeper(impl ProjectionPollSleeper)` | `TokioProjectionPollSleeper` | Any implementation |
 
-`PostgresProjectionMode` is `#[non_exhaustive]`. In the transactional runner's
-continuous mode the cancellation token is checked between catch-up cycles and
-not in the middle of one
-([#87](https://github.com/jwilger/eventcore/issues/87)).
+`PostgresProjectionMode` is `#[non_exhaustive]`. In continuous mode the runner
+checks the token between envelopes and between pages. Cancellation interrupts
+poll and retry waits, not in-flight SQL or after-commit actions.
+[The cancelled outcome](../how-to/postgres-transactional-projections.md#run-continuously)
+counts only committed applications and skips.
 
 `ProjectionSelection::try_new(id, stream_filter, event_types)` takes a
 `ProjectionSelectionId`, a `ProjectionStreamFilter` (`All`, `Prefix(StreamPrefix)`
@@ -231,11 +232,16 @@ returns a `ProjectionConfigurationError` for invalid arguments.
 | `multiplier` | `f64` | 2.0 | Finite and 1.0 or more. Otherwise `InvalidRetryMultiplier` |
 | `maximum_delay` | `Duration` | 30 s | Any |
 
+`max_retries` counts retries **after** the first attempt. `on_error` (failed
+`apply`) and `on_commit_error` (definitive rejection of the event's `COMMIT`)
+share that limit for each event. Either hook must request `Retry` for a retry
+to happen. With the default of zero, the first such request returns
+`RetryExhausted { attempts: 1, .. }` without sleeping or trying again.
+
 The delay before retry *n* is `initial_delay` × `multiplier`<sup>*n* − 1</sup>,
-capped at `maximum_delay`. A retry happens only when the projector's
-`on_error` asks for one; the default `on_error` returns `Fatal`.
-[Project transactionally in PostgreSQL](../how-to/postgres-transactional-projections.md)
-covers the runner.
+capped at `maximum_delay`. Switching hooks does not restart the delay sequence.
+An unknown commit outcome never triggers a retry. See
+[how to choose a failure decision](../how-to/postgres-transactional-projections.md#decide-what-happens-when-an-event-fails).
 
 ## SQLite
 

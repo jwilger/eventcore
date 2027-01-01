@@ -1790,6 +1790,74 @@ async fn rejected_runs_and_resets_finish_leader_cleanup_before_returning() {
     .await;
 }
 
+#[tokio::test]
+async fn pre_cancelled_replay_preserves_the_model_and_progress() {
+    assert_reset_fixture(|fixture| {
+        Box::pin(async move {
+            // Given an existing model and a shutdown request
+            let _ = fixture.append_reset_values(&[7, 11]).await?;
+            let _ = fixture.run_reset_fixture_batch().await?;
+            let before = fixture.reset_state().await?;
+            let token = tokio_util::sync::CancellationToken::new();
+            token.cancel();
+
+            // When a continuous reset and replay is requested
+            let mut reset = fixture.resetter(ProjectionResetBehavior::Succeed);
+            let outcome = reset_and_replay_transactional_projection(
+                fixture.projector(None),
+                &mut reset,
+                &fixture.source,
+                &fixture.store,
+                fixture.config().continuous(token),
+            )
+            .await?;
+
+            // Then no destructive reset or replay occurred
+            assert_eq!(
+                outcome,
+                ProjectionRunOutcome::Cancelled {
+                    processed: 0,
+                    skipped: 0
+                }
+            );
+            assert_eq!(fixture.reset_state().await?, before);
+            Ok(())
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rejected_reset_commit_preserves_the_model_and_progress() {
+    assert_reset_fixture(|fixture| {
+        Box::pin(async move {
+            // Given a deferred constraint that prevents deleting progress
+            let _ = fixture.append_reset_values(&[7, 11]).await?;
+            let _ = fixture.run_reset_fixture_batch().await?;
+            let before = fixture.reset_state().await?;
+            let _ = sqlx::raw_sql(
+                "CREATE TABLE dependent (name TEXT REFERENCES eventcore_projection_progress(projector_name)
+                 DEFERRABLE INITIALLY DEFERRED);
+                 INSERT INTO dependent SELECT projector_name FROM eventcore_projection_progress;",
+            ).execute(&fixture.database.pool).await?;
+
+            // When the reset succeeds but PostgreSQL rejects COMMIT
+            let mut reset = fixture.resetter(ProjectionResetBehavior::Succeed);
+            let error = reset_transactional_projection(
+                &mut reset, &fixture.projector_name, &fixture.source_id, fixture.selection.id(), &fixture.store,
+            ).await.unwrap_err();
+
+            // Then the rollback is definite, not an unknown outcome
+            let ProjectionResetError::CommitRejected { source } = error else {
+                panic!("expected a rejected reset, got {error:?}");
+            };
+            assert_eq!(source.as_database_error().unwrap().code().as_deref(), Some("23503"));
+            assert_eq!(fixture.reset_state().await?, before);
+            Ok(())
+        })
+    }).await;
+}
+
 // Break caught: mapping a lost reset COMMIT acknowledgement to rollback, success, or a generic
 // leadership error would let recovery code misclassify an atomically committed reset.
 #[tokio::test]

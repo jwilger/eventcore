@@ -290,7 +290,7 @@ async fn project_the_catalog(database_url: String) -> Result<(), Box<dyn Error>>
     let announced = tokio::time::timeout(Duration::from_secs(10), announcements.recv()).await?;
     assert_eq!(announced, Some(copy_stream("8")));
 
-    // Then: cancelling the token ends the run between polls
+    // Then: shutdown keeps the committed effect without requiring another poll
     // ANCHOR: shutdown
     shutdown.cancel();
     let outcome = runner.await??;

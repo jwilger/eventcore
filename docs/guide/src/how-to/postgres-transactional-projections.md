@@ -11,9 +11,10 @@ working [PostgreSQL event store](postgres.md) and an understanding of
 
 The runner in `eventcore::postgres::projections` hands your projector a
 transaction on the database that holds the read model, writes the
-projector's new position into the same transaction, and commits. Each event
-therefore changes the read model exactly once, where `run_projection` can
-repeat an event and, on PostgreSQL,
+projector's new position into the same transaction, and commits. The effect
+of each successfully projected event therefore commits exactly once, even if
+`apply` runs more than once. In contrast, `run_projection` can repeat an
+event and, on PostgreSQL,
 [miss one](postgres.md#what-run_projection-can-miss-here). Events arrive in
 the order their transactions committed; the events of one command arrive by
 stream ID and then stream version, which need not be the order `handle`
@@ -71,6 +72,12 @@ eventcore-types = "3.1"
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio-rustls", "postgres"] }
 tokio-util = "0.7"
 ```
+
+The `3.1` requirement admits 3.1.0, which treats every `COMMIT` error as
+indeterminate and checks for cancellation only between polls. This chapter
+describes development after 3.1.0. See the
+[upgrade notes](../reference/errors.md#transactionalprojectionerror) if you
+match on projection errors.
 
 Keep `sqlx` on the 0.8 line EventCore uses. The transaction your projector
 receives is EventCore's `sqlx::Transaction`, and a different major version of
@@ -209,9 +216,10 @@ the old row behind.
 `apply` runs your SQL against `tx`. Do not commit or roll back the
 transaction yourself, and do not write to the read model through another
 connection. The `INSERT` in the example needs no `ON CONFLICT` clause,
-because the runner never applies the same event twice. A rollback does not
-undo changes `apply` made to the projector's in-memory state, so keep
-decisions in the database or restore in-memory state in `on_error`.
+because a retry starts after the failed attempt's writes have rolled back.
+A rollback does not undo changes `apply` made to the projector's in-memory
+state. Keep decisions in the database, or restore that state before retrying
+or skipping in either [failure hook](#decide-what-happens-when-an-event-fails).
 
 The `Event` type is decoded from the stored JSON payload. Override `decode`
 if you need the envelope's event type name, stream ID or metadata to choose
@@ -299,38 +307,61 @@ To stop, cancel the token and wait for the task.
 {{#include ../../../../eventcore-examples/tests/guide_backends/postgres_projections.rs:shutdown}}
 ```
 
-The runner looks at the token only while it sleeps between polls, a known
-defect ([#87]): a projector that is far behind keeps working through its
-backlog after you cancel. If your shutdown deadline is short, abort the task
-after a grace period. The transaction in flight rolls back and the next run
-resumes from the last committed position.
+The runner checks the token between events, even within a page, and between
+pages. Cancellation also wakes it while it waits to poll or retry. You need
+not wait for the backlog to drain or the retry delay to expire. Allow time
+for SQL, the current transaction and its after-commit action to finish:
+cancellation interrupts none of them.
+
+`ProjectionRunOutcome::Cancelled { processed, skipped }` counts only committed
+applications and skips. If you cancel during a retry delay, the failed attempt
+counts as neither. The next run resumes from stored progress and tries that
+event again.
 
 ## Decide what happens when an event fails
 
 When `apply` returns an error, the runner asks `on_error` what to do and
-rolls the transaction back. The default answer is `Fatal`.
+rolls the transaction back. The default answer is `Fatal`. The catalog
+projector asks to retry two transient PostgreSQL errors:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_backends/postgres_projections.rs:on_error}}
 ```
 
+A statement can succeed and PostgreSQL can still reject `COMMIT`, for
+example when it checks a deferred unique constraint. If PostgreSQL confirms
+that the transaction did not commit, the runner calls `on_commit_error`.
+Like `on_error`, it returns a `ProjectionFailureDecision`, but its argument
+is always `ProjectionFailureContext<'_, sqlx::Error>`.
+
+When `Self::Error` is `sqlx::Error`, the default `on_commit_error` forwards
+the failure to `on_error`. So the catalog projector asks to retry a
+serialization failure (`40001`) whether it occurs in `apply` or at `COMMIT`.
+For any other error type, even one that wraps `sqlx::Error`, the default is
+`Fatal`. Override `on_commit_error` to choose a different policy.
+
 | Decision | What the runner does | When it fits |
 | --- | --- | --- |
 | `Retry` | Waits according to the retry policy and applies the event again in a new transaction. When the policy's retries are used up, ends the run with `RetryExhausted`. | Failures that pass by themselves: serialization failures, deadlocks. |
-| `Skip` | Commits progress past the event without any effect. Counted in `skipped`. | An event you have inspected and decided the read model can do without. |
+| `Skip` | Commits only progress in a new transaction, then counts the event in `skipped`. | An event you have inspected and decided the read model can do without. |
 | `Stop` | Ends the run with `Ok(ProjectionRunOutcome::Stopped { .. })`. Progress stays before the event. | An orderly pause, for example to let an operator look. |
-| `Fatal` | Ends the run with `TransactionalProjectionError::Application`. Progress stays before the event. | Everything you did not anticipate. |
+| `Fatal` | Ends the run with `Application` for a failed `apply` or `CommitRejected` for a rejected commit. Progress stays before the event. | Everything you did not anticipate. |
 
-The failure context gives you the error, the delivery position and the
-one-based attempt number.
+Both hooks receive the error, delivery position and one-based attempt number.
+They share one retry budget per event. With one retry, if `apply` fails on
+attempt 1 and PostgreSQL rejects `COMMIT` on attempt 2, a second `Retry`
+ends the run with `RetryExhausted { attempts: 2, .. }`.
 
-> **Warning:** The default retry policy allows zero retries, so with the
-> default configuration the first `Retry` ends the run with `RetryExhausted`
-> after one attempt. Set a policy with `with_retry_policy`, as the continuous
-> example does: three retries, starting at 100 milliseconds, doubling, capped
-> at five seconds.
+> **Warning:** The default policy allows **zero retries**. The first `Retry`
+> ends the run with `RetryExhausted` after one attempt. The diagnostic says
+> that zero retries were configured. To enable retries, use `with_retry_policy`
+> as in the [continuous example](#run-continuously): three retries, starting
+> at 100 milliseconds, doubling, capped at five seconds.
 
-`Skip` is permanent short of a reset. After `Stop` or `Fatal`, the next run
+If PostgreSQL rejects the commit of the skip itself, the runner returns
+`TransactionalProjectionError::CommitRejected { position, source }` directly.
+It does not ask either hook again or advance progress. A **committed** skip
+is permanent short of a reset. After `Stop` or `Fatal`, the next run
 begins at the same event, so a failure that is not transient blocks the
 projection until you change the projector or the data. Alert on the returned
 error instead of restarting in a tight loop;
@@ -342,8 +373,10 @@ covers supervision.
 Invalidating a cache, waking a websocket or publishing to a queue inside
 `apply` risks announcing a change that then rolls back. `apply` therefore
 returns a value implementing [`AfterCommit`][after-commit], which the runner
-executes once the database has acknowledged the commit. A projector with
-nothing to do afterwards sets `type AfterCommit = NoopAfterCommit`.
+executes once the database has acknowledged the commit. The runner discards
+the action if the commit is rejected or its outcome is unknown. A skip never
+runs it. A projector with nothing to do afterwards sets
+`type AfterCommit = NoopAfterCommit`.
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_backends/postgres_projections.rs:after_commit}}
@@ -432,6 +465,11 @@ as the live projector. Stop the live projector first: while another runner holds
 name, the call fails with
 `ProjectionResetAndReplayError::Reset(ProjectionResetError::Busy)`.
 
+If the runner sees cancellation before starting the reset, it leaves the
+model and progress untouched. Once the reset starts, it can commit even if
+you cancel. A `Cancelled` result can then leave an empty or partly rebuilt
+model. Resume with `run_transactional_projection` rather than resetting again.
+
 During a replay readers see the read model fill up. To avoid that, project
 into new tables under a new projector name while the old ones keep serving,
 and switch readers when the new projection has caught up. After-commit
@@ -469,18 +507,23 @@ functions with `ProjectionResetError`, and reset-and-replay wraps either in
 [error reference](../reference/errors.md#transactionalprojectionerror) lists
 every variant.
 
-`CommitIndeterminate` means `COMMIT` returned an error. If the connection
-dropped, the client cannot know whether the server committed. A commit the
-server refused, such as a serialization failure raised at commit, arrives as
-the same variant without `on_error` being consulted
-([#141](https://github.com/jwilger/eventcore/issues/141)). Nothing needs repair: the
-effect and the progress are either both there or both absent, and the next
-run continues from whichever is true. The after-commit action for that event
-does not run.
+`CommitRejected` means PostgreSQL refused the transaction. For an event,
+inspect `position` and `source` before restarting: the event is still pending.
+For a reset, `ProjectionResetError::CommitRejected { source }` means neither
+the reset nor the progress deletion took effect. Fix the cause before trying
+the reset again. Reset failures never go to the projector's hooks.
 
-Invalid settings never reach a run: the `with_*` methods of the
-configuration and `ProjectionRetryPolicy::new` return
-`ProjectionConfigurationError`, which is why the examples apply `?` to them.
+`CommitIndeterminate` means the runner cannot tell whether PostgreSQL
+committed. A transport failure, a fatal session error or an ambiguous server
+response at `COMMIT` ends the run without calling either hook or replaying
+the event. Start a fresh run: it reads durable progress to decide whether the
+event is still pending. For an indeterminate reset, inspect the read model and
+progress before deciding whether to reset again. A missing progress row is
+not evidence of a successful reset if the row was already absent.
+
+Invalid settings never reach a run. The configuration methods that validate
+settings and `ProjectionRetryPolicy::new` return `ProjectionConfigurationError`,
+which is why the examples apply `?` to them.
 
 [source]: https://docs.rs/eventcore-postgres/latest/eventcore_postgres/projections/struct.PostgresProjectionSource.html
 [store]: https://docs.rs/eventcore-postgres/latest/eventcore_postgres/projections/struct.PostgresProjectionStore.html
@@ -494,4 +537,3 @@ configuration and `ProjectionRetryPolicy::new` return
 [error]: https://docs.rs/eventcore-postgres/latest/eventcore_postgres/projections/enum.TransactionalProjectionError.html
 [#64]: https://github.com/jwilger/eventcore/issues/64
 [#85]: https://github.com/jwilger/eventcore/issues/85
-[#87]: https://github.com/jwilger/eventcore/issues/87

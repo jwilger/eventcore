@@ -16,18 +16,20 @@ enum EnvelopeResult {
     Skipped,
     Suppressed,
     Stopped,
+    Cancelled,
 }
 
 enum DrainCycleOutcome {
     CaughtUp(Option<DeliveryPosition>),
     Stopped(DeliveryPosition),
+    Cancelled,
 }
 
 /// How a transactional projection run ended when it did not fail.
 ///
 /// In every variant `processed` counts events whose effect was committed
 /// during this run and `skipped` counts events passed over because
-/// [`on_error`](crate::projections::PostgresProjector::on_error) answered
+/// `on_error` or `on_commit_error` answered
 /// [`Skip`](crate::projections::ProjectionFailureDecision::Skip). The enum is
 /// `#[non_exhaustive]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,7 +42,7 @@ pub enum ProjectionRunOutcome {
     CaughtUp {
         /// Events whose effect was committed.
         processed: u64,
-        /// Events skipped by an `on_error` decision.
+        /// Events skipped by a failure hook.
         skipped: u64,
         /// The captured high-water mark of the whole source, or `None` when
         /// the source held no events.
@@ -49,7 +51,7 @@ pub enum ProjectionRunOutcome {
         /// moves only when a selected event is committed or skipped.
         through: Option<DeliveryPosition>,
     },
-    /// `on_error` answered [`Stop`](crate::projections::ProjectionFailureDecision::Stop), in
+    /// A failure hook answered [`Stop`](crate::projections::ProjectionFailureDecision::Stop), in
     /// either mode.
     ///
     /// Progress stays before the event at `position`, and the next run begins
@@ -62,8 +64,8 @@ pub enum ProjectionRunOutcome {
         /// Events skipped before the stop.
         skipped: u64,
     },
-    /// A continuous run saw its cancellation token cancelled while it was
-    /// waiting between catch-up cycles.
+    /// A continuous run stopped at a cancellation boundary. Counts include
+    /// work committed while shutdown was pending.
     Cancelled {
         /// Events whose effect was committed before cancellation.
         processed: u64,
@@ -90,9 +92,10 @@ pub enum ProjectionRunOutcome {
 ///    event's position as the new progress, commits, and then executes the
 ///    returned [`AfterCommit`] action. A failed `apply` is rolled back and
 ///    handled as [`on_error`](crate::projections::PostgresProjector::on_error) decides.
+///    If PostgreSQL rejects the commit, [`on_commit_error`](crate::projections::PostgresProjector::on_commit_error)
+///    decides instead. An unknown commit outcome stops the run without retry.
 /// 5. In batch mode, the default, it releases the lock and returns
-///    [`ProjectionRunOutcome::CaughtUp`]. Unlike `eventcore::run_projection`,
-///    a batch run drains the whole backlog. In continuous mode it waits for
+///    [`ProjectionRunOutcome::CaughtUp`]. In continuous mode it waits for
 ///    the poll interval, captures a new mark and repeats from step 3 until the
 ///    token is cancelled.
 ///
@@ -108,11 +111,10 @@ pub enum ProjectionRunOutcome {
 /// for each running projector. Progress is committed once per event, never per
 /// page.
 ///
-/// In continuous mode the cancellation token is checked only during the wait
-/// of step 5, so a run with a backlog finishes it before it returns
-/// ([#87](https://github.com/jwilger/eventcore/issues/87)). Dropping or aborting the future is safe at any point: the
-/// transaction in flight rolls back and the next run resumes from the last
-/// committed position.
+/// In continuous mode the runner checks for cancellation between events and
+/// pages and while waiting to poll or retry. It finishes in-flight SQL and
+/// after-commit actions. Prefer this to aborting the future: aborting during
+/// commit can leave the outcome unknown and miss the after-commit action.
 ///
 /// Do not run one projector name under both this function and
 /// `eventcore::run_projection`. The two runners exclude each other when
@@ -246,6 +248,9 @@ async fn run_cycles<P: PostgresProjector, S: ProjectionSource>(
         .await?;
         let through = match cycle {
             DrainCycleOutcome::CaughtUp(through) => through,
+            DrainCycleOutcome::Cancelled => {
+                return Ok(ProjectionRunOutcome::Cancelled { processed, skipped });
+            }
             DrainCycleOutcome::Stopped(position) => {
                 return Ok(ProjectionRunOutcome::Stopped {
                     position,
@@ -295,12 +300,18 @@ where
     P: PostgresProjector,
     S: ProjectionSource,
 {
+    if config.is_cancelled() {
+        return Ok(DrainCycleOutcome::Cancelled);
+    }
     let through = source.high_watermark().await.map_err(source_error)?;
     let Some(through) = through else {
         return Ok(DrainCycleOutcome::CaughtUp(None));
     };
 
     loop {
+        if config.is_cancelled() {
+            return Ok(DrainCycleOutcome::Cancelled);
+        }
         let envelopes = source
             .read_envelopes(
                 config.selection(),
@@ -315,8 +326,10 @@ where
         }
 
         for envelope in envelopes {
+            if config.is_cancelled() {
+                return Ok(DrainCycleOutcome::Cancelled);
+            }
             let position = envelope.position();
-            *after = Some(position);
             match process_envelope(projector, leader, projector_name, source, config, envelope)
                 .await?
             {
@@ -324,7 +337,9 @@ where
                 EnvelopeResult::Skipped => *skipped += 1,
                 EnvelopeResult::Suppressed => {}
                 EnvelopeResult::Stopped => return Ok(DrainCycleOutcome::Stopped(position)),
+                EnvelopeResult::Cancelled => return Ok(DrainCycleOutcome::Cancelled),
             }
+            *after = Some(position);
         }
     }
 }
@@ -398,101 +413,101 @@ where
             return Err(rollback_preserving_error(transaction, error).await);
         }
     };
-    let mut attempt = 1_u32;
+    let mut attempt = NonZeroU32::MIN;
 
     loop {
-        match projector.apply(&event, position, &mut transaction).await {
+        let number = AttemptNumber::new(attempt);
+        let (decision, error): (_, super::BoxedProjectionError) = match projector
+            .apply(&event, position, &mut transaction)
+            .await
+        {
             Ok(after_commit) => {
-                if let Err(error) = ProjectionLeader::advance_progress(
-                    &mut transaction,
-                    projector_name,
-                    source.source_id(),
-                    config.selection().id(),
-                    position,
-                )
-                .await
-                .map_err(|error| progress_at_position(position, error))
-                {
-                    return Err(rollback_preserving_error(transaction, error).await);
-                }
-                transaction.commit().await.map_err(|source| {
-                    TransactionalProjectionError::CommitIndeterminate {
-                        position,
-                        source: Box::new(source),
-                    }
-                })?;
-                after_commit.execute().await.map_err(|source| {
-                    TransactionalProjectionError::AfterCommitFailed {
-                        committed_position: position,
-                        source: Box::new(source),
-                    }
-                })?;
-                return Ok(EnvelopeResult::Processed);
-            }
-            Err(error) => {
-                let decision = projector.on_error(ProjectionFailureContext::new(
-                    position,
-                    &error,
-                    AttemptNumber::new(
-                        NonZeroU32::new(attempt).expect("application attempt starts at one"),
-                    ),
-                ));
-                transaction.rollback().await.map_err(leadership_lost)?;
-
-                match decision {
-                    ProjectionFailureDecision::Retry => {
-                        if attempt > config.retry_policy().max_retries() {
-                            return Err(TransactionalProjectionError::RetryExhausted {
-                                position,
-                                attempts: attempt,
-                                source: Box::new(error),
-                            });
-                        }
-                        let delay = retry_delay(config, attempt);
-                        config.retry_sleeper().sleep(delay).await;
-                        attempt = attempt.checked_add(1).ok_or_else(|| {
-                            TransactionalProjectionError::Configuration {
-                                source: super::ProjectionConfigurationError::TooManyRetries,
+                match commit_progress(transaction, projector_name, source, config, position).await {
+                    Ok(()) => {
+                        after_commit.execute().await.map_err(|source| {
+                            TransactionalProjectionError::AfterCommitFailed {
+                                committed_position: position,
+                                source: Box::new(source),
                             }
                         })?;
-                        transaction = leader
-                            .begin()
-                            .await
-                            .map_err(|error| progress_at_position(position, error))?;
-                        let pending = match position_is_pending(
-                            &mut transaction,
-                            projector_name,
-                            source,
-                            config,
-                            position,
-                        )
-                        .await
-                        {
-                            Ok(pending) => pending,
-                            Err(error) => {
-                                return Err(rollback_preserving_error(transaction, error).await);
-                            }
-                        };
-                        if !pending {
-                            transaction.rollback().await.map_err(leadership_lost)?;
-                            return Ok(EnvelopeResult::Suppressed);
+                        return Ok(EnvelopeResult::Processed);
+                    }
+                    Err(TransactionalProjectionError::CommitRejected { source: error, .. }) => {
+                        drop(after_commit);
+                        let decision = projector.on_commit_error(ProjectionFailureContext::new(
+                            position, &error, number,
+                        ));
+                        if decision == ProjectionFailureDecision::Fatal {
+                            return Err(TransactionalProjectionError::CommitRejected {
+                                position,
+                                source: error,
+                            });
                         }
+                        (decision, Box::new(error))
                     }
-                    ProjectionFailureDecision::Skip => {
-                        return skip_position(leader, projector_name, source, config, position)
-                            .await;
-                    }
-                    ProjectionFailureDecision::Stop => return Ok(EnvelopeResult::Stopped),
-                    ProjectionFailureDecision::Fatal => {
-                        return Err(TransactionalProjectionError::Application {
-                            position,
-                            source: Box::new(error),
-                        });
-                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => {
+                let decision =
+                    projector.on_error(ProjectionFailureContext::new(position, &error, number));
+                transaction.rollback().await.map_err(leadership_lost)?;
+                (decision, Box::new(error))
+            }
+        };
+        match decision {
+            ProjectionFailureDecision::Skip => {
+                return skip_position(leader, projector_name, source, config, position).await;
+            }
+            ProjectionFailureDecision::Stop => return Ok(EnvelopeResult::Stopped),
+            ProjectionFailureDecision::Fatal => {
+                return Err(TransactionalProjectionError::Application {
+                    position,
+                    source: error,
+                });
+            }
+            ProjectionFailureDecision::Retry => {
+                if attempt.get() > config.retry_policy().max_retries() {
+                    return Err(TransactionalProjectionError::RetryExhausted {
+                        position,
+                        attempts: attempt.get(),
+                        source: error,
+                    });
                 }
             }
         }
+        if !wait_for_retry(config, attempt.get()).await {
+            return Ok(EnvelopeResult::Cancelled);
+        }
+        // The validated retry limit is strictly below u32::MAX.
+        attempt = attempt.saturating_add(1);
+        transaction = leader
+            .begin()
+            .await
+            .map_err(|error| progress_at_position(position, error))?;
+        match position_is_pending(&mut transaction, projector_name, source, config, position).await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                transaction.rollback().await.map_err(leadership_lost)?;
+                return Ok(EnvelopeResult::Suppressed);
+            }
+            Err(error) => return Err(rollback_preserving_error(transaction, error).await),
+        }
     }
+}
+
+async fn wait_for_retry(config: &PostgresProjectionConfig, attempt: u32) -> bool {
+    let sleep = config.retry_sleeper().sleep(retry_delay(config, attempt));
+    match config.mode() {
+        PostgresProjectionMode::Batch => sleep.await,
+        PostgresProjectionMode::Continuous(token) => tokio::select! {
+            biased;
+            () = token.cancelled() => return false,
+            () = sleep => {}
+        },
+    }
+    !config.is_cancelled()
 }
 
 async fn skip_position<S>(
@@ -519,6 +534,17 @@ where
         transaction.rollback().await.map_err(leadership_lost)?;
         return Ok(EnvelopeResult::Suppressed);
     }
+    commit_progress(transaction, projector_name, source, config, position).await?;
+    Ok(EnvelopeResult::Skipped)
+}
+
+async fn commit_progress(
+    mut transaction: Transaction<'_, Postgres>,
+    projector_name: &eventcore_types::ProjectorName,
+    source: &impl ProjectionSource,
+    config: &PostgresProjectionConfig,
+    position: DeliveryPosition,
+) -> Result<(), TransactionalProjectionError> {
     if let Err(error) = ProjectionLeader::advance_progress(
         &mut transaction,
         projector_name,
@@ -532,12 +558,15 @@ where
         return Err(rollback_preserving_error(transaction, error).await);
     }
     transaction.commit().await.map_err(|source| {
-        TransactionalProjectionError::CommitIndeterminate {
-            position,
-            source: Box::new(source),
+        if super::error::commit_rejected(&source) {
+            TransactionalProjectionError::CommitRejected { position, source }
+        } else {
+            TransactionalProjectionError::CommitIndeterminate {
+                position,
+                source: Box::new(source),
+            }
         }
-    })?;
-    Ok(EnvelopeResult::Skipped)
+    })
 }
 
 async fn rollback_preserving_error(
