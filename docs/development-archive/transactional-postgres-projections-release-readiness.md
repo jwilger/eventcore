@@ -201,8 +201,8 @@ must perform the repository's normal lockstep versioning only after separate aut
   uninterrupted generation handoff.
 
 The operational source of truth is the [PostgreSQL adapter README](../../eventcore-postgres/README.md),
-with architectural context in the [manual architecture chapter](../manual/01-introduction/04-architecture.md)
-and usage in the [projection chapter](../manual/02-getting-started/04-projections.md).
+with architectural context in the [manual architecture chapter](../guide/src/concepts/projections.md)
+and usage in the [projection chapter](../guide/src/how-to/postgres-transactional-projections.md).
 
 ## Local verification evidence
 
@@ -292,8 +292,8 @@ authorization.
   ADR-0050 is `086aa077da612d033d23e061391f302b76839c2c`; ADR-0051 is
   `30b8e54a250e0c3983d08b6968a76d09eb59ebbd`.
 - Current narrative and usage documentation is in the
-  [architecture manual](../manual/01-introduction/04-architecture.md),
-  [projection manual](../manual/02-getting-started/04-projections.md), and
+  [architecture manual](../guide/src/concepts/projections.md),
+  [projection manual](../guide/src/how-to/postgres-transactional-projections.md), and
   [PostgreSQL README](../../eventcore-postgres/README.md).
 - Public release notes are staged under Unreleased in the
   [`eventcore` changelog](../../eventcore/CHANGELOG.md),

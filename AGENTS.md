@@ -8,7 +8,7 @@
 - **Lint:** `cargo clippy --all-targets --all-features -- -D warnings`
 - **Format:** `cargo fmt --all`
 - **Mutation testing:** `cargo mutants` (zero surviving mutants required)
-- **Architecture docs:** `docs/manual/01-introduction/04-architecture.md`
+- **Architecture docs:** the EventCore Guide in `docs/guide/src/` (overview: `introduction.md`; semantics: `concepts/`; crate layout: `reference/crates.md`)
 - **ADRs:** `docs/adr/`
 
 ## Workflow Authority

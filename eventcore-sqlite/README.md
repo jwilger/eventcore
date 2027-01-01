@@ -1,80 +1,146 @@
 # eventcore-sqlite
 
-SQLite backend for the [EventCore](https://github.com/jwilger/eventcore)
-event-sourcing library, built on `rusqlite`.
+`eventcore-sqlite` is the SQLite backend for
+[EventCore](https://github.com/jwilger/eventcore), a Rust event-sourcing
+library. It keeps events, projector checkpoints and command-state snapshots
+in one database file, through one connection, and can encrypt the file at
+rest with SQLCipher.
+
+Choose this backend for a desktop or command-line application, an embedded
+device, or a service that runs as a single process. There is no server to
+operate. Every operation takes the same connection in turn, so commands on
+unrelated streams still commit one at a time.
+[Choose a backend](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/choose-a-backend.md)
+compares it with the other stores.
+
+## Depending on it
+
+Most applications do not name this crate. They enable the `sqlite` feature of
+`eventcore`, which re-exports the whole crate as `eventcore::sqlite`:
+
+```toml
+[dependencies]
+eventcore = { version = "3.1", features = ["sqlite"] }
+```
+
+Add `eventcore-sqlite` as a direct dependency in two cases: to turn on
+encryption, which `eventcore` has no feature for, and to link a SQLite
+library other than the bundled one.
+
+## Usage
+
+Open a database file, create EventCore's tables, and pass the store to
+`execute`:
+
+```rust
+use eventcore::sqlite::{SqliteConfig, SqliteEventStore};
+use eventcore::{RetryPolicy, execute};
+
+let store = SqliteEventStore::new(SqliteConfig {
+    path: "library.db".into(),
+    encryption_key: None,
+})?;
+store.migrate().await?;
+
+execute(&store, command, RetryPolicy::new()).await?;
+```
+
+`new` creates the file if it does not exist and switches it to write-ahead
+logging. `SqliteEventStore::in_memory()` opens a database that lives only as
+long as the store, which suits tests. The same store value serves
+`eventcore::run_projection`: it reads events, keeps checkpoints, and grants
+projector leadership within the process.
 
 ## Cargo features
 
-| Feature      | Default | What it does                                                                                                      |
-| ------------ | ------- | ----------------------------------------------------------------------------------------------------------------- |
-| `bundled`    | yes     | Vendors a vanilla SQLite C library through `rusqlite/bundled`. No system `libsqlite3` required.                   |
-| `encryption` | no      | Enables SQLCipher with vendored OpenSSL via `rusqlite/bundled-sqlcipher-vendored-openssl` for at-rest encryption. |
+| Feature      | Default | Effect                                                                                                                                        |
+| ------------ | ------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `bundled`    | on      | Compiles SQLite from source and links it statically, so the target machine needs no SQLite library and the build machine needs a C compiler   |
+| `encryption` | off     | Compiles SQLCipher with a vendored OpenSSL, so that `SqliteConfig::encryption_key` takes effect. The build machine also needs `make` and Perl |
 
-The `encryption` feature pulls in native crypto code; only enable it if you
-actually need encrypted databases.
-
-> **At-rest encryption requires the `encryption` feature.** Supplying an
-> `encryption_key` (via `SqliteConfig` or a `PRAGMA key` on your own
-> connection) only encrypts data when the crate is built with the
-> `encryption` feature. Under the default `bundled` feature (vanilla SQLite),
-> the key is **silently ignored** and the database is stored in **plaintext**.
-
-Both vendored builds include the SQLite 3.54.0 WAL fix for
-[RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html).
-If you link against a system library, ensure it is SQLite 3.54.0 or newer
-or has the equivalent vendor patch. Updating Cargo.lock cannot patch a
-system library.
-
-To link against a system-provided SQLite
-or to bring your own `rusqlite` features, disable default features:
+To encrypt the database, enable `encryption` on a direct dependency. Cargo
+unifies it with the copy `eventcore` re-exports:
 
 ```toml
-eventcore-sqlite = { version = "1.0", default-features = false }
+[dependencies]
+eventcore = { version = "3.1", features = ["sqlite"] }
+eventcore-sqlite = { version = "3.1", features = ["encryption"] }
 ```
 
-When both `bundled` and `encryption` are active, `libsqlite3-sys` links
-SQLCipher (which is itself a SQLite fork) — there is no link-time conflict,
-but if you want encryption without also pulling in the vanilla vendored
-SQLite source, disable defaults:
-
-```toml
-eventcore-sqlite = { version = "1.0", default-features = false, features = ["encryption"] }
-```
-
-## Version compatibility with `rusqlite`
-
-`eventcore-sqlite` is built against a specific minor version of `rusqlite`
-(currently `0.44.x`). The crate re-exports `rusqlite` at its crate root so
-consumers do not need to declare a separate dependency:
+**Without the `encryption` feature an encryption key is ignored without an
+error**, a known defect
+([#78](https://github.com/jwilger/eventcore/issues/78)). The crate then links
+plain SQLite, which does not know `PRAGMA key`, and writes the database
+unencrypted. Check at startup that the binary links SQLCipher, and refuse to
+run with a key when it does not. `PRAGMA cipher_version` returns a row only
+under SQLCipher:
 
 ```rust
-use eventcore_sqlite::rusqlite;
+use eventcore::sqlite::rusqlite::{self, OptionalExtension};
 
-let conn = rusqlite::Connection::open_in_memory()?;
+fn sqlcipher_version() -> rusqlite::Result<Option<String>> {
+    let probe = rusqlite::Connection::open_in_memory()?;
+    probe
+        .query_row("PRAGMA cipher_version", [], |row| row.get(0))
+        .optional()
+}
 ```
 
-**Upgrading from `0.32.x`:** use the re-export above or update your direct
-`rusqlite` dependency to `0.44`. The connection and error types changed
-crate versions. Cargo also requires all crates linking `sqlite3` to agree
-on one `libsqlite3-sys` version. If resolution fails, check other SQLite
-drivers and disable unused database features (including SQLx defaults).
+To link a system SQLite, depend on `eventcore-sqlite` without its default
+features, and do not enable the `sqlite` feature of `eventcore`, which would
+turn `bundled` back on:
+
+```toml
+[dependencies]
+eventcore-sqlite = { version = "3.1", default-features = false }
+```
+
+The bundled SQLite and SQLCipher both contain the fix for
+[RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html).
+A system library must be SQLite 3.54.0 or newer, or carry the equivalent
+vendor patch; updating `Cargo.lock` cannot patch a system library.
 
 ## Bring your own connection
 
-For consumers that need fine-grained control over connection setup —
-custom pragmas, attached databases, encryption keys configured at open
-time, or pooling — use `SqliteEventStore::from_connection` (and the
-matching constructor on `SqliteCheckpointStore`):
+`SqliteEventStore::from_connection` takes a `rusqlite::Connection` that you
+opened and configured. The store uses it as it is and sets no pragmas, so the
+journal mode, the busy timeout and, with SQLCipher, `PRAGMA key` are yours to
+issue first.
 
 ```rust
-use eventcore_sqlite::{SqliteEventStore, rusqlite};
+use eventcore::sqlite::{SqliteEventStore, rusqlite};
 
-let conn = rusqlite::Connection::open("events.db")?;
-// ...apply consumer-controlled pragmas here...
-let store = SqliteEventStore::from_connection(conn);
+let connection = rusqlite::Connection::open("library.db")?;
+connection.pragma_update(None, "journal_mode", "WAL")?;
+connection.busy_timeout(std::time::Duration::from_secs(2))?;
+
+let store = SqliteEventStore::from_connection(connection);
 store.migrate().await?;
 ```
 
-The connection is taken as-is. The consumer is responsible for any pragmas
-(journal mode, encryption key, etc.). If you want EventCore's default setup,
-prefer `SqliteEventStore::new` with a `SqliteConfig` instead.
+The crate re-exports `rusqlite` (0.44 in this release) so that the connection
+you build has the type the store expects. Use the re-export and do not add
+`rusqlite` to your own `Cargo.toml`. Cargo allows only one crate in a build to
+link `sqlite3`, so another SQLite driver in the same dependency graph, SQLx's
+included, must agree on the `libsqlite3-sys` version.
+
+## What to know before you deploy
+
+- Open each database file once and share the store. Two processes, or two
+  `SqliteEventStore` values in one process, that open the same file each run
+  every projector
+  ([#68](https://github.com/jwilger/eventcore/issues/68)), and an append that
+  loses a race between them fails with `StoreFailure`, which `execute` does
+  not retry ([#88](https://github.com/jwilger/eventcore/issues/88)).
+- The schema has no triggers that refuse `UPDATE` or `DELETE` on stored events
+  ([#89](https://github.com/jwilger/eventcore/issues/89)). File permissions,
+  and encryption where it applies, are the only protection against edits.
+
+[Run on SQLite](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/sqlite.md)
+covers write-ahead logging and the files on disk, key handling, the
+concurrency model and projections.
+
+## License
+
+MIT. See the
+[LICENSE](https://github.com/jwilger/eventcore/blob/main/LICENSE) file.

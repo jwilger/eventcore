@@ -109,5 +109,5 @@ model tests, deterministic diagnostics, adversarial qualification fixtures,
 feature isolation, mutation checks and repeatable runtime comparisons. Resolve
 scope attestation, unsupported schema forms, observation authority and the
 limits of automation and rejection assertions before promising stronger
-coverage. Require a follow-up ADR. See the [manual](../manual/05-advanced-topics/07-scenario-model-checking.md)
+coverage. Require a follow-up ADR. See the [guide](../guide/src/experimental/eventcore-check.md)
 for executable examples, migration and trust boundaries.

@@ -1,130 +1,128 @@
-# EventCore Bank Demo
+# eventcore-demo
 
-A small, runnable application that demonstrates [EventCore](../README.md) — a
-type-safe, multi-stream event-sourcing library for Rust — backed by
-PostgreSQL.
+`eventcore-demo` is a small bank that runs on
+[EventCore](../README.md) and PostgreSQL. It exists to be read and run: it
+shows commands, a transfer that writes to two streams atomically, and a
+projection that builds a read model, all through the stable API an
+application would use. The crate is not published, and nothing depends on it.
 
-It models a bank and shows the patterns a downstream consumer uses in practice:
+The guide's
+[tutorial](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/tutorial/01-first-command.md)
+teaches the same ideas step by step with a different domain, a lending
+library. Read the tutorial to learn EventCore, and this crate to see a
+complete program in one place.
 
-- **Commands** with pure `apply`/`handle` logic, declared via
-  `#[derive(Command)]` and run through `eventcore::execute()`.
-- **Multi-stream atomic writes** — the headline EventCore capability — via a
-  `Transfer` command that debits one account stream and credits another in a
-  single optimistic-concurrency transaction. Either both events are persisted
-  or neither is.
-- **Read models / projections** built on a separate code path from the command
-  write models, via the `Projector` trait and `eventcore::run_projection()`.
-- A **PostgreSQL event store** for durable, ACID-backed persistence.
+## Run it
 
-This demo intentionally uses EventCore's stable command and projection APIs.
-The additive, feature-gated modeled version is kept side by side in
-[`eventcore-examples/tests/experimental_modeling_test.rs`](../eventcore-examples/tests/experimental_modeling_test.rs).
-That executable example follows input → command → event → read model → output,
-and runs the information-completeness checker over the same mappings used at
-runtime.
+The demo needs a PostgreSQL server. The `docker-compose.yml` at the
+repository root starts one on port 5433, with the user, password and database
+all named `postgres`.
 
-## What the demo does
-
-`cargo run -p eventcore-demo` executes a scripted scenario:
-
-1. Opens two accounts (Alice and Bob), each on its own event stream.
-2. Deposits money into both.
-3. Performs an **atomic multi-stream transfer** from Alice to Bob.
-4. Runs a projection to build a `TransactionHistory` read model.
-5. Prints the resulting balances and the transaction log.
-
-## Domain model
-
-| Concept           | Type                          | Notes                                               |
-| ----------------- | ----------------------------- | --------------------------------------------------- |
-| Account stream id | `eventcore::StreamId`         | One stream per account (`new_account_id()`)         |
-| Money             | `MoneyAmount` (nutype, `> 0`) | Whole cents; always strictly positive               |
-| Account holder    | `AccountHolder` (nutype)      | Trimmed, non-empty name                             |
-| Events            | `BankEvent`                   | `AccountOpened`, `MoneyDeposited`, `MoneyWithdrawn` |
-
-### Commands (write model)
-
-- `OpenAccount` — single stream; emits `AccountOpened`; rejects re-opening.
-- `Deposit` — single stream; emits `MoneyDeposited`; rejects if not open.
-- `Withdraw` — single stream; emits `MoneyWithdrawn`; rejects overdrafts / not open.
-- `Transfer` — **multi-stream atomic**: declares both the source and
-  destination streams, validates the source has sufficient funds, and emits a
-  withdrawal on the source plus a deposit on the destination in one
-  `execute()`.
-
-### Projection (read model)
-
-`TransactionHistoryProjector` implements `eventcore::Projector` and folds events
-into a `TransactionHistory` (per-account balances + an ordered transaction
-log). This is intentionally a separate fold from the commands' write-model
-`apply`, following EventCore's CQRS separation: read and write models evolve
-independently.
-
-## Prerequisites
-
-- Rust toolchain (see the workspace `rust-toolchain.toml`; `nix develop`
-  provides a pinned toolchain).
-- Docker / Docker Compose for the PostgreSQL instance.
-
-## Running
-
-The repository root ships a `docker-compose.yml` that runs PostgreSQL on port
-`5433` with user/password/database all set to `postgres`. The demo reuses it —
-no separate compose file is needed.
-
-```bash
-# From the repository root: start PostgreSQL
+```sh
+# From the repository root
 docker-compose up -d
-
-# Run the demo (defaults to postgres://postgres:postgres@localhost:5433/postgres)
 cargo run -p eventcore-demo
 ```
 
-Point the demo at a different database with `DATABASE_URL`:
+To use another database, set `DATABASE_URL`:
 
-```bash
-DATABASE_URL="postgres://user:pass@host:5432/dbname" cargo run -p eventcore-demo
+```sh
+DATABASE_URL="postgres://user:password@host:5432/dbname" cargo run -p eventcore-demo
 ```
 
-The demo creates its schema on startup via the idempotent
-`PostgresEventStore::migrate()`.
+The program creates EventCore's schema with `PostgresEventStore::migrate()`,
+which is idempotent, and then runs a fixed script:
+
+1. It opens an account for Alice and one for Bob, each in a stream of its own.
+2. It deposits 1000 cents into Alice's account and 250 into Bob's.
+3. It transfers 300 cents from Alice to Bob with one command.
+4. It runs a projection over the stored events to build a
+   `TransactionHistory` read model.
+5. It prints each balance and the transaction log from that read model.
+
+Every run opens two new accounts. The events of earlier runs stay in the
+database, and so does the projector's checkpoint, while the read model lives
+in the program's memory. A second run against the same database therefore
+reports only the two accounts it opened, although the store holds more
+([#125](https://github.com/jwilger/eventcore/issues/125)).
+
+The program prints the connection string it uses, password included
+([#130](https://github.com/jwilger/eventcore/issues/130)), so keep its output out of shared logs when `DATABASE_URL` holds a
+real credential.
+
+## What it shows
+
+### Commands
+
+Each command is a struct that derives `Command`, marks its streams with
+`#[stream]`, and implements `CommandLogic`. The program runs them with
+`eventcore::execute`.
+
+| Command       | Streams                             | Records                                                                | Refused when                                                                    |
+| ------------- | ----------------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `OpenAccount` | the account                         | `AccountOpened`                                                        | the account is already open                                                     |
+| `Deposit`     | the account                         | `MoneyDeposited`                                                       | the account is not open                                                         |
+| `Withdraw`    | the account                         | `MoneyWithdrawn`                                                       | the account is not open, or the balance is too low                              |
+| `Transfer`    | the source and destination accounts | `MoneyWithdrawn` in the source and `MoneyDeposited` in the destination | both are the same account, either is not open, or the source balance is too low |
+
+`Transfer` is the command to read first. It declares both account streams, so
+EventCore reads both histories, checks the balance, and stores the two events
+together or not at all. If another command changes either account in the
+meantime, nothing is stored and the transfer runs again against the new
+history.
+
+### A projection
+
+`TransactionHistoryProjector` implements `eventcore::Projector` and folds
+events into `TransactionHistory`, which holds a balance for each account and
+an ordered log of transactions. `eventcore::run_projection` drives it. The
+read model is computed separately from the state each command folds for its
+own decision, so the two can change independently.
+
+### Domain types
+
+| Concept        | Type                  | Notes                                                      |
+| -------------- | --------------------- | ---------------------------------------------------------- |
+| Account        | `eventcore::StreamId` | One stream for each account, created by `new_account_id()` |
+| Money          | `MoneyAmount`         | Whole cents, always greater than zero                      |
+| Account holder | `AccountHolder`       | A trimmed, non-empty name                                  |
+| Events         | `BankEvent`           | `AccountOpened`, `MoneyDeposited`, `MoneyWithdrawn`        |
 
 ## Tests
 
-The integration tests double as usage examples and exercise only the public
-API (`execute`, `run_projection`, the command derive macro, the `Projector`
-trait).
+The integration tests use only the public API and read as usage examples.
 
-```bash
-# Fast, deterministic tests against the in-memory store (always run in CI)
+```sh
+# Against the in-memory store; needs no services
 cargo test -p eventcore-demo --test bank_account_test
 
-# End-to-end test against the real PostgreSQL backend (needs Postgres running)
+# Against PostgreSQL; needs the server from docker-compose
 cargo test -p eventcore-demo --test postgres_e2e_test
 ```
 
-`tests/bank_account_test.rs` covers the open → deposit → withdraw happy path,
-insufficient-funds and unopened-account rejections, and — most importantly —
-the multi-stream `Transfer`: that both balances reflect a successful transfer
-and that a _failed_ transfer leaves **both** streams unchanged (proving the
-all-or-nothing atomicity guarantee).
+`tests/bank_account_test.rs` covers opening, depositing and withdrawing, the
+refusals for a low balance and an unopened account, and the transfer. Its two
+transfer tests show the atomic write: after a successful transfer both
+balances have changed, and after a refused one neither has. `tests/postgres_e2e_test.rs` runs the same flow against PostgreSQL.
 
-`tests/postgres_e2e_test.rs` runs the same flow against PostgreSQL to prove the
-backend wiring.
+## Code layout
 
-## Code structure
-
-| File                 | Responsibility                                                                 |
-| -------------------- | ------------------------------------------------------------------------------ |
-| `src/domain.rs`      | Semantic value types (`MoneyAmount`, `AccountHolder`) and the `BankEvent` enum |
-| `src/commands.rs`    | Commands + write-model state + typed business-rule errors                      |
-| `src/projections.rs` | `TransactionHistory` read model + `TransactionHistoryProjector`                |
-| `src/lib.rs`         | Public facade re-exporting the demo's API                                      |
-| `src/main.rs`        | Runnable scenario against `PostgresEventStore`                                 |
-| `tests/`             | Public-API integration tests (in-memory + Postgres)                            |
+| File                 | Contents                                                       |
+| -------------------- | -------------------------------------------------------------- |
+| `src/domain.rs`      | `MoneyAmount`, `AccountHolder` and the `BankEvent` enum        |
+| `src/commands.rs`    | The four commands, the state each folds, and their error types |
+| `src/projections.rs` | The `TransactionHistory` read model and its projector          |
+| `src/lib.rs`         | Re-exports of the above                                        |
+| `src/main.rs`        | The scripted run against `PostgresEventStore`                  |
+| `tests/`             | Integration tests on the in-memory store and on PostgreSQL     |
 
 ## Further reading
 
-- EventCore architecture: [`docs/manual/01-introduction/04-architecture.md`](../docs/manual/01-introduction/04-architecture.md)
-- Decision history: [`docs/adr/`](../docs/adr/)
-- System blueprints: [`blueprints/`](../blueprints/)
+- [One decision, two streams](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/tutorial/03-multi-stream.md)
+  explains the multi-stream write that `Transfer` relies on.
+- [Run on PostgreSQL](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres.md)
+  covers the backend this demo uses.
+- [`eventcore-examples/tests/experimental_modeling_test.rs`](../eventcore-examples/tests/experimental_modeling_test.rs)
+  models a bank transfer with the experimental modeling layer, for comparison
+  with the stable API used here.
+- [`docs/adr/`](../docs/adr/) records the design decisions.

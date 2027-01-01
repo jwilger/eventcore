@@ -1,8 +1,8 @@
 # Development Archive
 
-> **Historical archive — not API reference.** These documents were written during EventCore's development and may describe APIs, type names, and behaviors that no longer match the released library. Do not rely on them for current usage; see the [EventCore User Manual](../manual/README.md) and `cargo doc` for the authoritative API.
+> **Historical archive — not API reference.** These documents were written during EventCore's development and may describe APIs, type names, and behaviors that no longer match the released library. Do not rely on them for current usage; see the [EventCore Guide](../guide/src/SUMMARY.md) and `cargo doc` for the authoritative API.
 
-This directory contains development-related documentation that was created during the implementation of EventCore. These documents are preserved for historical reference but are not part of the user-facing manual.
+This directory contains development-related documentation that was created during the implementation of EventCore. These documents are preserved for historical reference but are not part of the user-facing guide.
 
 ## Contents
 
@@ -37,4 +37,4 @@ This directory contains development-related documentation that was created durin
 
 ## Note
 
-These documents are primarily of interest to EventCore maintainers and contributors. For user-facing documentation, please see the [EventCore User Manual](../manual/README.md).
+These documents are primarily of interest to EventCore maintainers and contributors. For user-facing documentation, see the [EventCore Guide](../guide/src/SUMMARY.md).

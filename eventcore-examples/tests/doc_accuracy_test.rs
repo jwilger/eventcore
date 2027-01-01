@@ -1,20 +1,21 @@
 //! Documentation accuracy guard.
 //!
-//! This test scans the user-facing prose documentation (the manual, the
-//! architecture blueprints, and the published READMEs) and fails if any Rust
-//! code block references an EventCore API that does not exist. It exists
-//! because the manual's code blocks are illustrative snippets that are *not*
-//! compiled by `cargo test --doc`, so fabricated types and methods can silently
-//! creep back in (which is exactly what happened before the 1.0 documentation
-//! overhaul).
+//! Two checks keep the Rust in the user-facing documentation tied to the real
+//! API.
 //!
-//! The guard is deliberately a denylist of known-fabricated symbols and a few
-//! wrong-crate import paths rather than a full compiler: most manual blocks are
-//! intentionally partial (axum handlers, application-owned structs) and cannot
-//! compile standalone, so a blanket "compile everything" check would drown in
-//! false positives. Self-contained, compile-checked examples live in the other
-//! `eventcore-examples` integration tests and in crate rustdoc (`cargo test
-//! --doc`); this guard covers the prose docs those cannot reach.
+//! The guide (`docs/guide/src`) may show Rust only by `{{#include}}` from this
+//! crate's `tests/` directory, where every listing is compiled and run. The
+//! first test fails when a chapter contains a Rust block typed into the
+//! markdown, because nothing would compile it. (`scripts/check-guide.py`
+//! checks that each include resolves; this test checks that nothing bypasses
+//! the includes.)
+//!
+//! The READMEs and the architecture blueprints cannot use includes, so their
+//! Rust blocks are compiled by nothing. Many are intentionally partial and
+//! could not compile standalone, so the second test is a denylist and not a
+//! compiler: it fails when a block uses a type, path or method that earlier
+//! documentation invented and that EventCore does not have. It scans the guide
+//! as well.
 //!
 //! When EventCore genuinely gains one of these names, remove it from the
 //! relevant list below.
@@ -117,7 +118,7 @@ fn workspace_root() -> PathBuf {
 fn doc_files() -> Vec<PathBuf> {
     let root = workspace_root();
     let mut files = Vec::new();
-    collect_md(&root.join("docs/manual"), &mut files);
+    files.extend(guide_files());
     collect_md(&root.join("blueprints"), &mut files);
     push_if_exists(&root.join("README.md"), &mut files);
     // Per-crate READMEs.
@@ -130,6 +131,13 @@ fn doc_files() -> Vec<PathBuf> {
             }
         }
     }
+    files
+}
+
+/// The chapters of the guide.
+fn guide_files() -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    collect_md(&workspace_root().join("docs/guide/src"), &mut files);
     files
 }
 
@@ -246,6 +254,44 @@ fn calls_store_method(block: &str, method: &str) -> bool {
         idx = dot + 1;
     }
     false
+}
+
+#[test]
+fn every_rust_listing_in_the_guide_is_included_from_compiled_code() {
+    let root = workspace_root();
+    let chapters = guide_files();
+    assert!(
+        !chapters.is_empty(),
+        "found no guide chapters under docs/guide/src; has the guide moved?"
+    );
+
+    let mut violations: Vec<String> = Vec::new();
+    for file in chapters {
+        let rel = file
+            .strip_prefix(&root)
+            .unwrap_or(&file)
+            .display()
+            .to_string();
+        let content =
+            std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        for block in rust_blocks(&content) {
+            let typed_in = block.text.lines().any(|line| {
+                let line = line.trim();
+                !line.is_empty() && !line.starts_with("{{#include ")
+            });
+            if typed_in {
+                violations.push(format!("{rel}:{}", block.start_line));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "these guide listings are written in the markdown, so nothing compiles them:\n{}\n\n\
+         Move each into a file under eventcore-examples/tests/ and pull it in with \
+         {{{{#include}}}}.",
+        violations.join("\n")
+    );
 }
 
 #[test]

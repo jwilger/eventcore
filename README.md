@@ -1,244 +1,279 @@
 # EventCore
 
-[![CI](https://github.com/jwilger/eventcore/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jwilger/eventcore/actions/workflows/ci.yml)
-[![Crates.io](https://img.shields.io/crates/v/eventcore.svg)](https://crates.io/crates/eventcore)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+EventCore is a Rust library for building event-sourced applications. An
+event-sourced application records each change as an event, a fact that is
+never edited afterwards, and works out its current state from that history.
+You write commands, which decide what events to record, and projectors, which
+turn recorded events into the read models your application queries.
 
-A type-safe event sourcing library implementing **multi-stream event sourcing** with dynamic consistency boundaries - commands that can atomically read from and write to multiple event streams.
+## The problem it solves
 
-## Why EventCore?
+Events are kept in streams, each the ordered history of one thing: one library
+member, one physical copy of a book. Most event-sourcing libraries tie a
+decision to a single stream. A rule that depends on two histories (a copy may
+be lent only if it is on the shelf and the member is under the loan limit)
+then needs a saga: a sequence of separate writes with compensation for the
+ones that must be undone.
 
-Traditional event sourcing forces you into rigid aggregate boundaries. EventCore breaks free with:
+In EventCore a command declares every stream its decision depends on.
+EventCore reads them all, runs the decision, and stores the resulting events
+in those streams together or not at all. The write succeeds only if none of
+the streams the command read has changed since it read them. If one has,
+nothing is stored and the command runs again against the new history. A
+business rule that spans several streams is therefore one command, with no
+saga.
 
-- **Multi-stream commands**: Read and write multiple streams atomically
-- **Type-safe by design**: Illegal states are unrepresentable
-- **Dynamic stream discovery**: Commands can discover streams at runtime
-- **Zero boilerplate**: No aggregate classes, just commands and events
+A command can also read one stream, learn from its history which other streams
+matter, and have those included in the same decision.
 
-## Quick Start
+## Example
 
-EventCore and its companion crates are published on crates.io.
-
-```toml
-# Cargo.toml
-[dependencies]
-eventcore = "3"
-# The in-memory store used below is a separate crate:
-eventcore-memory = "3"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tokio = { version = "1", features = ["full"] }
-```
-
-The in-memory store lives in the `eventcore-memory` crate. The PostgreSQL and
-SQLite backends are enabled via the `postgres` and `sqlite` features on the
-`eventcore` crate.
+This program lends one copy of a book. The decision reads the copy's stream
+and the member's stream, and writes one event to each.
 
 ```rust
 use eventcore::{
-    Command, CommandError, CommandLogic, Event, NewEvents, RetryPolicy,
-    StreamId, execute,
+    Command, CommandError, CommandLogic, Event, NewEvents, RetryPolicy, StreamId, execute, require,
 };
 use eventcore_memory::InMemoryEventStore;
 use serde::{Deserialize, Serialize};
 
-// Define your events
+// Events are facts. Each one belongs to the stream whose ID it carries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-enum BankAccountEvent {
-    MoneyDeposited { account_id: StreamId, amount: u64 },
+enum LibraryEvent {
+    CopyLent { copy: StreamId, member: StreamId },
+    LoanOpened { member: StreamId, copy: StreamId },
 }
 
-impl Event for BankAccountEvent {
+impl Event for LibraryEvent {
     fn stream_id(&self) -> &StreamId {
         match self {
-            Self::MoneyDeposited { account_id, .. } => account_id,
+            LibraryEvent::CopyLent { copy, .. } => copy,
+            LibraryEvent::LoanOpened { member, .. } => member,
         }
     }
-    fn event_type_name() -> &'static str { "BankAccountEvent" }
+
+    fn event_type_name() -> &'static str {
+        "LibraryEvent"
+    }
 }
 
-// Define your command with #[derive(Command)]
+// The command names the two streams its decision depends on.
 #[derive(Command)]
-struct DepositMoney {
+struct LendCopy {
     #[stream]
-    account_id: StreamId,
-    amount: u64,
+    copy: StreamId,
+    #[stream]
+    member: StreamId,
 }
 
-impl CommandLogic for DepositMoney {
-    type Event = BankAccountEvent;
-    type State = ();
+// What the decision needs to know, folded from both histories.
+#[derive(Default)]
+struct LendingState {
+    copy_is_out: bool,
+    open_loans: usize,
+}
 
-    // apply takes OWNED state, returns OWNED state (pure fold)
-    fn apply(&self, state: Self::State, _event: &Self::Event) -> Self::State {
+impl CommandLogic for LendCopy {
+    type Event = LibraryEvent;
+    type State = LendingState;
+
+    fn apply(&self, mut state: Self::State, event: &Self::Event) -> Self::State {
+        match event {
+            LibraryEvent::CopyLent { .. } => state.copy_is_out = true,
+            LibraryEvent::LoanOpened { .. } => state.open_loans += 1,
+        }
         state
     }
 
-    // handle is SYNC, returns Result<NewEvents<...>, CommandError>
-    fn handle(&self, _state: Self::State) -> Result<NewEvents<Self::Event>, CommandError> {
-        Ok(vec![BankAccountEvent::MoneyDeposited {
-            account_id: self.account_id.clone(),
-            amount: self.amount,
-        }].into())
+    fn handle(&self, state: Self::State) -> Result<NewEvents<Self::Event>, CommandError> {
+        require!(!state.copy_is_out, "the copy is already out");
+        require!(state.open_loans < 3, "the member has three open loans");
+
+        // One event for each stream, stored together or not at all.
+        Ok(vec![
+            LibraryEvent::CopyLent {
+                copy: self.copy.clone(),
+                member: self.member.clone(),
+            },
+            LibraryEvent::LoanOpened {
+                member: self.member.clone(),
+                copy: self.copy.clone(),
+            },
+        ]
+        .into())
     }
 }
 
-// execute() is a free function — no CommandExecutor needed
-let store = InMemoryEventStore::new();
-let command = DepositMoney {
-    account_id: StreamId::try_new("account-alice")?,
-    amount: 10000,
-};
-execute(&store, command, RetryPolicy::new()).await?;
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let store = InMemoryEventStore::new();
+    let copy = StreamId::try_new("copy-7")?;
+    let ada = StreamId::try_new("member-12")?;
+    let grace = StreamId::try_new("member-31")?;
+
+    let lend_to = |member: &StreamId| LendCopy {
+        copy: copy.clone(),
+        member: member.clone(),
+    };
+
+    // Ada borrows the copy: both streams gain an event.
+    execute(&store, lend_to(&ada), RetryPolicy::new()).await?;
+
+    // Grace asks for the same copy and is refused; nothing is stored.
+    let refused = execute(&store, lend_to(&grace), RetryPolicy::new()).await;
+    assert!(matches!(
+        refused,
+        Err(CommandError::BusinessRuleViolation(_))
+    ));
+
+    Ok(())
+}
 ```
 
-## Experimental model checking
+`apply` builds the command's state from the events already in its streams,
+and `handle` decides. `execute` does the rest: it reads the streams, stores
+the events, and retries when another writer got there first. The
+[tutorial](docs/guide/src/tutorial/01-first-command.md) builds this lending
+library step by step, with dates, holds, read models and a durable store.
 
-To check workshop scenarios or inspect real commands and projectors, try the
-[scenario checking tool](docs/manual/05-advanced-topics/07-scenario-model-checking.md).
-It is a separate experimental crate, not a runtime feature. For a design-only check:
+## Install
 
-```sh
-cargo install eventcore-check --features experimental-teml --locked
-eventcore-check path/to/workflow.teml.yaml
-```
-
-Separately, released EventCore crates offer `experimental-modeling` for typed
-builders and `experimental-model-check` for structural checks of registered
-field recipes. A passing graph does not mean the application used those
-recipes. Neither experiment is part of the stable API contract.
+The example above needs these dependencies:
 
 ```toml
-[dev-dependencies]
-eventcore = { version = "3", features = ["experimental-model-check"] }
+[dependencies]
+eventcore = "3.1"
+eventcore-memory = "3.1"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-See the [experimental model-checking manual chapter](docs/manual/05-advanced-topics/06-experimental-model-checking.md)
-and the executable bank-transfer example in
-`eventcore-examples/tests/experimental_modeling_test.rs`.
+EventCore needs Rust 1.88 or later, which its manifests do not declare yet
+([#109](https://github.com/jwilger/eventcore/issues/109)). All EventCore
+crates share one version number, so use the same version for each. The
+`eventcore` crate has these features:
 
-## Key Features
-
-### Type-Safe Stream Access
-
-The `#[derive(Command)]` macro automatically generates boilerplate from `#[stream]` fields:
-
-```rust
-#[derive(Command)]
-struct TransferMoney {
-    #[stream]
-    from_account: StreamId,
-    #[stream]
-    to_account: StreamId,
-    amount: Money,
-}
-
-// Automatically generates:
-// - impl CommandStreams for TransferMoney, whose stream_declarations()
-//   returns the StreamIds from every #[stream] field (here from_account
-//   and to_account), establishing the command's atomic consistency boundary
-```
-
-### Dynamic Stream Discovery
-
-Some commands only learn about additional streams after inspecting state (e.g., an order references a payment-method stream). Implement `StreamResolver<State>` and return `Some(self)` from `CommandLogic::stream_resolver()` to opt in:
-
-```rust
-impl CommandLogic for ProcessPayment {
-    type State = CheckoutState;
-    type Event = CheckoutEvent;
-
-    fn stream_resolver(&self) -> Option<&(dyn StreamResolver<Self::State> + Sync)> {
-        Some(self)
-    }
-
-    // apply + handle omitted
-}
-
-impl StreamResolver<CheckoutState> for ProcessPayment {
-    fn discover_related_streams(&self, state: &CheckoutState) -> Vec<StreamId> {
-        state.payment_method_stream.clone().into_iter().collect()
-    }
-}
-```
-
-The executor deduplicates IDs returned by `discover_related_streams`, reads each stream exactly once, and includes every visited stream in the same optimistic concurrency check as the statically declared streams.
-
-### Built-in Concurrency Control
-
-Optimistic locking prevents conflicts automatically. Just execute your commands - version checking and retries are handled transparently.
-
-## Architecture
-
-```
-eventcore/              # Core library - re-exports types, macros, and optional adapters
-eventcore-types/        # Shared vocabulary - traits and types (StreamId, Event, EventStore)
-eventcore-macros/       # Derive macros (re-exported by eventcore)
-eventcore-postgres/     # PostgreSQL adapter (enabled via feature flag)
-eventcore-sqlite/       # SQLite adapter with optional SQLCipher encryption
-eventcore-memory/       # In-memory store for tests and development
-eventcore-fs/           # File-based git-mergeable store (FileEventStore::open)
-eventcore-testing/      # Contract tests, EventCollector, TestScenario
-eventcore-examples/     # Integration test examples
-eventcore-check/        # Experimental scenario checking and optional TEML CLI
-```
-
-## Feature Flags
-
-| Feature                    | Default | Description                                                        |
-| -------------------------- | ------- | ------------------------------------------------------------------ |
-| `macros`                   | Yes     | Re-exports `#[derive(Command)]` from `eventcore-macros`            |
-| `postgres`                 | No      | Re-exports `PostgresEventStore` from `eventcore-postgres`          |
-| `sqlite`                   | No      | Re-exports `SqliteEventStore` from `eventcore-sqlite`              |
-| `experimental-modeling`    | No      | Adds the experimental runtime modeled lane                         |
-| `experimental-model-check` | No      | Adds field recipe registration and structural graph checks         |
+| Feature                    | Default | Effect                                                         |
+| -------------------------- | ------- | -------------------------------------------------------------- |
+| `macros`                   | on      | Re-exports `#[derive(Command)]`                                |
+| `postgres`                 | off     | Adds the PostgreSQL backend as `eventcore::postgres`           |
+| `sqlite`                   | off     | Adds the SQLite backend as `eventcore::sqlite`                 |
+| `experimental-modeling`    | off     | Adds the experimental modeling layer, `eventcore::model`       |
+| `experimental-model-check` | off     | Adds the experimental model check on top of the modeling layer |
 
 ```toml
-# Default (includes macros)
-eventcore = "3"
-
-# With PostgreSQL adapter
-eventcore = { version = "3", features = ["postgres"] }
-
-# Without macros (rare - for minimal builds)
-eventcore = { version = "3", default-features = false }
+eventcore = { version = "3.1", features = ["postgres"] }
 ```
 
-## Examples
+The in-memory and file stores have no feature: add `eventcore-memory` or
+`eventcore-fs` as a dependency of its own. Features whose names start with
+`experimental-` are outside the compatibility guarantee;
+[What experimental means](docs/guide/src/experimental/overview.md) gives the
+terms.
 
-See [eventcore-examples/tests/](eventcore-examples/tests/) for working
-integration test examples (banking-style deposit/withdraw commands):
+## Crates
 
-- **Multi-stream atomic transfers** (`multi_stream_atomic_test`): atomic reads
-  and writes across multiple account streams
-- **Retry policy** (`retry_policy_test`): optimistic-concurrency retry behavior
-- **BDD scenario** (`scenario_test`): given/when/then-style command flows
-- **Single-stream command** (`single_stream_command_test`): the minimal
-  single-stream case
+| Crate                | Purpose                                                                                                                                                                                                                              |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `eventcore`          | What an application uses: `execute`, `run_projection`, the retry policy, the `Command` derive, and the types a command or projector names                                                                                            |
+| `eventcore-types`    | The traits an event store implements (`EventStore`, `EventReader`, `CheckpointStore`, `ProjectorCoordinator`) and the types in their signatures. Backend authors depend on it, as does an application that names one of those traits |
+| `eventcore-macros`   | The derive macros. Reached through `eventcore`, never depended on directly                                                                                                                                                           |
+| `eventcore-memory`   | In-memory event store for tests and development                                                                                                                                                                                      |
+| `eventcore-sqlite`   | SQLite event store, with optional SQLCipher encryption                                                                                                                                                                               |
+| `eventcore-postgres` | PostgreSQL event store and transactional projection runner                                                                                                                                                                           |
+| `eventcore-fs`       | File-based event store whose files a git repository can version and merge                                                                                                                                                            |
+| `eventcore-testing`  | Contract test suites for backends, failure-injecting stores, and a Given/When/Then helper for command tests                                                                                                                          |
+| `eventcore-check`    | Experimental checker for event model scenarios: a library and a command-line tool                                                                                                                                                    |
+| `eventcore-examples` | The compiled and tested examples the guide is built from                                                                                                                                                                             |
+
+[Crates and feature flags](docs/guide/src/reference/crates.md) lists every
+feature and every exported item.
+
+## Backends
+
+A command or a projector runs unchanged on any of the four event stores. They
+differ in where the events live and how many processes may write at once. The
+file store keeps checkpoints and leadership in separate types, so running a
+projector on it takes a small wrapper, which its chapter shows.
+
+| Backend    | Choose it for                                                                                                                 |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| In-memory  | Tests, examples and prototypes. Nothing survives the process                                                                  |
+| SQLite     | A desktop or command-line application, or a service that runs as one process                                                  |
+| PostgreSQL | A service that runs as several processes, or read models that must change in the same transaction as the projector's progress |
+| File store | A tool whose data lives in a git repository and synchronizes through `git push` and `git pull`                                |
+
+[Choose a backend](docs/guide/src/how-to/choose-a-backend.md) compares them in
+detail, including the places where they behave differently. If none fits,
+[Write an event store backend](docs/guide/src/how-to/custom-backend.md) shows
+how to build one and hold it to the published contract suite.
 
 ## Documentation
 
-- [User Manual](docs/manual/README.md) - Comprehensive guide from basics to production
-- [Architecture Overview](docs/manual/01-introduction/04-architecture.md) - System design
-- [Examples](eventcore-examples/tests/) - Working integration test examples
-- [Architecture Decision Records](docs/adr/) - Design decisions and rationale
+The EventCore Guide lives in [`docs/guide`](docs/guide/src/SUMMARY.md). Its
+parts serve different readers:
 
-## Development
+- **New to event sourcing.** Start with
+  [Foundations](docs/guide/src/foundations/event-sourcing.md), which teaches
+  the ideas without any EventCore API, then follow the
+  [Tutorial](docs/guide/src/tutorial/01-first-command.md), which builds one
+  application from a first command to a durable store.
+- **Arriving from another event-sourcing tool.**
+  [EventCore for event sourcers](docs/guide/src/coming-from/event-sourcing.md)
+  maps what you know onto this design, and
+  [EventCore for event modelers](docs/guide/src/coming-from/event-modeling.md)
+  does the same for Event Modeling. Then read
+  [Concepts](docs/guide/src/concepts/streams.md), which states exactly what
+  each part of EventCore guarantees.
+- **Operating it.** The how-to guides cover one job each, among them
+  [running on PostgreSQL](docs/guide/src/how-to/postgres.md),
+  [projections in production](docs/guide/src/how-to/projections-in-production.md),
+  [schema evolution](docs/guide/src/how-to/schema-evolution.md) and
+  [observability](docs/guide/src/how-to/observability.md).
+- **Looking something up.** The reference part has
+  [configuration and defaults](docs/guide/src/reference/configuration.md), the
+  [error reference](docs/guide/src/reference/errors.md) and a
+  [glossary](docs/guide/src/reference/glossary.md).
 
-```bash
-# Setup
-nix develop              # Enter dev environment
-docker-compose up -d     # Start PostgreSQL
+The guide is not hosted yet. Read it in the repository, or build it with
+[mdBook](https://rust-lang.github.io/mdBook/), which the Nix development shell
+provides:
 
-# Test
-cargo nextest run --workspace  # Fast parallel tests
-cargo test --workspace         # Fallback test runner
+```sh
+nix develop -c mdbook build docs/guide
 ```
+
+The book is written to `target/book`. Every Rust listing in it is included
+from a test file, nearly all of them under `eventcore-examples/tests/`, where
+it is compiled and run. API
+documentation is on [docs.rs](https://docs.rs/eventcore), and the reasons
+behind the design are recorded in [`docs/adr`](docs/adr/README.md).
+
+## Status
+
+EventCore is at version 3.1 and follows semantic versioning. All four stores
+pass the same contract test suite.
+
+It also has known defects, and some change what you can rely on. For example,
+on the three durable stores a command that emits no events is not checked
+against concurrent changes
+([#58](https://github.com/jwilger/eventcore/issues/58)), an encryption key
+given to SQLite is ignored without an error unless the `encryption` feature of
+`eventcore-sqlite` is enabled ([#78](https://github.com/jwilger/eventcore/issues/78)), and merging
+in the file store has defects that
+[its chapter](docs/guide/src/how-to/file-store.md#merge-two-clones) describes.
+Every known defect is tracked in the
+[issue tracker](https://github.com/jwilger/eventcore/issues), and the guide
+chapter that covers the affected behavior says so and links the issue. Read
+the chapter for your backend before you build on it.
 
 ## Contributing
 
-EventCore follows strict type-driven development. See [CLAUDE.md](CLAUDE.md) for our development philosophy.
+[CONTRIBUTING.md](CONTRIBUTING.md) describes the development setup and the
+pull request process. To report a vulnerability, follow
+[SECURITY.md](SECURITY.md).
 
 ## License
 
-Licensed under the MIT License. See [LICENSE](LICENSE) for details.
+EventCore is released under the MIT License. See [LICENSE](LICENSE).
