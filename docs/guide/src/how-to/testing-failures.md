@@ -40,11 +40,12 @@ choose and returns the events it received. Batch mode drains pages of up to
 1,000 events until it reads an empty page. Finish the writes before calling
 `recorded` if you want to assert an exact count: a batch is not a snapshot.
 
-> **Warning:** Do not use `EventCollector` from `eventcore-testing` for that
-> when a test reads a store twice. Every collector is named
-> `event-collector`, so a second one resumes from the first one's checkpoint
-> and sees only what was written in between
-> ([#65](https://github.com/jwilger/eventcore/issues/65)).
+**After 3.1.0**, you can also use a fresh
+[`EventCollector::new`](../tutorial/07-testing.md#collect-events-with-eventcollector)
+for each independent read. Check `run_projection` succeeded before inspecting the vector:
+a failed run may have collected only part of the history. Reusing a name with
+`EventCollector::named` (also new after 3.1.0) resumes from that name's
+checkpoint instead.
 
 ## Force a version conflict
 

@@ -145,10 +145,10 @@
 //!   snapshot methods of `EventStore`, so a command that uses command-state
 //!   snapshots runs without them when wrapped
 //!   ([#92](https://github.com/jwilger/eventcore/issues/92)).
-//! - Every [`EventCollector`] has the same projector name, so a second
-//!   collector run against the same store receives only the events recorded
-//!   since the first
-//!   ([#65](https://github.com/jwilger/eventcore/issues/65)).
+//! - [`EventCollector::new`] reads independently. Only reuse the same name
+//!   with [`EventCollector::named`] if you intend to resume from a checkpoint.
+//!   Check the projection result before asserting on the vector;
+//!   [`TestScenario::when`] panics if collection fails.
 //! - [`TestScenario`] and [`EventCollector`] collect all available pages
 //!   in a single batch run, so allow space for the full result.
 //!

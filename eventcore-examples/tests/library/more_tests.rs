@@ -380,7 +380,7 @@ async fn one_batch_run_delivers_all_pages() {
     let seen = Arc::new(Mutex::new(Vec::<LibraryEvent>::new()));
     let project = || {
         run_projection(
-            EventCollector::new(seen.clone()),
+            EventCollector::named("volumes", seen.clone()),
             &store,
             ProjectionConfig::default(),
         )
@@ -390,7 +390,7 @@ async fn one_batch_run_delivers_all_pages() {
     // Then it includes the event on the second page
     assert_eq!(seen.lock().expect("no panic while collecting").len(), 1_001);
 
-    // And a second run has nothing left to deliver
+    // And a second run under the same name has nothing left to deliver
     project().await.expect("the second run succeeds");
     assert_eq!(seen.lock().expect("no panic while collecting").len(), 1_001);
 }

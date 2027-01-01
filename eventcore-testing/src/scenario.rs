@@ -186,11 +186,15 @@ impl TestScenario {
     /// `RetryPolicy::new()`. Afterwards an [`EventCollector`](crate::EventCollector)
     /// gathers the events of type `C::Event` from all streams, Givens included, in
     /// the order they were stored. The batch run drains all available pages.
-    /// If it fails, the error is discarded and the result holds the events
-    /// gathered before the failure.
     ///
     /// The `ExecutionResponse` of a successful command is discarded, so a scenario
     /// cannot assert on the number of attempts.
+    ///
+    /// # Panics
+    ///
+    /// Panics if collection fails, even if the command itself failed. This is
+    /// a test setup or projection failure, not a command refusal: assertions
+    /// must never run against partial history.
     pub async fn when<C>(self, command: C) -> ScenarioResult<C::Event>
     where
         C: CommandLogic,
@@ -201,12 +205,13 @@ impl TestScenario {
         let storage: std::sync::Arc<std::sync::Mutex<Vec<C::Event>>> =
             std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let collector = crate::EventCollector::new(storage.clone());
-        let _ = eventcore::run_projection(
+        eventcore::run_projection(
             collector,
             &self.store,
             eventcore::ProjectionConfig::default(),
         )
-        .await;
+        .await
+        .expect("TestScenario could not collect events after command execution");
 
         let all_events = storage.lock().unwrap().clone();
 

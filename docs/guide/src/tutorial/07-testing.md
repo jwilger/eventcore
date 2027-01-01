@@ -110,10 +110,11 @@ errors' `Display` text and not their types, so it passes for any error whose
 message matches. For a sequence of commands, or to assert on a read model,
 use a store directly.
 
-The collector reads in batch mode until a page comes back empty. If the
-projection fails, `TestScenario` discards that error and compares only the
-events collected before the failure. To test decoding or delivery, run the
-collector yourself and check the result of `run_projection`.
+The collector reads in batch mode until a page comes back empty. **After
+3.1.0**, if the projection fails, `when` panics with the error rather than letting
+an assertion pass on partial history. This is distinct from a command refusal:
+`failed_with` cannot match it. To test a decoding or delivery error itself,
+run the collector directly and check the result of `run_projection`.
 
 ## Collect events with `EventCollector`
 
@@ -126,10 +127,17 @@ events of all streams in delivery order.
 {{#include ../../../../eventcore-examples/tests/library/testing_test.rs:collector}}
 ```
 
-Like any projector it has a name, and the name is always `event-collector`,
-so every collector on one store shares one checkpoint and one leadership lock
-([#65](https://github.com/jwilger/eventcore/issues/65)): a second collector
-run on the same store receives only the events recorded after the first run.
+**After 3.1.0**, `EventCollector::new` gives each collector a fresh name and
+`named` lets you choose one. Two collectors with different names can
+read the same history independently, even at the same time. Use a fresh vector
+for each assertion: a collector appends to the vector you give it.
+
+To collect only new events, use `EventCollector::named("loans", collected.clone())`
+for both runs. The second run resumes from the first run's checkpoint, even
+with an empty vector. The two runs share a leadership lock, so run them in
+sequence. Version 3.1.0 used `"event-collector"` for every collector. Specify
+that name only to resume a compatible checkpoint. For the file store,
+[rebuild instead](../how-to/file-store.md#recover-a-file-projection).
 
 ## Force conflicts with `DeterministicConflictStore`
 

@@ -69,7 +69,11 @@ run_projection(collector, &backend, ProjectionConfig::default()).await?;
 assert_eq!(*storage.lock().unwrap(), expected);
 ```
 
-Infallible (Error = `Infallible`), suitable for any integration test.
+`new` generates a distinct projector name for independent reads. `named`
+shares the checkpoint and leadership lock for deliberate resumption. Only
+`apply` is infallible: check the projection result before asserting.
+`TestScenario::when` panics on collection failure rather than exposing a
+partial history as a command result.
 
 ## Files
 

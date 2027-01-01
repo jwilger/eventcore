@@ -1,8 +1,10 @@
 //! A projector that records every event it is given, for assertions in tests.
 
-use eventcore_types::{Projector, StreamPosition};
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
+
+use eventcore_types::{Projector, StreamPosition};
+use uuid::Uuid;
 
 /// A [`Projector`] that appends each event it receives to a shared `Vec`.
 ///
@@ -12,17 +14,11 @@ use std::sync::{Arc, Mutex};
 /// the events from it after the run, because `run_projection` takes the
 /// collector by value.
 ///
-/// The collector never fails: its error type is [`Infallible`] and it needs no
-/// context.
-///
-/// Its projector name is always `event-collector`. A store keeps one checkpoint
-/// and grants one leadership lock per projector name, so every collector run
-/// against the same store shares both: a second collector receives only the
-/// events recorded after the first one ran, and two collectors cannot run on
-/// one store at the same time
-/// ([#65](https://github.com/jwilger/eventcore/issues/65)). A batch run
-/// collects all available pages. For independent reads of one store, use
-/// projectors with distinct names.
+/// Each [`EventCollector::new`] gets its own checkpoint and leadership lock.
+/// A batch run collects all available pages. Use [`EventCollector::named`] to
+/// resume a previous run instead. In either case check the result of
+/// `run_projection`: `apply` is [`Infallible`], but a read or checkpoint error
+/// can leave the vector incomplete.
 ///
 /// # Examples
 ///
@@ -57,6 +53,7 @@ use std::sync::{Arc, Mutex};
 /// ```
 #[derive(Debug)]
 pub struct EventCollector<E> {
+    name: String,
     events: Arc<Mutex<Vec<E>>>,
 }
 
@@ -65,7 +62,21 @@ impl<E> EventCollector<E> {
     ///
     /// Events already in `storage` are kept, and new ones are added after them.
     pub fn new(storage: Arc<Mutex<Vec<E>>>) -> Self {
-        Self { events: storage }
+        Self::named(format!("event-collector-{}", Uuid::now_v7()), storage)
+    }
+
+    /// Creates a collector that uses `name` as its projector identity.
+    ///
+    /// Reusing a name on the same store shares the leadership lock and resumes
+    /// after the saved checkpoint, even with fresh storage. Use the same event
+    /// type and selection for each run. Use `"event-collector"` to resume a
+    /// compatible 3.1.0 checkpoint. Old file-store positions instead require
+    /// a [rebuild](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/file-store.md#recover-a-file-projection).
+    pub fn named(name: impl Into<String>, storage: Arc<Mutex<Vec<E>>>) -> Self {
+        Self {
+            name: name.into(),
+            events: storage,
+        }
     }
 
     /// Returns a copy of the events collected so far, in the order received.
@@ -104,7 +115,7 @@ impl<E: Send + 'static> Projector for EventCollector<E> {
     }
 
     fn name(&self) -> &str {
-        "event-collector"
+        &self.name
     }
 }
 
