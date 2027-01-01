@@ -187,8 +187,11 @@ so the reader selects the routing keys declared by the projector's event type.
 
 Honor the [`EventFilter`][event-filter]'s `stream_prefix()` or
 `stream_pattern()` when present. Compare a prefix literally and
-case-sensitively, including `_` and `%`. A pattern is a glob with `*`, `?`
-and character classes; its type has a `matches` method.
+case-sensitively, including `_` and `%`. Match the whole stream ID exactly
+as `StreamPattern::matches` does. For example, `[!0]` excludes `0`, `[^0]`
+selects `^` or `0`, and `**/x` includes `x` as well as `a/x`. A database's
+native glob or regex operator may use different rules. The contract suite
+compares your reader's selections with the Rust matcher.
 
 Use `filter.event_type_names::<E>()` for the routing keys. It returns the
 explicit override alone or, by default, the current and previous names of

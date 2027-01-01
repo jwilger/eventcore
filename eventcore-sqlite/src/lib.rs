@@ -590,6 +590,8 @@ impl SqliteEventStore {
     /// over, with `PRAGMA key` first on an encrypted database. Build the
     /// connection with the re-exported [`rusqlite`] so that its type matches.
     /// The schema is not created; call [`migrate`](Self::migrate) next.
+    /// Pattern reads reserve the connection-local `eventcore_stream_matches`
+    /// scalar function (one argument).
     ///
     /// # Examples
     ///
@@ -1129,11 +1131,10 @@ impl EventReader for SqliteEventStore {
     /// and by stream, and the page limit counts selected rows.
     ///
     /// A stream prefix is literal and case-sensitive, including `_` and `%`.
-    /// A stream pattern is matched with SQLite's `GLOB`,
-    /// which negates a character class with `^` and not with `!`. A class
-    /// written `[!...]` therefore matches `!` and the listed characters
-    /// instead of excluding them ([#144](https://github.com/jwilger/eventcore/issues/144)). A filter
-    /// never carries both.
+    /// A stream pattern uses the same `glob` matcher as
+    /// [`StreamPattern::matches`](eventcore_types::StreamPattern::matches),
+    /// not SQLite's `GLOB` dialect. A connection-local scalar function runs
+    /// the compiled pattern before `LIMIT`.
     ///
     /// # Errors
     ///
@@ -1164,8 +1165,6 @@ impl EventReader for SqliteEventStore {
             page.after_position().map(|p| p.into_inner().to_string());
         let limit = page.limit().into_inner() as i64;
         let prefix = filter.stream_prefix().map(|p| p.as_ref().to_string());
-        // Glob pattern pushdown uses SQLite's native GLOB operator (ADR-0047).
-        let pattern = filter.stream_pattern().map(|p| p.as_ref().to_string());
         let rows = tokio::task::spawn_blocking(move || {
             let names = filter.event_type_names::<E>();
             let conn = conn.blocking_lock();
@@ -1187,9 +1186,28 @@ impl EventReader for SqliteEventStore {
             if let Some(pfx) = &prefix {
                 conditions.push(format!("instr(stream_id, ?{}) = 1", param_values.len() + 1));
                 param_values.push(Box::new(pfx.clone()));
-            } else if let Some(pat) = &pattern {
-                conditions.push(format!("stream_id GLOB ?{}", param_values.len() + 1));
-                param_values.push(Box::new(pat.clone()));
+            } else if let Some(pattern) = filter.stream_pattern() {
+                // Own the connection through statement completion: no concurrent
+                // read can replace this predicate while it is in use.
+                use rusqlite::functions::FunctionFlags;
+                let compiled = glob::Pattern::new(pattern.as_ref()).map_err(|error| {
+                    error!(%error, "[sqlite.read_events] invalid stream pattern");
+                    EventStoreError::StoreFailure { operation: Operation::ReadStream }
+                })?;
+                conn.create_scalar_function(
+                    c"eventcore_stream_matches",
+                    1,
+                    FunctionFlags::SQLITE_UTF8.union(FunctionFlags::SQLITE_DIRECTONLY),
+                    move |ctx| {
+                        let id = ctx.get_raw(0).as_str()
+                            .map_err(|e| rusqlite::Error::UserFunctionError(e.into()))?;
+                        Ok(compiled.matches(id))
+                    },
+                ).map_err(|error| {
+                    error!(%error, "[sqlite.read_events] cannot register stream matcher");
+                    EventStoreError::StoreFailure { operation: Operation::ReadStream }
+                })?;
+                conditions.push("eventcore_stream_matches(stream_id)".into());
             }
 
             let mut placeholders = Vec::with_capacity(names.len());

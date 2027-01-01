@@ -205,7 +205,13 @@ and a non-empty list of event type names without duplicates, the values your
 events return from `Event::event_type_name`. List any previous names
 explicitly: this selection does not consult `Event::PREVIOUS_EVENT_TYPE_NAMES`.
 A prefix is literal and case-sensitive, just as in `read_events` and
-`read_event_results`.
+`read_event_results`. All three use `StreamPattern::matches` semantics:
+`[!0]` excludes `0`, `[^0]` selects `^` or `0`, and `**/x` includes `x`.
+
+> **Upgrading from 3.1.0:** Earlier PostgreSQL filters could select the wrong
+> streams for character classes and `**` ([#144](https://github.com/jwilger/eventcore/issues/144)).
+> If that affected your selection, [change its identifier and rebuild](#change-a-selection).
+> Keeping the old progress cannot repair a partially populated read model.
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_backends/postgres_projections.rs:selection}}

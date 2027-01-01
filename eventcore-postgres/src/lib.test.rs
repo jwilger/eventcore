@@ -1,4 +1,8 @@
-use super::{glob_to_anchored_regex, regex_escape};
+use super::{StreamPattern, regex_escape};
+
+fn glob_to_anchored_regex(pattern: &str) -> String {
+    super::glob_to_anchored_regex(&StreamPattern::try_new(pattern).unwrap())
+}
 
 #[test]
 fn star_translates_to_dot_star_anchored() {
@@ -15,13 +19,27 @@ fn question_mark_translates_to_dot() {
 fn character_class_is_preserved() {
     assert_eq!(
         glob_to_anchored_regex("account-[0-9]*"),
-        "^account-[0-9].*$"
+        r"^account-[\U00000030-\U00000039].*$"
     );
 }
 
 #[test]
 fn negated_character_class_uses_caret() {
-    assert_eq!(glob_to_anchored_regex("account-[!0-9]"), "^account-[^0-9]$");
+    assert_eq!(
+        glob_to_anchored_regex("account-[!0-9]"),
+        r"^account-[^\U00000030-\U00000039]$"
+    );
+}
+
+#[test]
+fn glob_class_equates_literal_separators_only_on_windows() {
+    for separator in ['/', '\\'] {
+        assert_eq!(super::glob_class(&[separator], false, true), r"[/\\]");
+        assert_eq!(
+            super::glob_class(&[separator], false, false),
+            format!(r"[\U{:08x}]", separator as u32)
+        );
+    }
 }
 
 #[test]

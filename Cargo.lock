@@ -853,6 +853,7 @@ dependencies = [
  "eventcore-types",
  "fs4",
  "futures",
+ "glob",
  "rusqlite",
  "serde",
  "serde_json",

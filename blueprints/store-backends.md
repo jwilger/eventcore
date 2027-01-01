@@ -140,14 +140,15 @@ Each backend pushes the predicate down to its query layer (ADR-0047):
 
 | Backend    | Prefix                       | Glob pattern                                       |
 | ---------- | ---------------------------- | -------------------------------------------------- |
-| PostgreSQL | `starts_with(stream_id, $n)` | `stream_id ~ $n` (anchored, injection-safe regex)  |
-| SQLite     | `instr(stream_id, ?) = 1`    | `stream_id GLOB ?` (native POSIX glob)             |
+| PostgreSQL | `starts_with(stream_id, $n)` | `stream_id COLLATE "C" ~ $n` (anchored regex)      |
+| SQLite     | `instr(stream_id, ?) = 1`    | `eventcore_stream_matches(stream_id)` (Rust glob)  |
 | In-memory  | `starts_with`                | `StreamPattern::matches` (in-process, before take) |
 | File       | `starts_with`                | `StreamPattern::matches` (in-process, before take) |
 
-The Postgres glob→regex translation maps `*`→`.*`, `?`→`.`, keeps `[...]` character
-classes (`[!`→`[^`), escapes all regex metacharacters in literal segments, and
-anchors with `^...$`. Postgres and SQLite build their `read_events` query
+Both Postgres readers use one translator. It parses glob classes and ranges,
+encodes their members as character escapes, and lets `**/` match zero components.
+SQLite compiles the same glob as `StreamPattern::matches` once per pattern read.
+Postgres and SQLite build their `read_events` query
 dynamically so prefix XOR pattern + cursor + event_type compose without a
 combinatorial set of hand-written query strings.
 

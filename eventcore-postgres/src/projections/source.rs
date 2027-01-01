@@ -15,7 +15,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use super::migration::run_component_migration;
-use crate::PostgresConfig;
+use crate::{PostgresConfig, glob_to_anchored_regex};
 
 const DELIVERY_SOURCE_COMPONENT: &str = "delivery-source";
 const DELIVERY_SOURCE_VERSION: i64 = 1;
@@ -269,8 +269,8 @@ impl ProjectionSource for PostgresProjectionSource {
             }
             ProjectionStreamFilter::Pattern(pattern) => {
                 let _ = query
-                    .push(" AND events.stream_id ~ ")
-                    .push_bind(glob_to_anchored_regex(pattern.as_ref()));
+                    .push(" AND events.stream_id COLLATE \"C\" ~ ")
+                    .push_bind(glob_to_anchored_regex(pattern));
             }
         }
 
@@ -392,57 +392,4 @@ fn i64_from_position(value: DeliveryPosition) -> Result<i64, PostgresProjectionS
             detail: error.to_string(),
         }
     })
-}
-
-fn glob_to_anchored_regex(glob: &str) -> String {
-    let mut regex = String::with_capacity(glob.len() + 2);
-    regex.push('^');
-
-    let mut chars = glob.chars().peekable();
-    while let Some(character) = chars.next() {
-        match character {
-            '*' => regex.push_str(".*"),
-            '?' => regex.push('.'),
-            '[' => {
-                let mut class = String::new();
-                let mut closed = false;
-                let negated = matches!(chars.peek(), Some('!'));
-                if negated {
-                    let _ = chars.next();
-                    class.push('^');
-                }
-                for class_character in chars.by_ref() {
-                    if class_character == ']' {
-                        closed = true;
-                        break;
-                    }
-                    class.push(class_character);
-                }
-                if closed {
-                    regex.push('[');
-                    for (index, class_character) in class.chars().enumerate() {
-                        if !negated && index == 0 && class_character == '^' {
-                            regex.push_str("\\^");
-                        } else if class_character == '\\' {
-                            regex.push_str("\\\\");
-                        } else {
-                            regex.push(class_character);
-                        }
-                    }
-                    regex.push(']');
-                } else {
-                    regex.push_str("\\[");
-                    regex.push_str(&class);
-                }
-            }
-            '\\' | '^' | '$' | '.' | '+' | '(' | ')' | '|' | '{' | '}' => {
-                regex.push('\\');
-                regex.push(character);
-            }
-            other => regex.push(other),
-        }
-    }
-
-    regex.push('$');
-    regex
 }

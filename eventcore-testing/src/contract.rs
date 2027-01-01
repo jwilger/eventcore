@@ -2228,6 +2228,8 @@ where
 /// character from the set.
 ///
 /// The pattern `account-[0-9]*` must match `account-7-…` and not `account-a-…`.
+/// Also compares class punctuation, ranges and recursive components against
+/// [`StreamPattern::matches`] so backends cannot substitute a different dialect.
 pub async fn test_stream_pattern_char_class<F, S>(make_store: F) -> ContractTestResult
 where
     F: Fn() -> S + Send + Sync + Clone + 'static,
@@ -2302,6 +2304,81 @@ where
         ));
     }
 
+    // Given punctuation, Unicode and paths that distinguish glob dialects,
+    let mut streams = Vec::new();
+    let mut writes = StreamWrites::new();
+    for suffix in [
+        "0", "1", "!", "^", "a", "B", "\\", "d", "-", ":", "é", "💡", "x", "a/x", "a/b/x", "ax",
+        "a/", "a/b",
+    ] {
+        let id = StreamId::try_new(format!("{run}/{suffix}"))
+            .map_err(|e| ContractTestFailure::assertion(SCENARIO, e.to_string()))?;
+        writes = register_contract_stream(SCENARIO, writes, &id, StreamVersion::new(0))?;
+        streams.push(id);
+    }
+    for id in &streams {
+        writes = append_contract_event(SCENARIO, writes, id)?;
+    }
+    let _ = store
+        .append_events(writes)
+        .await
+        .map_err(|e| ContractTestFailure::store_error(SCENARIO, "append_events", e))?;
+
+    // When reading these streams through a backend's query language,
+    for glob in [
+        "[!0]",
+        "[^0]",
+        "[!-0]",
+        r"[\d]",
+        r"[a\-]",
+        "[[:alpha:]]",
+        "[]0]",
+        "[!]0]",
+        "[0-9-]",
+        "[a-z]",
+        "[à-ÿ]",
+        "[💡]",
+        "[z-a]",
+        "[!z-a]",
+        "[z-a0]",
+        // PostgreSQL cannot bind a literal NUL in a text parameter.
+        "x\0",
+        "[\x000]",
+        // *x includes ax; */x requires the separator; **/x also includes x.
+        "*x",
+        "*/x",
+        "**/x",
+        "a/**/x",
+        "a/**",
+        "?",
+    ] {
+        let pattern = StreamPattern::try_new(format!("{run}/{glob}"))
+            .map_err(|e| ContractTestFailure::assertion(SCENARIO, e.to_string()))?;
+        let mut expected: Vec<_> = streams
+            .iter()
+            .map(StreamId::as_ref)
+            .filter(|id| pattern.matches(id))
+            .collect();
+        let events = store
+            .read_events::<ContractTestEvent>(EventFilter::pattern(pattern), page)
+            .await
+            .map_err(|_| {
+                ContractTestFailure::assertion(SCENARIO, format!("read failed for {glob:?}"))
+            })?;
+        let mut actual: Vec<_> = events
+            .iter()
+            .map(|(event, _)| event.stream_id().as_ref())
+            .collect();
+        // Then compare membership, not the order of independent streams.
+        expected.sort();
+        actual.sort();
+        if actual != expected {
+            return Err(ContractTestFailure::assertion(
+                SCENARIO,
+                format!("{glob:?}: expected {expected:?}, got {actual:?}"),
+            ));
+        }
+    }
     Ok(())
 }
 

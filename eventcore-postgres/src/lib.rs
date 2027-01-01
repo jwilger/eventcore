@@ -226,7 +226,7 @@ use eventcore_types::{
     CheckpointStore, CommandStateReplayCheckpoint, CommandStateSnapshot, CommandStateSnapshotId,
     Event, EventDecodeError, EventFilter, EventPage, EventRead, EventReader, EventStore,
     EventStoreError, EventStream, EventStreamSlice, Operation, ProjectorCoordinator, StreamId,
-    StreamPosition, StreamVersion, StreamWrites,
+    StreamPattern, StreamPosition, StreamVersion, StreamWrites,
 };
 use futures::StreamExt;
 use nutype::nutype;
@@ -995,8 +995,9 @@ impl EventReader for PostgresEventStore {
     /// and by stream, and the page limit counts selected rows.
     ///
     /// A stream prefix is literal and case-sensitive, including `_` and `%`.
-    /// A stream pattern is translated to an
-    /// anchored regular expression, in which `*` also matches `/`.
+    /// Both this reader and the transactional source translate a pattern
+    /// to an anchored regex with C collation for [`StreamPattern::matches`]
+    /// semantics, including `[!...]` negation and recursive `**` components.
     ///
     /// # Errors
     ///
@@ -1030,9 +1031,7 @@ impl EventReader for PostgresEventStore {
         // regex matched with the `~` operator (ADR-0047). The translation
         // escapes all regex metacharacters in literal segments so user input
         // cannot inject regex syntax.
-        let pattern_regex = filter
-            .stream_pattern()
-            .map(|p| glob_to_anchored_regex(p.as_ref()));
+        let pattern_regex = filter.stream_pattern().map(glob_to_anchored_regex);
 
         // Build the query dynamically so prefix XOR pattern, the optional
         // cursor, and the event_type predicate compose without a combinatorial
@@ -1052,7 +1051,9 @@ impl EventReader for PostgresEventStore {
                 .push_bind(prefix.as_ref())
                 .push(")");
         } else if let Some(regex) = pattern_regex {
-            let _ = builder.push(" AND stream_id ~ ").push_bind(regex);
+            let _ = builder
+                .push(" AND stream_id COLLATE \"C\" ~ ")
+                .push_bind(regex);
         }
 
         let _ = builder.push(" ORDER BY event_id LIMIT ").push_bind(limit);
@@ -1082,62 +1083,70 @@ impl EventReader for PostgresEventStore {
     }
 }
 
-/// Translate a POSIX glob pattern into an anchored POSIX regular expression
-/// suitable for PostgreSQL's `~` operator (ADR-0047).
-///
-/// Mapping:
-/// - `*` → `.*` (matches any sequence, including the `/` separator)
-/// - `?` → `.` (matches exactly one character)
-/// - `[...]` / `[!...]` → a regex character class (`[!` is normalized to the
-///   regex negation `[^`); the class contents are copied verbatim so ranges
-///   like `[0-9]` and `[a-z]` work, while a closing `]` ends the class
-/// - every other character is a literal and is regex-escaped
-///
-/// The result is anchored with `^...$` so the whole stream ID must match,
-/// mirroring `glob::Pattern::matches`. Because the pattern has already been
-/// validated as a compilable `glob::Pattern`, brackets are balanced; a stray
-/// `[` (impossible for a valid pattern) is treated as a literal.
-fn glob_to_anchored_regex(glob: &str) -> String {
-    let mut regex = String::with_capacity(glob.len() + 2);
-    regex.push('^');
-
+/// Both readers bind this expression with C collation so ranges use code
+/// point order, independent of the database's default locale (ADR-0047).
+fn glob_to_anchored_regex(glob: &StreamPattern) -> String {
+    let mut regex = String::from("^");
     let mut chars = glob.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
+            '*' if chars.next_if_eq(&'*').is_some() => {
+                // Validation admits ** only as a whole component. Its separator
+                // belongs to the wildcard: **/x also selects x at the root.
+                let _ = chars.next_if(|c| std::path::is_separator(*c));
+                if chars.peek().is_none() {
+                    regex.push_str(".*");
+                } else if cfg!(windows) {
+                    regex.push_str(r"(?:.*[/\\])?");
+                } else {
+                    regex.push_str("(?:.*/)?");
+                }
+            }
             '*' => regex.push_str(".*"),
             '?' => regex.push('.'),
             '[' => {
-                // Collect the bracket expression up to the closing ']'.
-                let mut class = String::new();
-                let mut closed = false;
-                if matches!(chars.peek(), Some('!')) {
-                    let _ = chars.next();
-                    class.push('^');
-                }
-                for inner in chars.by_ref() {
-                    if inner == ']' {
-                        closed = true;
-                        break;
-                    }
-                    class.push(inner);
-                }
-                if closed {
-                    regex.push('[');
-                    regex.push_str(&class);
-                    regex.push(']');
-                } else {
-                    // Not a real class (a validated glob never reaches here);
-                    // treat the '[' and collected chars as literals.
-                    regex.push_str(&regex_escape("["));
-                    regex.push_str(&regex_escape(&class));
-                }
+                let negated = chars.next_if_eq(&'!').is_some();
+                // The first member, even ']', is never the closing bracket.
+                let mut members: Vec<_> = chars.next().into_iter().collect();
+                members.extend(chars.by_ref().take_while(|&c| c != ']'));
+                regex.push_str(&glob_class(&members, negated, cfg!(windows)));
             }
+            // PostgreSQL text cannot carry a literal NUL, even in a pattern.
+            '\0' => regex.push_str(r"\U00000000"),
+            #[cfg(windows)]
+            '/' | '\\' => regex.push_str(r"[/\\]"),
             other => regex.push_str(&regex_escape(&other.to_string())),
         }
     }
-
     regex.push('$');
     regex
+}
+
+/// Parse ranges just as `glob` does. Encode members as PostgreSQL character
+/// escapes so punctuation cannot become regex syntax (even inside a class).
+fn glob_class(mut members: &[char], negated: bool, windows: bool) -> String {
+    let mut body = String::new();
+    while let [first, rest @ ..] = members {
+        if let ['-', last, tail @ ..] = rest {
+            if first <= last {
+                body.push_str(&format!(r"\U{:08x}-\U{:08x}", *first as u32, *last as u32));
+            }
+            members = tail;
+        } else {
+            match first {
+                '/' | '\\' if windows => body.push_str(r"/\\"),
+                _ => body.push_str(&format!(r"\U{:08x}", *first as u32)),
+            }
+            members = rest;
+        }
+    }
+    match (body.is_empty(), negated) {
+        // Descending ranges are empty in glob, but invalid in PostgreSQL.
+        (true, false) => "(?!)".into(),
+        (true, true) => ".".into(),
+        (false, false) => format!("[{body}]"),
+        (false, true) => format!("[^{body}]"),
+    }
 }
 
 /// Escape every POSIX-regex metacharacter in a literal segment so it matches

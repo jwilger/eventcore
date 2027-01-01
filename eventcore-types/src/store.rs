@@ -700,18 +700,20 @@ pub struct StreamPrefix(String);
 ///   `/`, which is an ordinary character here;
 /// - `?` matches exactly one character;
 /// - `[...]` matches one character from a set or range, such as `[0-9]`;
-/// - `[!...]` matches one character that is not in the set or range.
+/// - `[!...]` matches one character that is not in the set or range;
+/// - `**` as a whole path component matches recursively: `**/x` includes
+///   both `x` and `a/b/x`.
 ///
-/// The SQLite backend passes the pattern to `GLOB`, which reads `!` in a
-/// class as an ordinary character, so a negated class selects different
-/// streams there than on the other backends
-/// ([#144](https://github.com/jwilger/eventcore/issues/144)).
+/// All backends follow `glob::Pattern::matches`, case-sensitively, before
+/// applying the page limit. Only `!` negates a class: `[^0]` selects `^`
+/// or `0`. A backslash does not introduce a regex escape. On Windows, the
+/// matcher treats `/` and `\` as interchangeable separators.
 ///
 /// `StreamPattern::try_new` trims whitespace and rejects an empty value, a
 /// value longer than 255 characters, and any text that the `glob` crate
-/// cannot compile, such as the unclosed class `copy-[`. Because a
-/// [`StreamId`] cannot contain a metacharacter, a pattern without one matches
-/// a single stream.
+/// cannot compile, such as the unclosed class `copy-[`. A pattern without
+/// metacharacters compares the entire [`StreamId`] literally, subject to
+/// the Windows separator rule above.
 ///
 /// # Examples
 ///
@@ -728,6 +730,9 @@ pub struct StreamPrefix(String);
 /// assert!(first_ten.matches("copy-0007"));
 /// assert!(!first_ten.matches("copy-0042"));
 ///
+/// let others = StreamPattern::try_new("copy-[!0]")?;
+/// assert!(others.matches("copy-1"));
+/// assert!(!others.matches("copy-0"));
 /// assert!(StreamPattern::try_new("copy-[").is_err());
 /// # Ok(())
 /// # }

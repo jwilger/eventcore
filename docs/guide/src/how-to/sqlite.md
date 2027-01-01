@@ -167,6 +167,16 @@ backend: delivery is at least once, and batch mode reads pages of up to
 to drain a large backlog. Use it to [keep following new writes](projections-in-production.md#start-the-projector-as-a-task)
 after catching up.
 
+For direct `EventReader` calls, `EventFilter::pattern` reserves the
+one-argument function `eventcore_stream_matches` on the connection, including
+one you supply. It runs the Rust matcher before the page limit, not native
+SQLite `GLOB`. For example, `copy-[!0]` includes `copy-1` but not `copy-0`.
+
+> **Upgrading from 3.1.0:** If you kept progress for a pattern with a character
+> class or `**`, compare the intended matches with `StreamPattern::matches`.
+> Rebuild affected read models from the beginning: resuming cannot recover
+> earlier omissions or undo unwanted matches ([#144](https://github.com/jwilger/eventcore/issues/144)).
+
 If importing a log, use lowercase, hyphenated UUIDs for `event_id`, just as
 EventCore does. SQLite compares IDs as text. Without hyphens, an ID can sort
 after its own checkpoint and be delivered repeatedly. The reader now rejects
