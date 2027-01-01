@@ -22,10 +22,10 @@ guide applies.
 `Projector::name` is the key of the projector's checkpoint and of its
 leadership lock. Two projectors with one name share a checkpoint and compete
 for the same lock, whatever they build, so give every read model its own
-name. Changing a name abandons the old checkpoint and starts again from the
-first event, which is how you [rebuild](#rebuild-a-read-model) on purpose and
-by accident. Use a constant that is the same in every process and release,
-never a type name or a hostname.
+name. Switching to an unused name starts the projector at the first event,
+which can [rebuild](#rebuild-a-read-model) a model or accidentally apply its
+history twice. Use a constant that is the same in every process and release,
+not a type name or a hostname.
 
 ## Start the projector as a task
 
@@ -63,17 +63,17 @@ can keep the run going indefinitely. If you used to call `run_projection`
 in a loop to drain one page at a time, remove that loop. Use `EventReader`
 directly if you need to limit a job to one page.
 
-Continuous mode uses the same page size. After processing a nonempty page
-it sleeps for `poll_interval` (100 ms by default), and after
-a poll that returned none it sleeps for `empty_poll_backoff` (50 ms by
-default). The second replaces the first where its name suggests it adds to
-it, a known defect ([#96](https://github.com/jwilger/eventcore/issues/96)),
-so with the defaults ten idle projections can make about two hundred page
-reads a second, plus leadership checks on PostgreSQL. Set both values
-yourself. `empty_poll_backoff` controls the delay before an idle runner polls
-again. `poll_interval` caps a projection that is behind at one page per
-interval, so lower it to work through a backlog. The other settings are in
-[Configuration and defaults](../concepts/projections.md#configuration-and-defaults).
+Continuous mode reads again immediately after a full page of 1,000 events.
+After 1–999 events it waits `poll_interval` (100 ms by default). After an
+empty page it waits `empty_poll_backoff` (1 second by default) **instead**.
+Set either delay to zero to poll immediately in that case. A zero idle delay
+can keep the store busy even when no one is writing.
+
+**Upgrading from 3.1.0:** the default idle wait rose from 50 ms to 1 second.
+If that is too long for the first update after a quiet period, set
+`empty_poll_backoff` explicitly. Full pages no longer incur a delay, so
+`poll_interval` no longer throttles a large backlog. Check the load on the
+store during catch-up. See [Configuration and defaults](../reference/configuration.md#projectionconfig).
 
 ## Supervise the task
 
@@ -125,9 +125,9 @@ standby loop and return other errors to the supervisor:
 ```
 
 Once the lock is free, the standby that acquires it resumes from the stored
-checkpoint. The projector is built afresh for each attempt because
-`run_projection` consumes it. Takeover is useful only if the read model
-outlives the instance that built it; see
+checkpoint by default. The projector is built afresh for each attempt because
+`run_projection` consumes it. To resume, the standby needs the same read
+model. If it starts with an empty one, it must replay instead; see
 [the next section](#keep-the-read-model-and-the-checkpoint-together).
 
 [How far the lock reaches](../concepts/projections.md#leadership) depends on
@@ -152,7 +152,7 @@ an external effect, so [make replay safe](#make-apply-idempotent).
 
 ## Keep the read model and the checkpoint together
 
-The runner resumes from the stored checkpoint and cannot notice that the read
+By default the runner resumes from the stored checkpoint. It cannot tell that the read
 model it is feeding is not the one the checkpoint describes. Where the
 checkpoint lives is fixed by the backend:
 
@@ -163,15 +163,15 @@ checkpoint lives is fixed by the backend:
 | File | `<root>/checkpoints/<hex of the projector's name>.json` | Yes |
 | In-memory | Inside the store value | No |
 
-(The schema calls a projector a subscription.) A read model in process
-memory on a durable backend is therefore wrong after every restart: it is
-empty and the checkpoint says it is current. Store the read model durably,
-ideally in the same database as the checkpoint. For a read model you do want
-in memory, give the projector a name that is new in each process, such as a
-fixed prefix plus an identifier generated at startup, so that it has no
-checkpoint and replays from the first event. That leaves one unused
-checkpoint record behind per process start, and every instance leads its own
-projector.
+The schema calls a projector a subscription. Store the read model durably,
+ideally in the same database as the checkpoint. Otherwise a restart can
+leave you with an empty model and a checkpoint that says it is current.
+
+For a model kept in process memory against a durable store, use
+[`.from_beginning()`](#rebuild-a-read-model) **on every restart** with an
+empty model. You no longer need a fresh name on each restart. Leadership
+still allows only one runner per name at a time: a standby does not get its
+own copy of the leader's model.
 
 After each successful `apply` or explicit skip, the runner must save that
 position before processing the next event. If the save fails, it retries
@@ -229,7 +229,7 @@ choice between the other two:
 | --- | --- | --- |
 | `Retry` | The fault is outside the event and likely to pass | Everything behind the event waits: 700 ms across three retries by default, then the run fails |
 | `Fatal` | A wrong read model is worse than a stale one | The projection stops at that event on every start until code changes, and the read model goes stale for everyone |
-| `Skip` | The read model is acceptable without this event | The runner warns and saves the position. Once saved, a restart will not revisit the event. |
+| `Skip` | The read model is acceptable without this event | The runner warns and saves the position. Resuming from it will not revisit the event. |
 
 `on_error` receives the error, the position and the retry count, not the
 event. Include enough context in the error to diagnose a failure, but keep
@@ -244,8 +244,9 @@ runs for it. The runner calls `Projector::on_decode_error` with an
 `&EventDecodeError` containing the position, stream ID, stored type name and
 decoder detail. The default `DecodeFailureStrategy::Fatal` stops the run
 with `ProjectionError::Failed`. Earlier events on the page stay checkpointed;
-the bad event and everything after it remain pending. Fix the decoder and
-restart under the same name.
+the runner does not checkpoint the bad event. Fix the decoder and retry
+under the same name. If you were [rebuilding in place](#rebuild-in-place),
+keep `from_beginning()` enabled and start again with an empty model.
 
 Return `DecodeFailureStrategy::Skip` only if you know the read model is
 correct without that event. The runner warns and saves its position before
@@ -257,10 +258,41 @@ copy on the shelf.
 ## Rebuild a read model
 
 Rebuild when a change to `apply` alters what past events should have
-produced, or when the read model is lost or wrong. `run_projection` has no
-reset operation, and the checkpoint interface can only load and save a
-position ([#74](https://github.com/jwilger/eventcore/issues/74)). On every
-backend you can rebuild under a new name, with no downtime:
+produced, or when the read model is lost or wrong. For PostgreSQL's
+**transactional** runner use [reset and replay](postgres-transactional-projections.md#reset-and-replay).
+The following procedures are for `run_projection`. Neither fixes
+[UUID ordering](../concepts/projections.md#ordering-and-the-postgresql-caveat).
+For a file store, [check the local history first](file-store.md#recover-a-file-projection).
+
+### Rebuild in place
+
+After 3.1.0 you can keep the projector's name. Stop every instance, including
+standbys, and keep other writers out of the model until the rebuild finishes.
+Take the model out of service and clear or recreate it, including any stored
+last-applied position. Suppress or deduplicate external effects. Then run a
+batch with the empty `catalog`:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_howto/projections.rs:replay_from_beginning}}
+```
+
+`ProjectionConfig::default().from_beginning()` skips the checkpoint load for
+this run only. The runner takes leadership as usual and saves each applied
+or explicitly skipped event's position under the guard. It does **not**
+delete the old checkpoint. The first save replaces it, possibly with an
+earlier position.
+
+If the first page is empty, even a successful batch leaves the old position
+in place. So does a failure before the first save. A normal restart could
+then skip the very events you need. Keep `from_beginning()` enabled until
+the rebuild succeeds and has saved progress. Start each replay with an empty
+model. Verify the result before serving it and resuming a durable model with
+the default checkpoint policy.
+
+### Rebuild side by side
+
+To keep the old model available while you rebuild, use a fresh name and
+separate storage:
 
 1. Create empty storage for the new read model beside the existing one.
 2. Start the projector under a new name, in continuous mode, writing to the
@@ -314,21 +346,6 @@ late commits. Fix the cause and start again under another name. The check
 does not show that `apply` did the right thing with each event, and it
 describes one instant: on PostgreSQL an event can still commit afterwards
 at a position the projection has passed.
-
-To rebuild in place under the same name you need downtime for that read model
-and direct access to the checkpoint storage, since no API deletes a
-checkpoint. Stop every instance of the projection, empty the read model,
-remove the checkpoint, and start the projection again:
-
-| Backend | Remove the checkpoint |
-| --- | --- |
-| PostgreSQL, SQLite | `DELETE FROM eventcore_subscription_versions WHERE subscription_name = 'catalog';` |
-| File | Delete the projector's file under `<root>/checkpoints/` |
-| In-memory | Not possible; use a new name or a new store value |
-
-Keep that order. A projection that is still running when its checkpoint
-disappears holds its position in memory and writes the checkpoint back with
-the next event it applies.
 
 ## Shut down gracefully
 

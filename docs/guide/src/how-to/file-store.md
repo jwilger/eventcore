@@ -406,12 +406,9 @@ without adding any multi-parent transaction. Store the generation next to
 the read model to help catch unnoticed changes, but do not wait for it to
 rise before handling a merge.
 
-A replay under a new projector name starts without a checkpoint, but still
-follows this clone's ingestion order. If the model requires canonical stream
-order, rebuild it from stream reads instead. `run_projection` has no supported
-way to reset a checkpoint ([#74](https://github.com/jwilger/eventcore/issues/74);
-[Rebuild a read model](projections-in-production.md#rebuild-a-read-model)
-has the procedure).
+A [replay](#recover-a-file-projection) with `from_beginning()` or a fresh
+projector name still follows this clone's ingestion order. If the model
+requires canonical stream order, rebuild it from stream reads instead.
 
 ## Run a projection
 
@@ -472,11 +469,17 @@ between versions; older readers cannot check the new positions.
 
 1. Stop the projector and close the store before restoring files. Confirm
    that `events/` contains the intended history, then reopen and check `status()`.
-2. Start the projector under a new name with an **empty** read model. Do not
-   reset just the checkpoint and apply history twice to the old model.
-   Suppress external effects during replay or deduplicate them by a stable
-   business identifier. Positions can change on rebuild or upgrade.
-3. Verify the rebuilt model before switching readers to it. For a model that
+2. Start with an **empty** read model isolated from other writers. Discard
+   any last-applied position with the old model. Suppress external effects
+   during replay or deduplicate them by a stable business identifier.
+   Positions can change on rebuild or upgrade.
+3. Use a fresh projector name or [rebuild in place](projections-in-production.md#rebuild-in-place)
+   with `from_beginning()`. This bypasses the old cursor, not the need for a
+   healthy ingestion log. The first applied or skipped position saved under
+   leadership replaces the old cursor. If no save happens, even on an empty
+   successful run, the old cursor is still there. Keep the flag set until a
+   successful rebuild saves a new position.
+4. Verify the rebuilt model before switching readers to it. For a model that
    needs canonical order, use stream reads instead of the global reader.
 
 With `Full`, the store flushes `index/ingestion.log` and `index/` before

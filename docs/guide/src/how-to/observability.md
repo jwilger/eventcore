@@ -59,6 +59,11 @@ not a concurrency retry or a failed command.
 | ERROR | `Checkpoint save retries exhausted` | `projector`, `position`, `error` | The runner stops without processing the next event |
 | WARN | `failed to release projection leadership` | `error` (display text) | The coordinator's `release` failed. The runner returns the original success or error |
 
+`consecutive_failures` counts failed reads starting at one; `max_failures`
+is the number of retries allowed. Expect a warning even for the final failed
+read. After 3.1.0 the counter no longer overflows when the retry limit is
+`u32::MAX`.
+
 With `PostgresEventStore` the runner logs `run_projection on PostgreSQL is
 deprecated` at WARN with `projector` once per call, before acquiring leadership.
 It cannot detect which events a UUID checkpoint has missed. See
@@ -252,8 +257,11 @@ measure each distinct name, including the current one. With a positive
 checkpoint. It does not prove every earlier event was applied: an explicit
 skip advances the checkpoint too, and on PostgreSQL an event can commit
 at a lower position because of overlapping writes or clock skew ([#67](https://github.com/jwilger/eventcore/issues/67)).
-[Rebuild a read model](projections-in-production.md#rebuild-a-read-model)
-shows a stricter check.
+During a [rebuild in place](projections-in-production.md#rebuild-in-place),
+`from_beginning()` leaves the old checkpoint visible until the first save.
+Lag can read zero before replay starts, then jump as an earlier position
+replaces the old one. [Count applied events](projections-in-production.md#rebuild-side-by-side)
+for a stricter check.
 
 To investigate a decode failure, call `read_event_results` with the
 projector's event type and the same filter and page. The shipped readers

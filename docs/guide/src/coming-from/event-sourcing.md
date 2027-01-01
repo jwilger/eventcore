@@ -186,15 +186,21 @@ the command.
 ### Projections poll, one event at a time
 
 [`run_projection`] takes leadership for the projector's name, loads its
-checkpoint and reads pages of up to 1,000 events whose stored type name
+checkpoint by default and reads pages of up to 1,000 events whose stored type name
 matches the current or [previous names](../how-to/schema-evolution.md#recover-history-written-under-an-earlier-name)
 of the projector's event type. Batch mode, the default,
 reads until a page comes back empty. There is no high-water mark: sustained
-writes can keep a batch running indefinitely. Continuous mode sleeps after
-each page, empty or not, and polls again.
+writes can keep a batch running indefinitely. Continuous mode polls again
+immediately after a full page. By default it waits 100 ms after a shorter
+nonempty page and 1 second instead after an empty page.
 
-A selected payload that cannot be decoded stops the run by default, with the
-checkpoint still before that row. Only an explicit `Skip` from
+To [rebuild](../how-to/projections-in-production.md#rebuild-a-read-model),
+`from_beginning()` skips the checkpoint load for one run without giving up
+leadership or per-event saves. Start with an empty, isolated read model.
+Until the first save the old checkpoint is still there.
+
+A selected payload that cannot be decoded stops the run by default without
+checkpointing that row. Only an explicit `Skip` from
 `Projector::on_decode_error` lets the runner warn and checkpoint it without
 calling `apply`. If a checkpoint write fails, the runner retries only the
 save and stops when retries run out. A restart can still repeat an update:

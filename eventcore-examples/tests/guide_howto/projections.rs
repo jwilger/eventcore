@@ -25,7 +25,7 @@ use crate::support::{acquire, date, join, lend, wait_for};
 fn catalog_config() -> ProjectionConfig {
     ProjectionConfig::default()
         .continuous()
-        // Pause after a poll that returned events.
+        // Pause after a short, nonempty page.
         .poll_interval(Duration::from_millis(10))
         // Pause after a poll that returned none.
         .empty_poll_backoff(Duration::from_millis(10))
@@ -408,6 +408,30 @@ async fn the_catalog_projector_gives_the_same_result_when_events_repeat() {
 
     // Then: the catalog is unchanged, because each event sets a value
     assert_eq!(*catalog.read().expect("catalog lock"), before);
+}
+
+#[tokio::test]
+async fn replay_rebuilds_a_lost_catalog_under_the_same_name() -> Result<(), ProjectionError> {
+    // Given a saved checkpoint and a lost catalog
+    let store = InMemoryEventStore::new();
+    let dune = acquire(&store, "7", "Dune").await;
+    run_once(CatalogProjector::new("catalog", empty_catalog()), &store).await;
+
+    // When rebuilding into an empty model
+    let rebuilt = empty_catalog();
+    let catalog = CatalogProjector::new("catalog", Arc::clone(&rebuilt));
+    // ANCHOR: replay_from_beginning
+    run_projection(
+        catalog,
+        &store,
+        ProjectionConfig::default().from_beginning(),
+    )
+    .await?;
+    // ANCHOR_END: replay_from_beginning
+
+    // Then the original copy is visible again
+    assert!(rebuilt.read().expect("catalog lock").contains_key(&dune));
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

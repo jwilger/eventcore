@@ -211,8 +211,9 @@ a human which operation failed:
   save failed after the read model changed, a restart can repeat the update.
   See [Checkpoints](projections.md#checkpoints-and-the-delivery-guarantee).
 
-A terminal decode or `apply` failure leaves the checkpoint before that row.
-Restarting without fixing an incompatible payload or a permanent projector
-error will stop at the same place.
+A terminal decode or `apply` failure does not checkpoint that row. Fix the
+cause before restarting. During a [rebuild](projections.md#rebuilding-a-read-model)
+with `from_beginning()`, failure before the first save leaves the **old**
+checkpoint intact. A default restart could skip the failed row.
 
 [#64]: https://github.com/jwilger/eventcore/issues/64

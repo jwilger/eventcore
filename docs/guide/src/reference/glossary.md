@@ -64,8 +64,7 @@ event that existed when it started. See
 `CommandError::BusinessRuleViolation`. See [Errors](../concepts/errors.md).
 
 **Checkpoint.** The position of the last event a projector finished with,
-stored under the projector's name so that a later run resumes where the
-previous one stopped. See
+stored under the projector's name. By default the next run resumes there. See
 [Projections](../concepts/projections.md#checkpoints-and-the-delivery-guarantee).
 
 **Clone.** A git clone of a file store's directory. Each clone that writes has
@@ -326,9 +325,9 @@ such as a table or an in-memory map. Event Modeling also calls it a view. See
 part of the consistency boundary and is version-checked like the others. See
 [Streams and consistency boundaries](../concepts/streams.md#the-consistency-boundary).
 
-**Rebuild.** To apply every event again to an empty read model. A checkpoint
-cannot be reset ([#74](https://github.com/jwilger/eventcore/issues/74)), so
-the rebuilt projector runs under a new name. See
+**Rebuild.** To replay history into an empty read model. Use `from_beginning()`
+to skip the checkpoint load for one `run_projection` call, or use a fresh
+name to build a second model alongside the first. See
 [Projections](../concepts/projections.md#rebuilding-a-read-model).
 
 **Reconciliation.** Recording an explicit decision about a file-store fork.

@@ -133,9 +133,12 @@ read the same history independently, even at the same time. Use a fresh vector
 for each assertion: a collector appends to the vector you give it.
 
 To collect only new events, use `EventCollector::named("loans", collected.clone())`
-for both runs. The second run resumes from the first run's checkpoint, even
-with an empty vector. The two runs share a leadership lock, so run them in
-sequence. Version 3.1.0 used `"event-collector"` for every collector. Specify
+for both runs. By default the second run resumes from the first run's
+checkpoint, even with an empty vector. To reread the whole history under
+that name, use a fresh vector and `ProjectionConfig::default().from_beginning()`.
+The two runs share a leadership lock, so run them in sequence.
+
+Version 3.1.0 used `"event-collector"` for every collector. Specify
 that name only to resume a compatible checkpoint. For the file store,
 [rebuild instead](../how-to/file-store.md#recover-a-file-projection).
 

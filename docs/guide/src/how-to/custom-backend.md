@@ -271,7 +271,13 @@ replaces it. The runner saves after each applied or explicitly skipped
 event. Make `save` cheap and safe to repeat: if a write commits but its
 acknowledgment is lost, the runner retries the same position. It does not
 reapply the event or process the next one while retrying. Exhaustion fails
-the run; a restart resumes from whatever `load` returns.
+the run; by default a restart resumes from whatever `load` returns.
+
+With `from_beginning()` the runner acquires leadership but skips `load`.
+The first guarded save can replace a later position with an earlier one.
+Do not implement saves as a maximum of old and new positions: that would
+hide progress during a [rebuild](projections-in-production.md#rebuild-in-place).
+With no save, the old position remains.
 
 ## Implement `ProjectorCoordinator`
 

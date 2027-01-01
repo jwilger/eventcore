@@ -75,11 +75,12 @@ pub struct FailureContext<'a, E> {
 pub enum FailureStrategy {
     /// End the run with an error.
     ///
-    /// The checkpoint stays before the failed event, so the next run meets
-    /// the same event first. Choose this when continuing would leave the read
-    /// model wrong: it is then stale and visibly stuck, which someone can
-    /// notice and fix. The runner includes the error and position in its
-    /// diagnostic.
+    /// The runner does not save the failed event's position. Ordinary resume
+    /// encounters it again. A replay that fails before saving any progress
+    /// leaves the previous, possibly later checkpoint intact: restart that
+    /// rebuild with `ProjectionConfig::from_beginning`. Choose this strategy
+    /// when continuing would leave the read model wrong. The diagnostic
+    /// includes the error and position.
     Fatal,
 
     /// Give up on this event and continue with the next.
@@ -374,10 +375,10 @@ pub trait Projector: Send + 'static {
     /// same store share one checkpoint, whatever their types. Leadership is
     /// exclusive only while the lock remains valid. After session loss a
     /// successor can start before an in-flight callback finishes.
-    /// A projector whose name changes finds no checkpoint and starts
-    /// again from the first event. That is the only way to rebuild a read
-    /// model today ([#74](https://github.com/jwilger/eventcore/issues/74)), and
-    /// the checkpoint stored under the old name stays behind.
+    /// To rebuild an empty model under the same name, run with
+    /// `ProjectionConfig::from_beginning`. For a side-by-side rebuild,
+    /// use a fresh name and a separate model. The old checkpoint stays
+    /// under the old name.
     fn name(&self) -> &str;
 
     /// Decides what to do with an incompatible selected row. By default the
@@ -944,9 +945,9 @@ impl<T: EventReader + Sync> EventReader for &T {
 /// Remembers, for each projector name, the position of the last event that
 /// projector finished with.
 ///
-/// A projection runner loads the checkpoint when a run starts and resumes
-/// strictly after it, and saves a new one after every event it has applied or
-/// skipped. A backend usually implements the trait on its event store, so
+/// By default `run_projection` loads the checkpoint and resumes strictly
+/// after it. `ProjectionConfig::from_beginning` skips this load. Both modes
+/// save a checkpoint after every applied or explicitly skipped event. A backend usually implements the trait on its event store, so
 /// that checkpoints live with the events. The filesystem backend provides a
 /// separate `FileCheckpointStore`.
 ///
@@ -962,9 +963,9 @@ impl<T: EventReader + Sync> EventReader for &T {
 ///   filesystem backend's `FileCheckpointStore` flushes both file and
 ///   directory by default, independently of the event store's flush policy.
 ///
-/// The trait has no way to delete a checkpoint
-/// ([#74](https://github.com/jwilger/eventcore/issues/74)). `run_projection`
-/// saves each applied or skipped event before continuing. It retries a
+/// Replay does not delete the old position: the first save replaces it,
+/// even if the new position is earlier. If no save occurs, the previous
+/// checkpoint remains. Before continuing, `run_projection` retries a
 /// failed save at the same position up to the configured poll retry limit,
 /// then stops with an error. Make repeated saves of a position idempotent.
 /// The `backend_contract_tests!` macro in `eventcore-testing`

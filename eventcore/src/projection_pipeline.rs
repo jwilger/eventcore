@@ -7,6 +7,8 @@ use eventcore_types::{
 
 use crate::projection::{EventRetryConfig, PollConfig, PollMode, ProjectionError};
 
+const PAGE_SIZE: usize = 1_000;
+
 /// Effects yielded by the projection pipeline state machine.
 #[derive(Debug)]
 pub(crate) enum ProjectionEffect {
@@ -22,6 +24,8 @@ pub(crate) enum ProjectionEffect {
         name: String,
         position: StreamPosition,
     },
+    /// Let other tasks run between pages without waiting on a timer.
+    YieldToScheduler,
     /// Sleep for a given duration.
     Sleep { duration: Duration },
 }
@@ -34,8 +38,8 @@ pub(crate) enum ProjectionEffectResult<E: Event> {
     CheckpointLoaded(Result<Option<StreamPosition>, String>),
     /// Checkpoint saved.
     CheckpointSaved(Result<(), String>),
-    /// Sleep completed.
-    Slept,
+    /// Sleep or cooperative yield completed.
+    Resumed,
 }
 
 /// Step yielded by the projection pipeline.
@@ -98,7 +102,7 @@ enum ProjectionPhase<P: Projector> {
         ctx: P::Context,
         consecutive_failures: u32,
     },
-    /// Waiting for poll interval sleep.
+    /// Waiting for the next poll after a sleep or cooperative yield.
     AwaitingPollSleep {
         last_checkpoint: Option<StreamPosition>,
         ctx: P::Context,
@@ -114,6 +118,25 @@ struct PendingSave<P: Projector> {
     position: StreamPosition,
     retries: u32,
     ctx: P::Context,
+}
+
+impl EventRetryConfig {
+    fn delay_after(&self, retries: u32) -> Duration {
+        // The previous count is the exponent. Every u32 fits exactly in f64.
+        // Casting the product to u128 truncates milliseconds and saturates
+        // infinity. Handle a zero base explicitly rather than computing 0 × ∞.
+        let base = self.retry_delay.as_millis();
+        if base == 0 {
+            return Duration::ZERO;
+        }
+        let factor = self.retry_backoff_multiplier.into_inner();
+        let millis = (base as f64 * factor.powf(f64::from(retries))) as u128;
+        if millis > self.max_retry_delay.as_millis() {
+            return self.max_retry_delay;
+        }
+        // Within the cap, whole seconds fit even for Duration::MAX.
+        Duration::from_secs((millis / 1000) as u64) + Duration::from_millis((millis % 1000) as u64)
+    }
 }
 
 impl<P: Projector> ProjectionPipeline<P>
@@ -181,8 +204,8 @@ where
                 // Let the reader select all routing keys for P::Event in one page.
                 let filter = EventFilter::all();
                 let page = match last_checkpoint {
-                    Some(position) => EventPage::after(position, BatchSize::new(1000)),
-                    None => EventPage::first(BatchSize::new(1000)),
+                    Some(position) => EventPage::after(position, BatchSize::new(PAGE_SIZE)),
+                    None => EventPage::first(BatchSize::new(PAGE_SIZE)),
                 };
 
                 self.phase = ProjectionPhase::AwaitingEvents {
@@ -203,29 +226,22 @@ where
                 if event_index >= events.len() {
                     // All events processed — decide next action
                     let found_events = !events.is_empty();
-                    if self.poll_mode == PollMode::Batch {
-                        if !found_events {
-                            return ProjectionStep::Done(Ok(()));
-                        }
-                        self.phase = ProjectionPhase::PollEvents {
-                            last_checkpoint,
-                            ctx,
-                            consecutive_failures: 0,
-                        };
-                        return self.step();
+                    if self.poll_mode == PollMode::Batch && !found_events {
+                        return ProjectionStep::Done(Ok(()));
                     }
-
-                    let delay = if found_events {
-                        self.poll_config.poll_interval
-                    } else {
-                        self.poll_config.empty_poll_backoff
-                    };
-
                     self.phase = ProjectionPhase::AwaitingPollSleep {
                         last_checkpoint,
                         ctx,
                     };
-                    return ProjectionStep::Yield(ProjectionEffect::Sleep { duration: delay });
+                    if self.poll_mode == PollMode::Batch || events.len() == PAGE_SIZE {
+                        return ProjectionStep::Yield(ProjectionEffect::YieldToScheduler);
+                    }
+                    let duration = if found_events {
+                        self.poll_config.poll_interval
+                    } else {
+                        self.poll_config.empty_poll_backoff
+                    };
+                    return ProjectionStep::Yield(ProjectionEffect::Sleep { duration });
                 }
 
                 let (event, position) = match &events[event_index] {
@@ -284,27 +300,15 @@ where
                                 );
                             }
 
-                            let new_retry_count = retry_count + 1;
-                            let base_delay_ms =
-                                self.event_retry_config.retry_delay.as_millis() as f64;
-                            let multiplier = self
-                                .event_retry_config
-                                .retry_backoff_multiplier
-                                .into_inner();
-                            let delay_ms =
-                                base_delay_ms * multiplier.powi(new_retry_count as i32 - 1);
-                            let delay = Duration::from_millis(delay_ms as u64);
-                            let capped_delay = delay.min(self.event_retry_config.max_retry_delay);
-
                             self.phase = ProjectionPhase::AwaitingEventRetrySleep {
                                 events,
                                 event_index,
-                                retry_count: new_retry_count,
+                                retry_count: retry_count + 1,
                                 last_checkpoint,
                                 ctx,
                             };
                             return ProjectionStep::Yield(ProjectionEffect::Sleep {
-                                duration: capped_delay,
+                                duration: self.event_retry_config.delay_after(retry_count),
                             });
                         }
                     }
@@ -372,7 +376,7 @@ where
                         tracing::warn!(
                             projector = self.projector.name(),
                             error = %e,
-                            consecutive_failures = consecutive_failures + 1,
+                            consecutive_failures = u64::from(consecutive_failures) + 1,
                             max_failures = max_failures.get(),
                             "Poll failure reading events"
                         );
@@ -490,3 +494,7 @@ where
         }
     }
 }
+
+#[cfg(test)]
+#[path = "projection_pipeline.test.rs"]
+mod tests;

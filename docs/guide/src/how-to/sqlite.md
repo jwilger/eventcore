@@ -236,7 +236,9 @@ from a corrected copy before resuming.
 
 Checkpoints are rows in `eventcore_subscription_versions`, in the same file
 as the events, so the same backup covers them. The crate also exports
-`SqliteCheckpointStore` if you keep checkpoints in a different file.
+`SqliteCheckpointStore` if you keep checkpoints in a different file. If you
+restore the database without the matching read model, [rebuild in place](projections-in-production.md#rebuild-in-place)
+with `from_beginning()` instead of resuming from the restored checkpoint.
 
 ### Projector leadership
 

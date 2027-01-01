@@ -320,7 +320,11 @@ behind a checkpoint that has already moved past it, and the projector never
 sees its events. Even sequential writes to one stream can do this when the
 second writer's clock runs behind the first writer's. A fresh UUID-ordered
 scan can then return version 2 before version 1. `read_stream` still reads
-by version. The startup warning is not a detector for missed events ([#67]);
+by version. [Replaying with `from_beginning()`](projections-in-production.md#rebuild-in-place)
+skips the legacy checkpoint load but does not change UUID order or reset
+transactional progress.
+
+The startup warning is not a detector for missed events ([#67]);
 [Projections](../concepts/projections.md#ordering-and-the-postgresql-caveat)
 describes the window. This differs from a selected event that fails to
 decode: by default, that [stops the run](projections-in-production.md#when-the-event-cannot-be-decoded)

@@ -6,7 +6,11 @@ use eventcore::sqlite::rusqlite::OptionalExtension;
 use eventcore::sqlite::{
     SqliteCheckpointStore, SqliteConfig, SqliteEventStore, SqliteEventStoreError, rusqlite,
 };
-use eventcore::{ProjectionConfig, RetryPolicy, execute, run_projection};
+use eventcore::{
+    ProjectionConfig, ProjectionError, Projector, RetryPolicy, StreamPosition, execute,
+    run_projection,
+};
+use eventcore_types::CheckpointStore;
 
 use crate::domain::{
     AcquireCopy, Availability, Catalog, CatalogProjector, JoinLibrary, LendCopy, LibraryError,
@@ -193,7 +197,12 @@ async fn the_store_accepts_a_connection_you_configured() -> Result<(), Box<dyn s
 
 #[tokio::test]
 async fn a_projection_resumes_from_its_checkpoint() -> Result<(), Box<dyn std::error::Error>> {
-    let store = SqliteEventStore::in_memory()?;
+    let directory = tempfile::tempdir()?;
+    let config = SqliteConfig {
+        path: directory.path().join("projection.db"),
+        encryption_key: None,
+    };
+    let store = SqliteEventStore::new(config.clone())?;
     store.migrate().await?;
     let catalog = Catalog::default();
     let applied = Arc::new(Mutex::new(0));
@@ -251,6 +260,74 @@ async fn a_projection_resumes_from_its_checkpoint() -> Result<(), Box<dyn std::e
         availability(&catalog, &copy_stream("7")),
         Some(Availability::Out { due: due_day() })
     );
+    // When the process restarts without the catalog, the durable checkpoint remains
+    drop(store);
+    let store = SqliteEventStore::new(config)?;
+    let rebuilt = Catalog::default();
+    let seen = Arc::new(Mutex::new(0));
+    let project = || CatalogProjector::new(&rebuilt, &seen);
+    run_projection(project(), &store, ProjectionConfig::default()).await?;
+    assert_eq!(*seen.lock().expect("counter lock"), 0);
+
+    // Then explicit replay rebuilds under the same name; normal runs resume again
+    run_projection(
+        project(),
+        &store,
+        ProjectionConfig::default().from_beginning(),
+    )
+    .await?;
+    assert_eq!(*seen.lock().expect("counter lock"), 4);
+    assert_eq!(
+        availability(&rebuilt, &copy_stream("7")),
+        Some(Availability::Out { due: due_day() })
+    );
+    run_projection(project(), &store, ProjectionConfig::default()).await?;
+    assert_eq!(*seen.lock().expect("counter lock"), 4);
+
+    // When replay stops at the second event, the first save must have moved
+    // the original checkpoint backwards, not merely ignored it for this run.
+    struct StopAtSecond(Arc<Mutex<Vec<StreamPosition>>>);
+    impl Projector for StopAtSecond {
+        type Event = crate::domain::LibraryEvent;
+        type Context = ();
+        type Error = &'static str;
+
+        fn name(&self) -> &str {
+            "catalog"
+        }
+
+        fn apply(
+            &mut self,
+            _: Self::Event,
+            position: StreamPosition,
+            _: &mut (),
+        ) -> Result<(), Self::Error> {
+            let mut positions = self.0.lock().expect("positions");
+            positions.push(position);
+            if positions.len() == 2 {
+                return Err("interrupt replay");
+            }
+            Ok(())
+        }
+    }
+    let positions = Arc::new(Mutex::new(Vec::new()));
+    let probe = || StopAtSecond(positions.clone());
+    let replay = run_projection(
+        probe(),
+        &store,
+        ProjectionConfig::default().from_beginning(),
+    )
+    .await;
+    assert!(matches!(replay, Err(ProjectionError::Failed(_))));
+    let attempted = positions.lock().expect("positions").clone();
+    assert_eq!(attempted.len(), 2);
+    assert_eq!(store.load("catalog").await?, Some(attempted[0]));
+
+    // Then ordinary resume retries event two and processes the remaining two.
+    run_projection(probe(), &store, ProjectionConfig::default()).await?;
+    let resumed = positions.lock().expect("positions");
+    assert_eq!(resumed.len(), 5);
+    assert_eq!(resumed[2], attempted[1]);
     Ok(())
 }
 

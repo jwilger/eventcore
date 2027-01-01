@@ -120,19 +120,16 @@ resumes after the events that would have filled it. This test completes
 {{#include ../../../../eventcore-examples/tests/library/stores_test.rs:durable_checkpoint}}
 ```
 
-The second run succeeds and the catalog is wrong, permanently: nothing will
-deliver those events to a projector of that name again. The same loss on the
-automation's to-do list is work that is never done. EventCore has no way to
-notice that a read model is not the one its checkpoint describes, and no
-function to move a checkpoint back
-([#74](https://github.com/jwilger/eventcore/issues/74)).
+The second run succeeds and the catalog is wrong. EventCore cannot tell
+that the checkpoint belongs to a model we lost. On the automation's to-do
+list the same mistake means work that is never done.
 
-A read model must therefore last exactly as long as its checkpoint. If the two
-are ever separated, by deleting one file and keeping the other or by changing
-what a read model holds, the way out is a new projector name, which has no
-checkpoint and starts from the first event.
-[Run projections in production](../how-to/projections-in-production.md#keep-the-read-model-and-the-checkpoint-together)
-covers rebuilding a read model in service.
+We can keep the model as long as the checkpoint, or rebuild it. After 3.1.0,
+if you keep the catalog in memory, use `ProjectionConfig::default().from_beginning()`
+with a fresh catalog **on every restart**. That run ignores the old checkpoint
+but saves progress as usual. [Run projections in production](../how-to/projections-in-production.md#rebuild-a-read-model)
+shows how to rebuild safely. For the desk we'll avoid replaying the whole
+library history at startup by keeping the read models on disk.
 
 ## Read models in tables
 

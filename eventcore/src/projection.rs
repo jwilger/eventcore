@@ -16,7 +16,7 @@ use std::time::Duration;
 /// Polling settings of a projection run, taken from [`ProjectionConfig`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PollConfig {
-    /// Sleep after a page that contained events. Continuous mode only.
+    /// Sleep after a nonempty short page. Continuous mode only.
     pub(crate) poll_interval: Duration,
     /// Sleep after an empty page. Used in place of `poll_interval`, not added
     /// to it. Continuous mode only.
@@ -31,7 +31,7 @@ impl Default for PollConfig {
     fn default() -> Self {
         Self {
             poll_interval: Duration::from_millis(100),
-            empty_poll_backoff: Duration::from_millis(50),
+            empty_poll_backoff: Duration::from_secs(1),
             poll_failure_backoff: Duration::from_millis(100),
             max_consecutive_poll_failures: MaxConsecutiveFailures::new(
                 std::num::NonZeroU32::new(5).expect("5 is non-zero"),
@@ -109,9 +109,12 @@ where
         let result = match step {
             ProjectionStep::Done(result) => return result,
             ProjectionStep::Yield(ProjectionEffect::LoadCheckpoint { name }) => {
-                ProjectionEffectResult::CheckpointLoaded(
-                    backend.load(&name).await.map_err(|e| e.to_string()),
-                )
+                let checkpoint = if config.from_beginning {
+                    Ok(None)
+                } else {
+                    backend.load(&name).await.map_err(|e| e.to_string())
+                };
+                ProjectionEffectResult::CheckpointLoaded(checkpoint)
             }
             ProjectionStep::Yield(ProjectionEffect::ReadEvents { filter, page }) => {
                 ProjectionEffectResult::EventsRead(
@@ -129,9 +132,13 @@ where
                         .map_err(|e| e.to_string()),
                 )
             }
+            ProjectionStep::Yield(ProjectionEffect::YieldToScheduler) => {
+                tokio::task::yield_now().await;
+                ProjectionEffectResult::Resumed
+            }
             ProjectionStep::Yield(ProjectionEffect::Sleep { duration }) => {
                 tokio::time::sleep(duration).await;
-                ProjectionEffectResult::Slept
+                ProjectionEffectResult::Resumed
             }
         };
         // Resuming can synchronously apply the next event (including retries).
@@ -205,8 +212,9 @@ pub enum ProjectionError {
 /// | Setting | Default |
 /// | --- | --- |
 /// | Mode | Batch: read until an empty page |
+/// | Starting position | Resume the named checkpoint unless [`from_beginning`](Self::from_beginning) is set |
 /// | [`poll_interval`](Self::poll_interval) | 100 ms |
-/// | [`empty_poll_backoff`](Self::empty_poll_backoff) | 50 ms |
+/// | [`empty_poll_backoff`](Self::empty_poll_backoff) | 1 s |
 /// | [`poll_failure_backoff`](Self::poll_failure_backoff) | 100 ms |
 /// | [`max_consecutive_poll_failures`](Self::max_consecutive_poll_failures) | 5 |
 /// | [`event_retry_max_attempts`](Self::event_retry_max_attempts) | 3 |
@@ -233,7 +241,7 @@ pub enum ProjectionError {
 /// // Drain all available pages, then return.
 /// let batch = ProjectionConfig::default();
 ///
-/// // Follow the store: poll every 250 ms whether or not events arrived,
+/// // Follow the store: wait 250 ms after each less-than-full page,
 /// // tolerate ten failed reads in a row, and retry a failing event twice.
 /// let follow = ProjectionConfig::default()
 ///     .continuous()
@@ -248,6 +256,7 @@ pub enum ProjectionError {
 #[derive(Debug, Clone)]
 pub struct ProjectionConfig {
     continuous: bool,
+    from_beginning: bool,
     poll_interval: Duration,
     empty_poll_backoff: Duration,
     poll_failure_backoff: Duration,
@@ -264,6 +273,7 @@ impl Default for ProjectionConfig {
         let retry_defaults = EventRetryConfig::default();
         Self {
             continuous: false,
+            from_beginning: false,
             poll_interval: poll_defaults.poll_interval,
             empty_poll_backoff: poll_defaults.empty_poll_backoff,
             poll_failure_backoff: poll_defaults.poll_failure_backoff,
@@ -287,26 +297,37 @@ impl ProjectionConfig {
         self
     }
 
-    /// Sets how long a continuous run sleeps after a page that contained
-    /// events. The default is 100 ms.
+    /// Replays from the first selected event instead of loading the saved
+    /// checkpoint. Works in batch and continuous mode. Each call with this
+    /// configuration starts over, under the same leadership lock.
     ///
-    /// The sleep happens even when the page was full, so a continuous run
-    /// applies at most 1,000 events per interval plus the time `apply`
-    /// takes. Lower it, to zero if need be, when rebuilding a large read
-    /// model. Batch mode does not use it.
+    /// Stop other writers and clear or replace the read model first. Use this
+    /// on every restart if the model is in memory but its checkpoint is durable.
+    /// Suppress or deduplicate external effects during replay.
+    ///
+    /// This does not delete the checkpoint. Each successful apply or explicit
+    /// skip saves progress as usual, replacing any old position. If nothing is
+    /// saved (including on an empty read), the old checkpoint remains. Do not
+    /// resume normally until the stored position matches the rebuilt model.
+    pub fn from_beginning(mut self) -> Self {
+        self.from_beginning = true;
+        self
+    }
+
+    /// Sets the delay after a continuous run reads 1 to 999 events. The
+    /// default is 100 ms. A full page prompts another read immediately.
+    /// Batch mode does not use this delay.
     pub fn poll_interval(mut self, interval: Duration) -> Self {
         self.poll_interval = interval;
         self
     }
 
     /// Sets how long a continuous run sleeps after a page that contained no
-    /// events. The default is 50 ms.
+    /// events. The default is 1 second (50 ms in 3.1.0).
     ///
-    /// This delay is used in place of [`poll_interval`](Self::poll_interval)
-    /// and is not added to it, so with the defaults an idle projector polls
-    /// twice as often as a busy one
-    /// ([#96](https://github.com/jwilger/eventcore/issues/96)). Set both
-    /// values deliberately. Batch mode does not use it.
+    /// This delay replaces [`poll_interval`](Self::poll_interval) for that
+    /// poll. Zero requests no delay and can overload an idle store. Batch
+    /// mode does not use it.
     pub fn empty_poll_backoff(mut self, backoff: Duration) -> Self {
         self.empty_poll_backoff = backoff;
         self
@@ -351,11 +372,12 @@ impl ProjectionConfig {
     /// Sets the delay before the first retry of a failed event. The default
     /// is 100 ms.
     ///
-    /// The delay before retry *n*, counting from 1, is this value multiplied
-    /// by the [backoff multiplier](Self::event_retry_backoff_multiplier)
+    /// The delay before retry *n*, counting from 1, is this value in whole
+    /// milliseconds multiplied by the
+    /// [backoff multiplier](Self::event_retry_backoff_multiplier)
     /// raised to *n* − 1, truncated to whole milliseconds and limited by
-    /// [`event_retry_max_delay`](Self::event_retry_max_delay). There is no
-    /// jitter.
+    /// [`event_retry_max_delay`](Self::event_retry_max_delay). A zero base
+    /// stays zero even at the maximum retry count. There is no jitter.
     pub fn event_retry_delay(mut self, delay: Duration) -> Self {
         self.event_retry_delay = delay;
         self
@@ -406,8 +428,8 @@ impl ProjectionConfig {
     }
 }
 
-/// Feeds stored events to a projector, in position order, resuming from the
-/// projector's checkpoint.
+/// Feeds stored events to a projector in position order. By default the run
+/// resumes from the projector's checkpoint.
 ///
 /// A projector builds a read model from events that commands have recorded.
 /// **Deprecated on PostgreSQL only.** This runner can permanently miss events
@@ -435,12 +457,12 @@ impl ProjectionConfig {
 ///    uses the lock session for these checks and checkpoint writes. A lost
 ///    session cannot write progress through another connection, but the check
 ///    cannot fence application code or undo effects already in flight.
-/// 2. **Load the checkpoint** stored under the projector's name. With no
-///    checkpoint the run starts before the first event. The projector's
+/// 2. **Choose the starting position.** Load the named checkpoint unless
+///    [`ProjectionConfig::from_beginning`] was set. With no checkpoint or
+///    on explicit replay the run starts before the first event. The projector's
 ///    `Context` is created with `Default::default()` here and the same value
 ///    is passed to every `apply` call of the run.
-/// 3. **Read a page** of at most 1,000 events that come after the
-///    checkpoint.
+/// 3. **Read a page** of at most 1,000 selected events from that point.
 /// 4. **Apply the page.** Each event is passed to [`Projector::apply`] with
 ///    its position, one at a time and in increasing position. After each
 ///    successful `apply` the event's position is saved as the new
@@ -452,15 +474,16 @@ impl ProjectionConfig {
 ///
 /// # Batch and continuous mode
 ///
-/// In batch mode, the default, the runner immediately reads the next page
+/// During catch-up, both modes yield to the executor between pages without
+/// waiting for a timer. In batch mode, the default, the runner reads again
 /// after each nonempty page. It returns `Ok(())` on the first empty page.
 /// This is not a snapshot: events appended during the run may be included,
 /// and sustained writes can keep the run busy indefinitely.
 ///
 /// In continuous mode, selected with [`ProjectionConfig::continuous`], step 5
-/// sleeps and returns to step 3. The sleep is
-/// [`poll_interval`](ProjectionConfig::poll_interval) after a page that
-/// contained events and
+/// returns to step 3 immediately after a full page. The runner sleeps for
+/// [`poll_interval`](ProjectionConfig::poll_interval) after a short,
+/// nonempty page and
 /// [`empty_poll_backoff`](ProjectionConfig::empty_poll_backoff) after an
 /// empty one. A continuous run never returns `Ok`. It ends only with an
 /// error, and it has no shutdown signal: to stop one, drop or abort its
@@ -504,11 +527,10 @@ impl ProjectionConfig {
 /// It never processes a later event until the save succeeds. Exhaustion
 /// ends the run; the next run may see the same event again.
 ///
-/// The checkpoint and the read model must share a lifetime. A projector
-/// whose read model was lost but whose checkpoint survived resumes after the
-/// checkpoint and never sees the earlier events. No API resets a checkpoint
-/// ([#74](https://github.com/jwilger/eventcore/issues/74)); to rebuild a
-/// read model, run a projector with a new name against an empty one.
+/// If the read model was lost but its checkpoint survived, use
+/// [`ProjectionConfig::from_beginning`] to rebuild an empty model under the
+/// same name. For a side-by-side rebuild, use a fresh name and a separate
+/// model. Neither approach resets the model or undoes external effects.
 ///
 /// # When `apply` fails
 ///
@@ -518,8 +540,9 @@ impl ProjectionConfig {
 /// decides what happens:
 ///
 /// - `Fatal`, the default, ends the run with [`ProjectionError::Failed`].
-///   The checkpoint stays before the event, so every later run meets it
-///   again first.
+///   Ordinary resume encounters the event again. If replay fails before its
+///   first save, the old checkpoint may still be ahead of the event; restart
+///   that rebuild with [`ProjectionConfig::from_beginning`].
 /// - `Skip` logs a warning, saves the event's position as the checkpoint and
 ///   moves on. The event is never applied.
 /// - `Retry` sleeps and calls `apply` again with the same event. The delays

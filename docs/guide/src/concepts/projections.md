@@ -5,8 +5,8 @@ polling runner,
 [`run_projection`](https://docs.rs/eventcore/latest/eventcore/fn.run_projection.html),
 works with every backend and has exact rules for which events a projector
 receives, in what order, how progress is remembered, and what happens when
-applying an event fails. It also has several known defects that can leave a
-read model incomplete without an error, and each is named where it applies.
+applying an event fails. The [ordering limits](#ordering-and-the-postgresql-caveat)
+matter: a late write can leave a read model incomplete without an error.
 The tutorial chapter [Read models](../tutorial/05-read-models.md) comes first.
 
 On PostgreSQL, `run_projection` is deprecated. Use the
@@ -42,8 +42,8 @@ whose projector trait is asynchronous.
 `name(&self)` returns the projector's identity. The runner stores the
 checkpoint under this name and takes the leadership lock under it. Two
 projectors with the same name on the same store share one checkpoint and
-exclude each other, whatever their types. Changing a deployed projector's name
-makes it start again from the first event.
+compete for leadership, whatever their types. Switching to an unused name
+starts the projector at the first event.
 
 Two methods choose what the runner does when it cannot process an event.
 [`on_decode_error`](#when-an-event-cannot-be-decoded) handles a payload that
@@ -69,8 +69,10 @@ shows how to combine them.
    after the projector. It returns `ProjectionError::LeadershipBusy` rather
    than waiting for another holder. If the request itself fails, it returns
    `ProjectionError::CoordinationFailed`.
-2. **Load the checkpoint** stored under the projector's name. If there is
-   none, the run starts before the first event.
+2. **Choose the starting position.** By default the runner loads the checkpoint
+   stored under the projector's name. If there is none, or if you skip the
+   load with [`.from_beginning()`](#rebuilding-a-read-model), the run starts
+   before the first event.
 3. **Read a page.** It asks the store for up to 1,000 events of the
    projector's event type, positioned after the checkpoint. The page size is
    fixed.
@@ -93,20 +95,25 @@ upgrading, remove loops that called `run_projection` once per page. If a job
 relied on returning after 1,000 events, use a bounded `EventReader` read
 instead, or pause writers for a rebuild that must finish.
 
-`.continuous()` selects continuous mode, in which step 5 sleeps and returns to
-step 3 indefinitely. A continuous run returns only on an error. It has no
-shutdown signal: to stop one you drop or abort its future, and
+`.continuous()` keeps polling even after an empty page. In step 5 the runner
+chooses when to read again by the number of selected rows on the page:
+
+| Rows | Wait before the next read |
+| --- | --- |
+| 1,000 | None: the next page may already be full |
+| 1–999 | `poll_interval` (100 ms by default) |
+| 0 | `empty_poll_backoff` (1 second by default) **instead of** `poll_interval` |
+
+During catch-up both modes yield to the executor between pages, so other
+work can proceed even if the store never waits for I/O. There is no timer
+between full pages. With the same 1,001 events, continuous mode
+reads the last event immediately after the first page, waits 100 ms before
+finding the empty page, then waits a second before checking again.
+
+A continuous run returns only on an error. It has no shutdown signal: to
+stop one you drop or abort its future.
 [Run projections in production](../how-to/projections-in-production.md#shut-down-gracefully)
 shows how to do that cleanly.
-
-The sleep is `poll_interval` (100 ms by default) after a page that contained
-events and `empty_poll_backoff` (50 ms) after an empty one. The second
-replaces the first and is not added to it, so with the defaults an idle
-projector polls twice as often as a busy one, a known defect ([#96]). Set both
-values deliberately. The delay after a page
-with events also bounds catch-up speed: a continuous runner processes at most
-1,000 events per `poll_interval` plus the time `apply` takes, so lower it
-when rebuilding a large read model.
 
 ### Configuration and defaults
 
@@ -153,11 +160,11 @@ diagnostic. There is no event to pass to `apply`, so neither `apply` nor
 `on_error` runs for that row.
 
 - `DecodeFailureStrategy::Fatal` (the default) logs an error and returns
-  `ProjectionError::Failed`. The checkpoint stays before the bad row. Restore
-  the ability to decode the payload and restart under the same name.
+  `ProjectionError::Failed`. The runner does not checkpoint the bad row.
+  Restore the ability to decode the payload and retry the run.
 - `DecodeFailureStrategy::Skip` logs a warning and saves the bad row's position
   before continuing. Choose it only if the read model is correct without that
-  fact. A restart after the save will not revisit it.
+  fact. Resuming from the saved checkpoint will not revisit it.
 
 Older runners could silently omit an incompatible event and checkpoint a
 later one. Upgrading does not recover those events. Test the new decoder on
@@ -202,7 +209,7 @@ positions can change after a checkout or rebuild. Use a stable identifier in
 the event to deduplicate external effects across histories, or disable those
 effects when [replaying a file projection](../how-to/file-store.md#recover-a-file-projection).
 
-The checkpoint and the read model must have the same lifetime. The runner
+Resume only with the read model that goes with the checkpoint. The runner
 cannot tell that a read model has been lost:
 
 ```rust,ignore
@@ -213,11 +220,12 @@ With the in-memory store this takes a contrived test, because store,
 checkpoint and read model all vanish together. With a durable store the
 checkpoint survives a restart, so a projector that keeps its read model in
 process memory comes back with an empty model and a checkpoint that says it is
-up to date.
+up to date. Either persist the model too or rebuild it from the beginning on
+every restart.
 [Keep the read model and the checkpoint together](../how-to/projections-in-production.md#keep-the-read-model-and-the-checkpoint-together)
 covers both ways out.
 
-A read model always trails the event store, by the polling delay at least.
+A read model can trail the event store even when the runner never sleeps.
 The events of a command that has returned `Ok` may not be in the read model
 yet, and `execute` returns nothing a caller could wait on.
 [Event sourcing from first principles](../foundations/event-sourcing.md#eventual-consistency)
@@ -233,9 +241,9 @@ holding a reference to the error, the event's position, and a retry count that
 is 0 on the first failure of this event. The projector answers with a
 [`FailureStrategy`](https://docs.rs/eventcore/latest/eventcore/enum.FailureStrategy.html).
 
-`Fatal`, the default, ends the run with `ProjectionError::Failed`. The
-checkpoint stays before the failed event, so every later run meets the same
-event first:
+`Fatal`, the default, ends the run with `ProjectionError::Failed` without
+checkpointing the failed event. In an ordinary catch-up, the next run meets
+that event first:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_concepts/projections.rs:fatal}}
@@ -260,7 +268,10 @@ Skip only when the read model is still correct without the event.
 `event_retry_delay` and is multiplied by `event_retry_backoff_multiplier` for
 each further retry, up to `event_retry_max_delay`: 100, 200 and 400 ms by
 default. `BackoffMultiplier::try_new` accepts only finite values at least
-1.0. Use 1.0 to keep the wait constant.
+1.0. Use 1.0 to keep the wait constant. The runner takes whole milliseconds
+from the base delay, then truncates the scaled delay to whole milliseconds
+before applying the cap. A base below 1 ms therefore stays zero even at the
+largest `u32` retry count.
 
 `on_error` is consulted after every failure, with the retry count
 incremented, so the projector can change its answer. If it still answers
@@ -382,16 +393,21 @@ should cope with either arriving first.
 
 ## Rebuilding a read model
 
-A read model is rebuilt by applying every event again to an empty one.
-EventCore has no operation to reset or delete a checkpoint, a known defect
-([#74]), so the route that works on every backend is a new name: give the
-rebuilt projector a different `name()`, such as `catalog-v2`, point it at an
-empty read model, and run it. Having no checkpoint, it starts from the first
-event. The old checkpoint stays in the store, unused.
+Rebuild when a change to `apply` alters what earlier events should have
+produced. Simply resuming will not revisit them. Stop other writers to the
+model and clear or recreate it first.
 
-Plan for a new name whenever a change to `apply` alters what earlier events
-should have produced. Fixing the code and restarting under the old name
-corrects only events that have not yet been applied.
+After 3.1.0, `ProjectionConfig::default().from_beginning()` tells
+`run_projection` to skip the checkpoint load for this run. It still acquires
+leadership and saves each applied or explicitly skipped position under the
+same guard. It does not delete the old position. If the first page is empty
+or the run fails before its first save, the old checkpoint remains. Keep
+replaying from an empty model with the flag set until the rebuild succeeds
+and records progress.
+
+To keep serving the old model, run a second projector with an unused name
+such as `catalog-v2` and separate, empty storage. Neither approach changes
+the store's delivery order or prevents a UUID from falling behind a checkpoint.
 [Rebuild a read model](../how-to/projections-in-production.md#rebuild-a-read-model)
 has the full procedure, including how to tell that the rebuild has finished.
 
@@ -437,5 +453,3 @@ after the append, on its own schedule.
 
 [#64]: https://github.com/jwilger/eventcore/issues/64
 [#67]: https://github.com/jwilger/eventcore/issues/67
-[#74]: https://github.com/jwilger/eventcore/issues/74
-[#96]: https://github.com/jwilger/eventcore/issues/96

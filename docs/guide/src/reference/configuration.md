@@ -71,21 +71,41 @@ Catching up a usable snapshot takes only one new event to trigger a save.
 
 ### `ProjectionConfig`
 
-[`ProjectionConfig`](https://docs.rs/eventcore/3.1.0/eventcore/struct.ProjectionConfig.html)
-is the third argument to `run_projection`.
+`ProjectionConfig` is the third argument to `run_projection`. The
+[3.1.0 API](https://docs.rs/eventcore/3.1.0/eventcore/struct.ProjectionConfig.html)
+predates `from_beginning()` and the polling changes below.
 
 | Setting | Method | Default | Valid values | Behavior |
 | --- | --- | --- | --- | --- |
 | Batch mode | None | On | | `run_projection` drains pages without sleeping between them and returns `Ok` on the first empty page. Sustained writes can keep it running |
 | Continuous mode | `continuous()` | Off | Calling it selects continuous mode | `run_projection` polls until an error stops it. There is no stop signal: drop or abort the future |
-| Poll interval | `poll_interval(Duration)` | 100 ms | Any | Sleep after a poll that returned events. Continuous mode only |
-| Empty-poll backoff | `empty_poll_backoff(Duration)` | 50 ms | Any | Sleep after a poll that returned no events. It replaces the poll interval for that cycle, so with the defaults an idle projector polls twice as often as a busy one ([#96](https://github.com/jwilger/eventcore/issues/96)) |
+| Starting position | `from_beginning()` | Resume | Calling it skips the checkpoint load for this run | Start before the first event under ordinary leadership. Does not delete the checkpoint or clear the model |
+| Poll interval | `poll_interval(Duration)` | 100 ms | Any; zero means no wait | Continuous only: wait after 1–999 selected events. Read again immediately after a full page of 1,000 |
+| Empty-poll backoff | `empty_poll_backoff(Duration)` | 1 s | Any; zero means no wait | Continuous only: wait after an empty page **instead of** `poll_interval` |
 | Poll-failure backoff | `poll_failure_backoff(Duration)` | 100 ms | Any | Sleep before retrying a read or a checkpoint save |
 | Consecutive poll failures | `max_consecutive_poll_failures(MaxConsecutiveFailures)` | 5 | 1 or more | Each page read and each checkpoint save has its own retry limit. With 5 retries, the sixth consecutive failure ends the run |
 | Event retries | `event_retry_max_attempts(MaxRetryAttempts)` | 3 | Any | Retries after the first failed apply when the projector returns `FailureStrategy::Retry`. With 3, an event is applied at most four times |
 | Event retry delay | `event_retry_delay(Duration)` | 100 ms | Any; truncated to whole milliseconds | Delay before the first retry |
 | Event retry multiplier | `event_retry_backoff_multiplier(BackoffMultiplier)` | 2.0 | Finite and at least 1.0 | Delay before retry *n* is the event retry delay × multiplier<sup>*n* − 1</sup> |
 | Event retry maximum delay | `event_retry_max_delay(Duration)` | 5 s | Any | Upper bound on every retry delay |
+
+**Upgrading from 3.1.0:** continuous runs no longer pause after full pages.
+The default empty-page wait rose from 50 ms to 1 second, as specified in
+[ADR-027](https://github.com/jwilger/eventcore/blob/main/docs/adr/ADR-027-projector-poll-and-retry-configuration.md).
+Set `empty_poll_backoff` explicitly if you need a shorter idle wait.
+
+For a [rebuild](../how-to/projections-in-production.md#rebuild-in-place),
+isolate and empty the read model before using `from_beginning()`. Saves still
+replace the checkpoint under the guard after each successful apply or explicit
+skip. An empty first page or a failure before the first save leaves the old
+position intact. Keep the flag set until the rebuild succeeds and saves
+progress; use it on every restart with a fresh in-memory model and a durable
+store.
+
+Event retry exponents and poll failure logging now work across the full `u32`
+retry range. As before, the runner takes whole milliseconds from the base,
+truncates the scaled result to whole milliseconds and then caps it. A zero
+base stays zero regardless of the multiplier or retry count.
 
 `MaxConsecutiveFailures`, `MaxRetryAttempts` and `BackoffMultiplier` are not
 re-exported by `eventcore`, so setting any of the three needs a direct
@@ -103,7 +123,7 @@ None of these can be configured.
 | Leadership acquisition | One attempt. Confirmed contention returns `ProjectionError::LeadershipBusy`; other acquisition errors return `ProjectionError::CoordinationFailed` |
 | Leadership check | After each read, checkpoint operation or sleep, before resuming. Failure returns `ProjectionError::LeadershipLost` without retrying |
 | Checkpoint save failure | While leadership holds, retry the same position without reapplying or moving on. Exhaustion returns `ProjectionError::Failed` |
-| Checkpoint reset | No API ([#74](https://github.com/jwilger/eventcore/issues/74)) |
+| Checkpoint saves | After each applied or explicitly skipped event, even with `from_beginning()` |
 
 ### Value types
 

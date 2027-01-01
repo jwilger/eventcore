@@ -5,11 +5,10 @@
 //! - When run_projection(projector, &backend, ProjectionConfig::default()) is called
 //! - Then all events are processed
 //!
-//! Scenario: custom_poll_interval_is_used_in_continuous_mode
-//! - Given a backend with no events initially
-//! - And config with continuous mode and custom poll_interval(50ms)
-//! - When run_projection is spawned, and an event appended after a delay
-//! - Then the event is processed (proves polling continued with custom interval)
+//! Scenario: a continuous run catches up, then backs off
+//! - Given a full page followed by a short page
+//! - When the projector follows the store
+//! - Then only short and empty pages incur their respective waits
 //!
 //! Scenario: event_retry_max_attempts_limits_retries_via_config
 //! - Given a projector that always fails and returns FailureStrategy::Retry
@@ -91,6 +90,8 @@ struct TestBackend {
     event_store: InMemoryEventStore,
     checkpoint_store: InMemoryCheckpointStore,
     coordinator: InMemoryProjectorCoordinator,
+    reads: std::sync::Mutex<Vec<tokio::time::Instant>>,
+    loads: AtomicUsize,
     expire_on_read: bool,
     expires_at: Option<tokio::time::Instant>,
     expired: std::sync::atomic::AtomicBool,
@@ -102,6 +103,8 @@ impl TestBackend {
             event_store: InMemoryEventStore::new(),
             checkpoint_store: InMemoryCheckpointStore::new(),
             coordinator: InMemoryProjectorCoordinator::new(),
+            reads: Default::default(),
+            loads: AtomicUsize::new(0),
             expire_on_read: false,
             expires_at: None,
             expired: false.into(),
@@ -117,6 +120,10 @@ impl EventReader for TestBackend {
         filter: EventFilter,
         page: EventPage,
     ) -> Result<Vec<(E, StreamPosition)>, Self::Error> {
+        self.reads
+            .lock()
+            .expect("read log")
+            .push(tokio::time::Instant::now());
         let rows = self.event_store.read_events(filter, page).await?;
         if self.expire_on_read {
             self.expired.store(true, Ordering::SeqCst);
@@ -132,6 +139,7 @@ impl CheckpointStore for TestBackend {
         &self,
         name: &str,
     ) -> impl Future<Output = Result<Option<StreamPosition>, Self::Error>> + Send {
+        let _ = self.loads.fetch_add(1, Ordering::SeqCst);
         self.checkpoint_store.load(name)
     }
 
@@ -250,7 +258,40 @@ async fn run_projection_with_default_config_processes_events() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
+async fn empty_replay_requires_leadership_but_neither_reads_nor_clears_progress() {
+    // Given a saved position, an empty store and another leader
+    let backend = TestBackend::new();
+    let old = StreamPosition::new(uuid::Uuid::now_v7());
+    let projector = || EventCounterProjector::new(Arc::default());
+    let name = projector().name().to_owned();
+    backend.save(&name, old).await.expect("prior checkpoint");
+    let guard = backend.try_acquire(&name).await.expect("first leader");
+    let replay = || {
+        run_projection(
+            projector(),
+            &backend,
+            ProjectionConfig::default().continuous().from_beginning(),
+        )
+    };
+
+    // When a second runner tries to rebuild, it still has to wait for leadership
+    assert!(matches!(
+        replay().await,
+        Err(ProjectionError::LeadershipBusy { .. })
+    ));
+    drop(guard);
+    let _ = tokio::time::timeout(Duration::from_millis(50), replay())
+        .await
+        .expect_err("continuous replay");
+
+    // Then the leader polled without loading or deleting the saved checkpoint
+    assert_eq!(backend.reads.lock().expect("read log").len(), 1);
+    assert_eq!(backend.loads.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.load(&name).await.expect("checkpoint"), Some(old));
+}
+
+#[tokio::test(start_paused = true)]
 async fn continuous_mode_processes_events_added_after_start() {
     // Given: A backend with no events initially
     // Leak the backend so it can be shared across the spawn boundary.
@@ -282,7 +323,7 @@ async fn continuous_mode_processes_events_added_after_start() {
         .expect("append to succeed");
 
     // Then: The projector processes the new event
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
     let count = event_count.load(Ordering::SeqCst);
 
     // And: The projection can be cancelled
@@ -297,51 +338,76 @@ async fn continuous_mode_processes_events_added_after_start() {
 
 // === TDD Cycle 3: Configurable Poll Interval ===
 
-#[tokio::test]
-async fn custom_poll_interval_is_used_in_continuous_mode() {
-    // Given: A backend with no events initially
-    // Leak the backend so it can be shared across the spawn boundary.
-    let backend: &'static TestBackend = Box::leak(Box::new(TestBackend::new()));
+#[tokio::test(start_paused = true)]
+async fn an_idle_projector_polls_once_a_second_by_default() {
+    // Given an empty store and a continuous projection
+    let backend = TestBackend::new();
+    let projector = EventCounterProjector::new(Arc::default());
+    let start = tokio::time::Instant::now();
 
-    // And: A projector configured with a custom poll interval
-    let event_count = Arc::new(AtomicUsize::new(0));
-    let projector = EventCounterProjector::new(event_count.clone());
+    // When just over two seconds elapse
+    let run = run_projection(
+        projector,
+        &backend,
+        ProjectionConfig::default().continuous(),
+    );
+    let _ = tokio::time::timeout(Duration::from_millis(2050), run)
+        .await
+        .expect_err("still running");
+
+    // Then one initial poll and two idle waits have completed
+    let reads = backend.reads.lock().expect("read log");
+    assert_eq!(reads.len(), 3);
+    assert_eq!(reads[0], start);
+    assert!(
+        reads
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] >= Duration::from_secs(1))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn continuous_catch_up_waits_only_after_short_and_empty_pages() {
+    // Given a full page and 999 more events
+    let backend = TestBackend::new();
+    let id = StreamId::try_new("counter-1").expect("valid stream id");
+    let mut writes = StreamWrites::new()
+        .register_stream(id.clone(), StreamVersion::new(0))
+        .expect("registered");
+    for _ in 0..1999 {
+        writes = writes
+            .append(CounterIncremented {
+                counter_id: id.clone(),
+            })
+            .expect("event");
+    }
+    let _ = backend.append_events(writes).await.expect("history");
+    let count = Arc::new(AtomicUsize::new(0));
     let config = ProjectionConfig::default()
         .continuous()
-        .poll_interval(Duration::from_millis(50));
+        .poll_interval(Duration::from_millis(50))
+        .empty_poll_backoff(Duration::from_millis(200));
 
-    // When: run_projection is spawned in a background task
-    let task = tokio::spawn(async move { run_projection(projector, backend, config).await });
-
-    // And: An event is appended to the store after a short delay
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let counter_id = StreamId::try_new("counter-1").expect("valid stream id");
-    let event = CounterIncremented {
-        counter_id: counter_id.clone(),
-    };
-    let writes = StreamWrites::new()
-        .register_stream(counter_id.clone(), StreamVersion::new(0))
-        .expect("register stream")
-        .append(event)
-        .expect("append event");
-    let _ = backend
-        .event_store
-        .append_events(writes)
+    // When there is time for one short-page wait and one empty-page wait
+    let run = run_projection(EventCounterProjector::new(count.clone()), &backend, config);
+    tokio::pin!(run);
+    // Even with immediately ready storage, a sibling can run between pages.
+    tokio::select! {
+        biased;
+        result = &mut run => panic!("unexpected completion: {result:?}"),
+        () = std::future::ready(()) => assert_eq!(count.load(Ordering::SeqCst), 1000),
+    }
+    let _ = tokio::time::timeout(Duration::from_millis(275), run)
         .await
-        .expect("append to succeed");
+        .expect_err("still running");
 
-    // Then: The projector processes the new event (proves polling with custom interval)
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let count = event_count.load(Ordering::SeqCst);
-
-    // And: The projection can be cancelled
-    task.abort();
-    let _ = task.await;
-
-    assert_eq!(
-        count, 1,
-        "projector should have processed the event added after start using custom poll interval"
-    );
+    // Then catch-up was immediate and the idle wait replaces the short-page wait
+    assert_eq!(count.load(Ordering::SeqCst), 1999);
+    let reads = backend.reads.lock().expect("read log");
+    assert_eq!(reads.len(), 4);
+    assert_eq!(reads[0], reads[1]);
+    assert!(reads[2] - reads[1] >= Duration::from_millis(50));
+    assert!(reads[3] - reads[2] >= Duration::from_millis(200));
 }
 
 // === TDD Cycle 4: Configurable Event Retry ===

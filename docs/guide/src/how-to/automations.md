@@ -20,17 +20,19 @@ or another system; when one command has all the information,
 
 On a durable backend the to-do projector's checkpoint
 [survives a restart](projections-in-production.md#keep-the-read-model-and-the-checkpoint-together),
-and a to-do list in process memory does not. After the restart the
-projection resumes from the checkpoint, so the events that would refill the
-list are never delivered again:
+and a to-do list in process memory does not. By default the projection
+resumes from the checkpoint after a restart, skipping the events that would
+refill the list:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_howto/automations.rs:lost_todo}}
 ```
 
 The copy stays on the shelf unreserved until someone notices.
-`run_projection` has no operation that moves a checkpoint back ([#74]), so
-the list has to last as long as the checkpoint does. Here it is two tables:
+If you keep the list in memory, [rebuild it](projections-in-production.md#rebuild-in-place)
+with `from_beginning()` on every restart. Wait for replay to finish before
+acting: a later event may already have removed a task. Here we avoid that
+startup cost by keeping the list in two durable tables:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_howto/automations.rs:todo_table}}
@@ -74,8 +76,9 @@ that observes, and a loop that reads the list and acts.
 `run_reservations` returns when either half fails. Spawn it on a task and
 supervise it as you would
 [a projection](projections-in-production.md#supervise-the-task): log what it
-returns and start it again after a delay. In the worst case an event waits
-one sleep of the projection and then `pause` before its command is issued.
+returns and start it again after a delay. Even without a backlog, an event
+can wait for the projection's [next poll](projections-in-production.md#choose-the-polling-intervals)
+(up to a second when idle by default) and then `pause` before its command is issued.
 
 A `ConcurrencyError` from `execute` means the copy's stream was busy; the
 copy is still listed and the next pass tries again. Any other error ends the
@@ -191,5 +194,3 @@ cannot decode a return, skipping it could leave a reservation unmade even
 when lag reads zero. Instead, [fix the decoder](schema-evolution.md) and
 restart: the checkpoint still precedes the return. If an older reader
 already passed it, [rebuild the list](projections-in-production.md#rebuild-a-read-model).
-
-[#74]: https://github.com/jwilger/eventcore/issues/74

@@ -26,7 +26,7 @@ The projection system implements the "Q" side of CQRS. Projectors consume events
 run_projection(projector, &backend, config)
   │
   ├── try_acquire(projector.name()) → leadership guard
-  ├── load checkpoint → Option<StreamPosition>
+  ├── load checkpoint → Option<StreamPosition> (skip load on explicit replay)
   │
   └── Poll loop:
       ├── read_event_results(filter, page_after_checkpoint)
@@ -40,7 +40,8 @@ run_projection(projector, &backend, config)
       │   │   └── Retry → backoff, retry event
       │   └── Failed save: retry only the save; stop on exhaustion
       ├── If Batch mode: repeat immediately until an empty page
-      └── If Continuous mode: sleep (poll_interval or empty_poll_backoff)
+      └── If Continuous mode: immediately read again after a full page;
+          otherwise wait poll_interval (short page) or empty_poll_backoff (empty page)
 ```
 
 ### Key Traits
@@ -92,8 +93,9 @@ never skipped across page boundaries. Backends push down as follows: PostgreSQL 
 **ProjectionConfig** (public builder):
 
 - `continuous()` — Switch to continuous polling mode (default: batch)
-- `poll_interval(Duration)` — Delay between polls when events were found
-- `empty_poll_backoff(Duration)` — Delay when no events found (longer to reduce load)
+- `from_beginning()` — Replay into an empty model under normal leadership, bypassing the saved position but not deleting it. Each guarded save replaces the prior position. Repeat on every restart with a fresh model and durable checkpoints.
+- `poll_interval(Duration)` — Delay after a nonempty page of fewer than 1,000 events (100 ms)
+- `empty_poll_backoff(Duration)` — Wait after an empty page instead of the poll interval (1 second)
 - `poll_failure_backoff(Duration)` — Delay before retrying a read or save
 - `max_consecutive_poll_failures(MaxConsecutiveFailures)` — Retry limit per page read or checkpoint save
 - `event_retry_max_attempts(MaxRetryAttempts)` — Per-event retry limit

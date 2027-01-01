@@ -192,10 +192,11 @@ with an upper bound on the wait:
 {{#include ../../../../eventcore-examples/tests/guide_howto/web_handlers.rs:lend_then_wait}}
 ```
 
-Waiting needs a condition that identifies the write, and it adds up to one
-sleep of the projection to the response time: `empty_poll_backoff` when the
-projection was idle, `poll_interval` when it had just applied events, and
-longer when it is behind. When the wait runs out the write has still
+Waiting needs a condition that identifies the write. Budget for the
+projection's [next poll](projections-in-production.md#choose-the-polling-intervals):
+`empty_poll_backoff` after an empty page (1 second by default), `poll_interval`
+after a short nonempty page (100 ms), or no delay after a full page. A
+backlog can add more time. When the wait runs out the write has still
 happened, so the handler must not report failure; 202 says the change is
 accepted and not yet visible.
 

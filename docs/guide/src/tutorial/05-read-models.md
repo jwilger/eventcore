@@ -139,11 +139,12 @@ it on its own task and abort the task to stop it. This test completes
 {{#include ../../../../eventcore-examples/tests/library/read_models_test.rs:continuous}}
 ```
 
-The test shortens both polling delays so that it finishes quickly. By default a
-projection waits 100 milliseconds after a poll that found events and 50
-milliseconds after one that found none;
-[Configuration and defaults](../reference/configuration.md) lists every
-setting.
+The test shortens both polling delays so that it finishes quickly. A full
+page of 1,000 events sends the runner straight back for the next page. By
+default it waits 100 milliseconds after a shorter, nonempty page and one
+second instead after an empty page.
+[Configuration and defaults](../reference/configuration.md#projectionconfig)
+lists every setting.
 
 The test has to wait for the catalog to catch up, and so does your application:
 a command that has returned `Ok` has recorded its events, and a read model may
