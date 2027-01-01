@@ -215,11 +215,16 @@ cargo test --workspace
 > **Note:** `cargo nextest` is the primary test runner. Use `cargo test` only
 > as a fallback when nextest is unavailable.
 
-Nextest runs most tests in parallel. Two groups in `.config/nextest.toml`
-run one case at a time within each group:
+Nextest runs most tests in parallel. `.config/nextest.toml` limits three
+groups that compete for shared resources:
 
 - `macro-ui`: the `eventcore-macros` trybuild cases share a generated Cargo
-  project. Don't run two copies of the suite against the same target directory.
+  project and run one at a time. Don't run two copies of the suite against
+  the same target directory.
+- `postgres-projection`: run at most two transactional projection contract
+  tests at once. Each uses its own schema, but concurrent migrations and
+  commits share disk bandwidth and can exhaust the two-second runner
+  deadline. This limit does not serialize writers within a test.
 - `postgres-database`: creating and dropping a database forces PostgreSQL
   checkpoints that can stall even schema-isolated tests. These fixtures
   reserve all nextest slots and run last. Include new database-level
