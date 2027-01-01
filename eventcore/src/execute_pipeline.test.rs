@@ -157,6 +157,41 @@ fn pipeline_retries_on_version_conflict() {
 }
 
 #[test]
+fn errors_without_a_terminal_event_record_attempts_and_outcome_on_the_span() {
+    use tracing_mock::{expect, subscriber};
+
+    for (error, expected) in [
+        (CommandError::from("not allowed"), "refused"),
+        (
+            CommandError::ValidationError("invalid".into()),
+            "validation_error",
+        ),
+        (
+            CommandError::EventStoreError(EventStoreError::UndeclaredStream {
+                stream_id: test_stream_id(),
+            }),
+            "store_error",
+        ),
+        (CommandError::ConcurrencyError(0), "concurrency_error"),
+    ] {
+        let span = expect::span().named("execute");
+        let (subscriber, handle) = subscriber::mock()
+            .record(&span, expect::field("attempts").with_value(&1_u64))
+            .record(&span, expect::field("outcome").with_value(&expected))
+            .only()
+            .run_with_handle();
+        tracing::subscriber::with_default(subscriber, || {
+            let command = SuccessCommand {
+                stream_id: test_stream_id(),
+            };
+            let pipeline = ExecutePipeline::new(command, RetryPolicy::default());
+            assert!(pipeline.finish(PipelineOutcome::Error(error)).is_err());
+        });
+        handle.assert_finished();
+    }
+}
+
+#[test]
 fn pipeline_returns_error_on_business_rule_violation() {
     let stream_id = test_stream_id();
 

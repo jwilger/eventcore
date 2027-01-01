@@ -124,8 +124,8 @@ A command that opts into [command-state snapshots](snapshots.md) replaces
 steps 1 to 4 with a shorter reconstruction when a usable snapshot exists.
 If the snapshot cannot be decoded, EventCore warns and replays from step 1
 within the same attempt. A storage failure loading or saving a snapshot still
-stops execution before `handle` runs. Commands with a snapshot ID report
-retries less completely ([#63]).
+stops execution before `handle` runs. Snapshot recovery and full replay
+share the same [retry loop and reporting](concurrency.md#observing-retries).
 
 ## The order of the fold
 
@@ -288,5 +288,3 @@ shows how to design around that.
 
 On failure you get a [`CommandError`](errors.md), which says whether the cause
 was your rule, a lost race, or the store.
-
-[#63]: https://github.com/jwilger/eventcore/issues/63

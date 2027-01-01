@@ -641,11 +641,7 @@ pub trait MetricsHook: Send + Sync {
 pub struct RetryContext {
     /// The streams the failed attempt read, in the order it read them:
     /// declared streams first, then any that a [`StreamResolver`] added.
-    /// Never empty.
-    ///
-    /// For a command that uses command-state snapshots this holds the
-    /// declared streams only
-    /// ([#63](https://github.com/jwilger/eventcore/issues/63)).
+    /// Never empty. Snapshot tail reads count even when no events were added.
     pub streams: Vec<StreamId>,
     /// The number of the retry about to be made: 1 for the first retry, which
     /// is the command's second attempt.
@@ -957,16 +953,15 @@ impl RetryPolicy {
 ///
 /// # Observability
 ///
-/// `execute` runs inside a `tracing` span named `execute`, which has no
-/// fields. It emits an INFO event when the append commits, a WARN event
-/// before each retry with the fields `attempt`, `delay_ms` and `streams`, and
-/// an ERROR event with `max_retries` and `streams` and no message when
-/// retries run out
-/// ([#93](https://github.com/jwilger/eventcore/issues/93)). A refusal or a
-/// store failure emits nothing. A command that uses snapshots emits the span
-/// and the cache warnings described above, but none of the retry or success events
-/// ([#63](https://github.com/jwilger/eventcore/issues/63)). For metrics,
-/// install a [`MetricsHook`].
+/// The `execute` span records `command_type` and `declared_streams`, then
+/// `attempts` and `outcome` on return. With or without snapshots, `execute`
+/// emits `command execution succeeded` at INFO on success and `retrying command
+/// after concurrency conflict` at WARN before each retry, with `attempt`,
+/// `delay_ms` and `streams`. The ERROR event `command failed after exhausting
+/// retries` includes `max_retries` and `streams`. Both stream lists include
+/// discovered streams in read order. Stream IDs can contain application data.
+/// A refusal or store failure has no separate event. For metrics, install a
+/// [`MetricsHook`].
 ///
 /// # Examples
 ///
@@ -1049,7 +1044,6 @@ impl RetryPolicy {
 ///
 /// [How a command executes]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/command-execution.md
 /// [Concurrency and retries]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/concurrency.md
-#[tracing::instrument(name = "execute", skip_all, fields())]
 pub async fn execute<C, S>(
     store: S,
     command: C,
@@ -1059,20 +1053,34 @@ where
     C: CommandLogic,
     S: EventStore,
 {
-    if let Some(snapshot_id) = command.command_state_snapshot_id() {
-        return execute_with_snapshot(&store, &command, policy, snapshot_id).await;
-    }
+    use tracing::Instrument;
 
+    let pipeline = execute_pipeline::ExecutePipeline::new(command, policy);
+    let span = pipeline.span.clone();
+    drive_execution(store, pipeline).instrument(span).await
+}
+
+async fn drive_execution<C: CommandLogic, S: EventStore>(
+    store: S,
+    mut pipeline: execute_pipeline::ExecutePipeline<C>,
+) -> Result<ExecutionResponse, CommandError> {
     use effects::{StoreEffect, StoreEffectResult};
-    use execute_pipeline::{ExecutePipeline, PipelineOutcome, PipelineStep};
+    use execute_pipeline::PipelineStep;
 
-    let mut pipeline = ExecutePipeline::new(command, policy);
     let mut step = pipeline.step();
 
     loop {
         match step {
-            PipelineStep::Done(PipelineOutcome::Success(response)) => return Ok(response),
-            PipelineStep::Done(PipelineOutcome::Error(err)) => return Err(err),
+            PipelineStep::Done(outcome) => return pipeline.finish(outcome),
+            PipelineStep::Yield(StoreEffect::ReconstructSnapshot {
+                snapshot_id,
+                streams,
+            }) => {
+                let result =
+                    load_and_refresh_snapshot(&store, &pipeline.command, streams, snapshot_id)
+                        .await;
+                step = pipeline.resume_snapshot(result);
+            }
             PipelineStep::WaitForResult => {
                 // The pipeline folded a streamed event and is ready for the
                 // next item; the surrounding `ReadStream` arm owns the pump
@@ -1097,68 +1105,46 @@ where
     }
 }
 
-/// Runs the attempt loop for a command that returned a snapshot ID.
-async fn execute_with_snapshot<C, S>(
-    store: &S,
-    command: &C,
-    policy: RetryPolicy,
-    snapshot_id: CommandStateSnapshotId,
-) -> Result<ExecutionResponse, CommandError>
-where
-    C: CommandLogic,
-    S: EventStore,
-{
-    let mut attempt = 0;
+struct Reconstruction<State> {
+    state: State,
+    expected_versions: HashMap<StreamId, StreamVersion>,
+    stream_ids: Vec<StreamId>,
+}
 
-    loop {
-        let streams = StreamQueue::new(&command.stream_declarations(), policy.max_streams)?;
-        let stored_snapshot = store
-            .load_command_state_snapshot(snapshot_id.clone())
-            .await
-            .map_err(CommandError::EventStoreError)?;
-
-        let (state, expected_versions, snapshot_to_persist) =
-            reconstruct_command_snapshot(store, command, &streams, &snapshot_id, stored_snapshot)
-                .await?;
-
-        if let Some(snapshot) = snapshot_to_persist {
-            store
-                .save_command_state_snapshot(snapshot_id.clone(), snapshot)
-                .await
-                .map_err(CommandError::EventStoreError)?;
-        }
-
-        let (writes, refusal) = prepare_decision(command.handle(state), expected_versions)?;
-
-        match store.append_events(writes).await {
-            Ok(_) => {
-                if let Some(error) = refusal {
-                    return Err(error);
-                }
-                return Ok(ExecutionResponse::after_retries(attempt));
-            }
-            Err(EventStoreError::VersionConflict { .. }) if attempt < policy.max_retries.into() => {
-                let delay_ms = policy.retry_delay(attempt);
-                let attempt_number = attempt + 1;
-                let attempt_number_domain = AttemptNumber::new(
-                    NonZeroU32::new(attempt_number).expect("attempt number is non-zero"),
-                );
-                if let Some(hook) = &policy.metrics_hook {
-                    hook.on_retry_attempt(&RetryContext {
-                        streams: streams.pending.iter().cloned().collect(),
-                        attempt: attempt_number_domain,
-                        delay_ms,
-                    });
-                }
-                attempt += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(delay_ms.into())).await;
-            }
-            Err(EventStoreError::VersionConflict { .. }) => {
-                return Err(CommandError::ConcurrencyError(policy.max_retries.into()));
-            }
-            Err(error) => return Err(CommandError::EventStoreError(error)),
+impl<State> Reconstruction<State> {
+    fn from_checkpoints(
+        state: State,
+        expected_versions: HashMap<StreamId, StreamVersion>,
+        checkpoints: &[CommandStateReplayCheckpoint],
+    ) -> Self {
+        Self {
+            state,
+            expected_versions,
+            stream_ids: checkpoints.iter().map(|c| c.stream_id.clone()).collect(),
         }
     }
+}
+
+async fn load_and_refresh_snapshot<C: CommandLogic, S: EventStore>(
+    store: &S,
+    command: &C,
+    streams: StreamQueue,
+    snapshot_id: CommandStateSnapshotId,
+) -> Result<Reconstruction<C::State>, CommandError> {
+    let stored_snapshot = store
+        .load_command_state_snapshot(snapshot_id.clone())
+        .await
+        .map_err(CommandError::EventStoreError)?;
+    let (replay, snapshot_to_persist) =
+        reconstruct_command_snapshot(store, command, &streams, &snapshot_id, stored_snapshot)
+            .await?;
+    if let Some(snapshot) = snapshot_to_persist {
+        store
+            .save_command_state_snapshot(snapshot_id, snapshot)
+            .await
+            .map_err(CommandError::EventStoreError)?;
+    }
+    Ok(replay)
 }
 
 /// Reconstructs command state from a stored snapshot or a full replay, and
@@ -1175,14 +1161,7 @@ async fn reconstruct_command_snapshot<C, S>(
     streams: &StreamQueue,
     snapshot_id: &CommandStateSnapshotId,
     stored_snapshot: Option<CommandStateSnapshot>,
-) -> Result<
-    (
-        C::State,
-        HashMap<StreamId, StreamVersion>,
-        Option<CommandStateSnapshot>,
-    ),
-    CommandError,
->
+) -> Result<(Reconstruction<C::State>, Option<CommandStateSnapshot>), CommandError>
 where
     C: CommandLogic,
     S: EventStore,
@@ -1239,10 +1218,20 @@ where
                 expected_versions.clone(),
             )
             .with_replay_checkpoints(checkpoints);
-            return Ok((state, expected_versions, Some(replacement)));
+            let replay = Reconstruction::from_checkpoints(
+                state,
+                expected_versions,
+                &replacement.replay_checkpoints,
+            );
+            return Ok((replay, Some(replacement)));
         }
 
-        return Ok((final_state, snapshot.stream_versions, None));
+        let result = Reconstruction::from_checkpoints(
+            final_state,
+            snapshot.stream_versions,
+            &replay.checkpoints,
+        );
+        return Ok((result, None));
     }
 
     let ReplayProgress {
@@ -1256,18 +1245,19 @@ where
         .values()
         .map(|version| version.into_inner())
         .sum();
+    let replay = Reconstruction::from_checkpoints(state, expected_versions, &checkpoints);
     let snapshot = if replayed_events >= COMMAND_STATE_SNAPSHOT_REFRESH_THRESHOLD {
         Some(
             CommandStateSnapshot::new(
-                command.serialize_command_state_snapshot(&state)?,
-                expected_versions.clone(),
+                command.serialize_command_state_snapshot(&replay.state)?,
+                replay.expected_versions.clone(),
             )
             .with_replay_checkpoints(checkpoints),
         )
     } else {
         None
     };
-    Ok((state, expected_versions, snapshot))
+    Ok((replay, snapshot))
 }
 
 struct RestoredSnapshot<State> {
@@ -1336,7 +1326,7 @@ impl<State: Default> ReplayProgress<State> {
 }
 
 /// A stream stays scheduled after being read, so cycles cost no extra budget.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct StreamQueue {
     pending: VecDeque<StreamId>,
     scheduled: HashSet<StreamId>,

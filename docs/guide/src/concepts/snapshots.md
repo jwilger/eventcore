@@ -198,15 +198,13 @@ The rule has a consequence for snapshot IDs: if two executions under one key
 read different sets of streams, the snapshot from one may never be replaced by
 the other, which is one more reason the key must determine the streams.
 
-### What the snapshot path does not report
+### Observing snapshot retries
 
-A command with a snapshot ID is observed less well than one without, a known
-defect ([#63]). The [metrics hook](concurrency.md#observing-retries) is called
-with the declared streams only and not the discovered ones, and no `tracing`
-events are emitted for retries, for success or for exhausted retries, so a
-dashboard built on EventCore's retry warnings shows a snapshotted command as
-never conflicting. Until that is fixed, count retries for these commands from
-`ExecutionResponse::attempts()` and from `ConcurrencyError` at the call site.
+After 3.1.0, snapshot-enabled commands emit the same [success, retry and
+exhaustion events](../how-to/observability.md#commands) as ordinary commands.
+The [metrics hook](concurrency.md#observing-retries) includes discovered streams
+in read order, even when a tail read found no new events. Falling back to full
+replay within an attempt does not count as a retry.
 
 ## Which backends store snapshots
 
@@ -304,5 +302,3 @@ a stream, so a history that grows without end is bounded only by how you
 choose stream IDs.
 [Design guidelines](design-guidelines.md#bound-a-long-history-by-starting-a-new-stream)
 shows how to start a new stream for each period.
-
-[#63]: https://github.com/jwilger/eventcore/issues/63

@@ -123,10 +123,10 @@ be made (starting at 1), and the delay about to be slept.
 The hook runs on the executing task, so it should record and return. It is not
 called for the first attempt or when retries are exhausted, and it is not told
 which stream conflicted. EventCore also emits a `tracing` warning for each
-retry and an error when retries run out, though that error event has fields
-and no message ([#93]). [Observe execution](../how-to/observability.md) covers
-both. Commands that use snapshots report less, a known defect ([#63]) that
-[Snapshots](snapshots.md#what-the-snapshot-path-does-not-report) describes.
+retry and `command failed after exhausting retries` at ERROR when retries
+run out. Both events and the hook list the streams read in order, including
+discovered streams, whether or not the command uses snapshots.
+[Observe execution](../how-to/observability.md) lists the fields.
 
 ### When retries run out
 
@@ -240,6 +240,3 @@ command makes the retry safe.
 **An order among concurrent commands.** When two commands race to advance
 the same version, the first to commit wins. EventCore does not guarantee
 that this is the first caller.
-
-[#63]: https://github.com/jwilger/eventcore/issues/63
-[#93]: https://github.com/jwilger/eventcore/issues/93

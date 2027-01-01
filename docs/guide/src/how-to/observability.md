@@ -21,25 +21,29 @@ target each crate by its module path: `eventcore`, `eventcore_postgres`,
 
 | Kind | Level | Name or message | Fields | Emitted |
 | --- | --- | --- | --- | --- |
-| Span | INFO | `execute` | none | Around every `execute` call |
-| Event | INFO | `command execution succeeded` | none | After the append commits |
+| Span | INFO | `execute` | `command_type`, `declared_streams`, `attempts`, `outcome` | Around each command execution |
+| Event | INFO | `command execution succeeded` | none | After the append commits and the command succeeds |
 | Event | WARN | `retrying command after concurrency conflict` | `attempt`, `delay_ms`, `streams` | Before each retry's backoff sleep |
-| Event | ERROR | no message | `max_retries`, `streams` | When the last permitted attempt conflicts |
+| Event | ERROR | `command failed after exhausting retries` | `max_retries`, `streams` | When the last permitted attempt conflicts |
 
-The span records neither the command's type nor its streams, and the ERROR
-event has no message, both known defects
-([#93](https://github.com/jwilger/eventcore/issues/93)). To tell commands
-apart in traces, open your own span around the call with the fields you want;
-the `execute` span and the backend's output nest inside it.
+After 3.1.0, group traces by `command_type` (the Rust type name). The span
+records `declared_streams` from the first attempt. The retry and exhaustion
+events list the failed attempt's entire read set, including discovered streams.
+Stream IDs may contain sensitive or high-cardinality data; restrict access and
+do not use them as metric labels.
+
+On return, `attempts` includes the initial attempt. `outcome` is `success`,
+`refused`, `validation_error`, `store_error`, `exhausted` or `concurrency_error`
+(the last is a concurrency error returned by the command itself). Use a
+subscriber that collects span updates to see these fields on calls that
+emit no final event.
 
 The `eventcore` crate emits no event for a refusal or store failure itself;
 logging the returned error is up to you. You can still see retry warnings
 if an earlier attempt conflicted, even on an empty append.
-Commands that use
-[command-state snapshots](../concepts/snapshots.md) emit the `execute` span
-and none of the three events, a known defect
-([#63](https://github.com/jwilger/eventcore/issues/63)). They do emit a WARN
-with `snapshot_id` if saved state or a replay checkpoint cannot be decoded.
+Commands that use [command-state snapshots](../concepts/snapshots.md) emit
+the same span and events. They also emit a WARN with `snapshot_id` if saved
+state or a replay checkpoint cannot be decoded.
 It signals a [full replay](../concepts/snapshots.md#when-a-snapshot-cannot-be-decoded),
 not a concurrency retry or a failed command.
 
@@ -164,8 +168,8 @@ here stand in for those of your metrics library.
 The hook receives a
 [`RetryContext`](https://docs.rs/eventcore/latest/eventcore/struct.RetryContext.html).
 `streams` lists every stream the failed attempt read, declared and
-discovered, in the order they were read (for a snapshot-enabled command, the
-declared streams only). `attempt` is the number of the retry, starting at 1.
+discovered, in read order, including snapshot tail reads.
+`attempt` is the number of the retry, starting at 1.
 `delay_ms` is the exact delay the command is about to sleep for, which for
 exponential backoff is the value after jitter and the `max_delay` cap.
 Fixed delays are unaffected by either.
@@ -186,17 +190,18 @@ that is in what `execute` returns, so a thin wrapper gives you the rest:
 On success,
 [`ExecutionResponse::attempts`](https://docs.rs/eventcore/latest/eventcore/struct.ExecutionResponse.html#method.attempts)
 is 1 when the first attempt committed and one more for each retry; a
-histogram of it shows how contended your streams are. The number inside
-`ConcurrencyError` is the policy's retry limit, one less than the attempts
-made. Time the call in the same wrapper, and keep refusals out of your error
+histogram of it shows how contended your streams are. When the executor
+exhausts retries, the number inside `ConcurrencyError` is the policy's retry
+limit, one less than the attempts made. Time the call in the same wrapper, and keep refusals out of your error
 rate: a refused command is the system working.
 
 ## What to alert on
 
-Alert on retry exhaustion: any `ConcurrencyError` is a command abandoned
-after every attempt conflicted. A steady rate means many commands contend for
-one stream; the `streams` field of the ERROR event or of the hook's context
-says which, and
+Alert on the `command failed after exhausting retries` event or the span's
+`outcome="exhausted"`. A command can return `ConcurrencyError` itself, so
+counting that variant alone can overstate contention. A steady rate of
+exhaustion suggests many commands contend for one stream. The `streams`
+field lists the candidates, not the particular stream that conflicted, and
 [Concurrency and retries](../concepts/concurrency.md#stream-design-decides-contention)
 has the remedies. Retries per executed command is the early warning, because
 it rises well before commands start failing. PostgreSQL logs an application
