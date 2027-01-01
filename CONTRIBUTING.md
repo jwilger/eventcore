@@ -48,6 +48,30 @@ docker-compose up -d
 cargo nextest run --workspace
 ```
 
+### PostgreSQL tests fail with `VersionMissing`
+
+The Compose volume persists across checkouts. If a test or commit hook reports
+`postgres migration failed: VersionMissing(8)` after switching branches, the
+local database may contain a migration that this checkout doesn't know about.
+The number is the missing migration's version.
+
+If you need to keep the data, use the checkout that created it or point
+the tests at a separate instance with `POSTGRES_HOST` and `POSTGRES_PORT`.
+For a **disposable local test database only**, run the following from the
+repository root. **`down -v` deletes the project's database volume and all its
+data.** Never use it to repair a shared database.
+
+```bash
+docker-compose down -v
+docker-compose up -d
+# Wait for postgres to report healthy before rerunning the tests.
+docker-compose ps
+cargo nextest run --workspace
+```
+
+If your installation uses Compose v2, use `docker compose` in place of
+`docker-compose`.
+
 ## Commit Guidelines
 
 ### Commit Message Format
