@@ -31,9 +31,8 @@
 //!   clone, are not flushed to disk ([#136](https://github.com/jwilger/eventcore/issues/136)), and
 //!   mean nothing in another clone.
 //! - **Command-state snapshots** are files under `.eventcore/snapshots/`,
-//!   local to a clone. A snapshot taken before a merge stays in use after the
-//!   merge has reordered its stream ([#61](https://github.com/jwilger/eventcore/issues/61)), so delete that directory
-//!   after every merge or branch switch.
+//!   local to a clone. The store checks the ordered event IDs of each saved
+//!   stream prefix. If a merge changes one, the command replays in full.
 //! - **Tamper evidence.** A transaction file whose event lines no longer match
 //!   the SHA-256 hash in its header is left out of the history and reported by
 //!   [`StoreStatus::integrity_failures`].
@@ -165,8 +164,8 @@
 //! - A store that is open does not see files that arrive by `git merge` or
 //!   `git pull` ([#80](https://github.com/jwilger/eventcore/issues/80)). Merge while no store is open on the
 //!   directory, then open it.
-//! - Snapshots survive a merge that invalidates them ([#61](https://github.com/jwilger/eventcore/issues/61)), as
-//!   noted above.
+//! - Leave `.eventcore/snapshots/` local. No manual invalidation is needed:
+//!   reopening rebuilds the stream index used to check snapshots.
 //!
 //! # Replica identity
 //!
@@ -655,14 +654,14 @@ impl EventStore for FileEventStore {
     /// none.
     ///
     /// Snapshots are files under `.eventcore/snapshots/`, named by the SHA-256
-    /// of the identifier. They are local to this clone and are not invalidated
-    /// when a merge reorders a stream they cover ([#61](https://github.com/jwilger/eventcore/issues/61)).
+    /// of the identifier. Returns `None` for a legacy or malformed record, or
+    /// if a covered prefix was shortened, reordered or replaced. Events added
+    /// after the recorded versions do not invalidate the snapshot.
     ///
     /// # Errors
     ///
-    /// Returns [`EventStoreError::StoreFailure`] if the file cannot be read or
-    /// is not a snapshot. `execute` does not fall back to a full replay in
-    /// that case ([#71](https://github.com/jwilger/eventcore/issues/71)).
+    /// Returns [`EventStoreError::StoreFailure`] if the file or stream index
+    /// cannot be read.
     async fn load_command_state_snapshot(
         &self,
         snapshot_id: CommandStateSnapshotId,
@@ -671,7 +670,7 @@ impl EventStore for FileEventStore {
             .shared
             .roots
             .snapshot_path(&snapshot_filename(&snapshot_id));
-        let contents = match fs::read_to_string(&path) {
+        let contents = match fs::read(&path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => {
@@ -680,17 +679,23 @@ impl EventStore for FileEventStore {
                 });
             }
         };
-        serde_json::from_str(&contents)
-            .map(Some)
+        let Ok(stored) = serde_json::from_slice::<StoredSnapshot>(&contents) else {
+            tracing::warn!(%snapshot_id, "ignoring legacy or malformed file snapshot");
+            return Ok(None);
+        };
+        let index = self
+            .read_index()
             .map_err(|_| EventStoreError::StoreFailure {
                 operation: Operation::ReadStream,
-            })
+            })?;
+        Ok(stored.matches(&index).then_some(stored.snapshot))
     }
 
     /// Stores a snapshot for `snapshot_id` unless a newer one is already there.
     ///
-    /// An existing snapshot is replaced only when the new one
-    /// [covers](CommandStateSnapshot::covers) it, that is, records every stream
+    /// An existing snapshot that still matches the stream history is replaced
+    /// only when the new one [covers](CommandStateSnapshot::covers) it,
+    /// that is, records every stream
     /// of the old one at the same or a later version. Otherwise the call
     /// returns `Ok` and leaves the file alone. The file is replaced by a
     /// rename and flushed as the [`FsyncPolicy`] requires.
@@ -698,7 +703,9 @@ impl EventStore for FileEventStore {
     /// # Errors
     ///
     /// Returns [`EventStoreError::StoreFailure`] if the existing file cannot be
-    /// read or parsed, or the new one cannot be written.
+    /// read or the replacement cannot be written. A replacement that names a
+    /// version beyond a stream's head fails this check only if it would
+    /// otherwise be stored.
     async fn save_command_state_snapshot(
         &self,
         snapshot_id: CommandStateSnapshotId,
@@ -708,26 +715,30 @@ impl EventStore for FileEventStore {
         let filename = snapshot_filename(&snapshot_id);
         let path = self.shared.roots.snapshot_path(&filename);
 
-        match fs::read_to_string(&path) {
-            Ok(contents) => {
-                let stored: CommandStateSnapshot =
-                    serde_json::from_str(&contents).map_err(|_| EventStoreError::StoreFailure {
-                        operation: Operation::AppendEvents,
-                    })?;
-                if !snapshot.covers(&stored) {
-                    return Ok(());
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => {
-                return Err(EventStoreError::StoreFailure {
-                    operation: Operation::AppendEvents,
-                });
-            }
+        if let Some(stored) = self
+            .load_command_state_snapshot(snapshot_id)
+            .await
+            .map_err(|_| EventStoreError::StoreFailure {
+                operation: Operation::AppendEvents,
+            })?
+            && !snapshot.covers(&stored)
+        {
+            return Ok(());
         }
-
-        let body = serde_json::to_vec(&snapshot).map_err(|_| EventStoreError::StoreFailure {
-            operation: Operation::AppendEvents,
+        let prefixes = {
+            let index = self
+                .read_index()
+                .map_err(|_| EventStoreError::StoreFailure {
+                    operation: Operation::AppendEvents,
+                })?;
+            snapshot_prefixes(&index, &snapshot).ok_or(EventStoreError::StoreFailure {
+                operation: Operation::AppendEvents,
+            })?
+        };
+        let body = serde_json::to_vec(&StoredSnapshot { snapshot, prefixes }).map_err(|_| {
+            EventStoreError::StoreFailure {
+                operation: Operation::AppendEvents,
+            }
         })?;
         let tmp_path = self.shared.roots.snapshot_tmp_path(&filename);
         let snapshots_dir = self.shared.roots.snapshots.clone();
@@ -743,6 +754,34 @@ impl EventStore for FileEventStore {
             operation: Operation::AppendEvents,
         })
     }
+}
+
+/// Keep local history evidence outside the portable snapshot. Older readers
+/// must not mistake this envelope for a snapshot they can safely resume.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredSnapshot {
+    snapshot: CommandStateSnapshot,
+    prefixes: BTreeMap<String, [u8; 32]>,
+}
+
+impl StoredSnapshot {
+    fn matches(&self, index: &Index) -> bool {
+        snapshot_prefixes(index, &self.snapshot).as_ref() == Some(&self.prefixes)
+    }
+}
+
+fn snapshot_prefixes(
+    index: &Index,
+    snapshot: &CommandStateSnapshot,
+) -> Option<BTreeMap<String, [u8; 32]>> {
+    snapshot
+        .stream_versions
+        .iter()
+        .map(|(stream, version)| {
+            let prefix = index.prefix(stream.as_ref(), (*version).into())?;
+            Some((stream.to_string(), prefix))
+        })
+        .collect()
 }
 
 fn snapshot_filename(snapshot_id: &CommandStateSnapshotId) -> String {

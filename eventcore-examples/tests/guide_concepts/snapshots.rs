@@ -4,6 +4,7 @@ use eventcore::{
     COMMAND_STATE_SNAPSHOT_REFRESH_THRESHOLD, Command, CommandError, CommandLogic,
     CommandStateSnapshotId, NewEvents, RetryPolicy, StreamId, execute,
 };
+use eventcore_fs::FileEventStore;
 use eventcore_memory::InMemoryEventStore;
 use eventcore_types::{EventStore, StreamVersion};
 use serde::{Deserialize, Serialize};
@@ -79,7 +80,7 @@ impl CommandLogic for ReserveCopy {
 /// The version of the copy's stream that the stored snapshot covers, if a
 /// snapshot has been stored. Reads the snapshot through the backend trait,
 /// which application code has no reason to do.
-async fn snapshot_version(store: &InMemoryEventStore, copy: &StreamId) -> Option<StreamVersion> {
+async fn snapshot_version(store: &impl EventStore, copy: &StreamId) -> Option<StreamVersion> {
     let id = CommandStateSnapshotId::try_new(format!("reserve-copy/v1/{copy}"))
         .expect("a valid snapshot id");
     store
@@ -144,3 +145,67 @@ async fn a_long_stream_is_snapshotted_and_later_runs_fold_only_the_tail() {
     );
 }
 // ANCHOR_END: snapshot_lifecycle
+
+#[tokio::test]
+async fn a_merge_that_moves_a_hold_into_a_cached_prefix_replays_the_copy_in_full() {
+    // Given a copy with a long local history and no current holds
+    let local = tempfile::tempdir().expect("local");
+    let remote = tempfile::tempdir().expect("remote");
+    let (copy, ada, grace) = (copy_stream("7"), member_stream("12"), member_stream("30"));
+    let reserve = || ReserveCopy { copy: copy.clone() };
+    let store = FileEventStore::open(local.path()).expect("open");
+    given(&store, &copy, vec![acquired(&copy, "Dune")]).await;
+    let mut loans = Vec::new();
+    for _ in 0..50 {
+        loans.push(lent(&copy, &ada));
+        loans.push(LibraryEvent::CopyReturned { copy: copy.clone() });
+    }
+    given(&store, &copy, loans).await;
+    let _ = execute(&store, reserve(), RetryPolicy::new())
+        .await
+        .expect("no holds");
+    assert_eq!(
+        snapshot_version(&store, &copy).await,
+        Some(StreamVersion::new(101))
+    );
+    drop(store);
+
+    // When a concurrent root transaction arrives, it precedes the loans in
+    // canonical order even if its timestamp is later than the snapshot.
+    let other = FileEventStore::open(remote.path()).expect("other clone");
+    given(
+        &other,
+        &copy,
+        vec![LibraryEvent::HoldPlaced {
+            copy: copy.clone(),
+            member: grace.clone(),
+        }],
+    )
+    .await;
+    drop(other);
+    for entry in std::fs::read_dir(remote.path().join("events")).expect("transactions") {
+        let entry = entry.expect("transaction");
+        let _ = std::fs::copy(
+            entry.path(),
+            local.path().join("events").join(entry.file_name()),
+        )
+        .expect("merge");
+    }
+    let store = FileEventStore::open(local.path()).expect("merged");
+    let _ = execute(&store, reserve(), RetryPolicy::new())
+        .await
+        .expect("reserve");
+
+    // Then the decision includes the newly arrived hold, not a repeated return
+    assert_eq!(
+        history(&store, &copy).await.last(),
+        Some(&LibraryEvent::CopyReserved {
+            copy: copy.clone(),
+            member: grace
+        })
+    );
+    assert_eq!(
+        snapshot_version(&store, &copy).await,
+        Some(StreamVersion::new(102))
+    );
+}

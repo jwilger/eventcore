@@ -59,7 +59,8 @@ pub struct CommandStateSnapshotId(String);
 ///
 /// The executor builds snapshots for commands that opt in, and an
 /// [`EventStore`](crate::EventStore) that supports them stores each one under
-/// its [`CommandStateSnapshotId`] and returns it unchanged. On a later
+/// its [`CommandStateSnapshotId`] and returns it unchanged while the covered
+/// events remain the same and in the same order. On a later
 /// execution the executor restores the state and reads each stream only after
 /// the recorded version. A snapshot is a cache of a fold: the events remain
 /// the record, and a missing snapshot costs one full fold. A snapshot that

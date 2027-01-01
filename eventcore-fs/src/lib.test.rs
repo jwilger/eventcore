@@ -235,6 +235,12 @@ async fn command_state_snapshots_are_durable_local_and_monotonic() {
     let currency = stream("currency-snapshot");
 
     let store = FileEventStore::open(dir.path()).expect("open");
+    for (id, count) in [(&account, 2), (&currency, 5)] {
+        for version in 0..count {
+            append_one(&store, id, version, "event").await;
+        }
+    }
+    let originals = transaction_files(&dir.path().join("events"));
     let newer = CommandStateSnapshot::new(
         serde_json::json!({ "balance": 2 }),
         HashMap::from([
@@ -273,14 +279,183 @@ async fn command_state_snapshots_are_durable_local_and_monotonic() {
         snapshot.stream_versions.get(&currency),
         Some(&StreamVersion::new(5))
     );
-    assert!(
-        dir.path()
-            .join("events")
-            .read_dir()
-            .expect("events dir")
-            .next()
-            .is_none(),
+    assert_eq!(
+        transaction_files(&dir.path().join("events")),
+        originals,
         "local snapshots must not create replicated event history"
+    );
+}
+
+#[tokio::test]
+async fn changing_an_interior_event_invalidates_a_snapshot_with_the_same_last_event() {
+    // Given three independent roots in canonical order A, B, C
+    let dir = TempDir::new().expect("local");
+    let account = stream("account");
+    let mut roots = Vec::new();
+    for value in ["first", "second", "third"] {
+        let branch = TempDir::new().expect("branch");
+        let store = FileEventStore::open(branch.path()).expect("open");
+        append_one(&store, &account, 0, value).await;
+        let path = transaction_files(&branch.path().join("events")).remove(0);
+        let (header, _) = parse_transaction(&path).expect("transaction");
+        roots.push((
+            (header.created_at, header.replica_id, header.transaction_id),
+            path,
+            branch,
+        ));
+    }
+    roots.sort_by_key(|(key, _, _)| key.clone());
+    let events = dir.path().join("events");
+    fs::create_dir(&events).expect("events");
+    let install = |source: &Path| {
+        let target = events.join(source.file_name().expect("name"));
+        let _ = fs::copy(source, &target).expect("install branch");
+        target
+    };
+    let a = install(&roots[0].1);
+    let _ = install(&roots[2].1);
+    let id = CommandStateSnapshotId::try_new("interior").expect("id");
+    let store = FileEventStore::open(dir.path()).expect("A, C");
+    let snapshot = CommandStateSnapshot::new(
+        serde_json::json!(2),
+        HashMap::from([(account, StreamVersion::new(2))]),
+    );
+    store
+        .save_command_state_snapshot(id.clone(), snapshot)
+        .await
+        .expect("save");
+    drop(store);
+
+    // When switching from [A, C] to [B, C]
+    fs::remove_file(a).expect("remove A");
+    let _ = install(&roots[1].1);
+    let store = FileEventStore::open(dir.path()).expect("B, C");
+    // Then version 2 and the event there still match, but the fold does not.
+    assert!(
+        store
+            .load_command_state_snapshot(id)
+            .await
+            .expect("load")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_shorter_branch_can_replace_a_snapshot_even_when_other_streams_match() {
+    // Given a snapshot and a later event outside the covered prefix
+    let dir = TempDir::new().expect("temp dir");
+    let store = FileEventStore::open(dir.path()).expect("open");
+    let id = CommandStateSnapshotId::try_new("branch").expect("id");
+    let first = stream("first");
+    let second = stream("second");
+    let snapshot = |n| {
+        CommandStateSnapshot::new(
+            serde_json::json!(n),
+            HashMap::from([
+                (first.clone(), StreamVersion::new(1)),
+                (second.clone(), StreamVersion::new(n)),
+            ]),
+        )
+    };
+    append_one(&store, &first, 0, "first").await;
+    append_one(&store, &second, 0, "second").await;
+    append_one(&store, &second, 1, "branch").await;
+    store
+        .save_command_state_snapshot(id.clone(), snapshot(2))
+        .await
+        .expect("save");
+    append_one(&store, &second, 2, "suffix").await;
+    drop(store);
+    let store = FileEventStore::open(dir.path()).expect("reopen");
+    assert!(
+        store
+            .load_command_state_snapshot(id.clone())
+            .await
+            .expect("load")
+            .is_some()
+    );
+    drop(store);
+
+    // When switching to an earlier branch with only the first two transactions
+    for path in &transaction_files(&dir.path().join("events"))[2..] {
+        fs::remove_file(path).expect("switch branch");
+    }
+    let store = FileEventStore::open(dir.path()).expect("earlier branch");
+    assert!(
+        store
+            .load_command_state_snapshot(id.clone())
+            .await
+            .expect("miss")
+            .is_none()
+    );
+    // Then the invalid record no longer blocks a shorter snapshot
+    store
+        .save_command_state_snapshot(id.clone(), snapshot(1))
+        .await
+        .expect("save");
+    assert_eq!(
+        store
+            .load_command_state_snapshot(id)
+            .await
+            .expect("load")
+            .expect("replacement")
+            .state,
+        serde_json::json!(1)
+    );
+}
+
+#[tokio::test]
+async fn unbound_snapshots_are_ignored_and_do_not_block_replacement() {
+    // Given an old cache with a version beyond the current head
+    let dir = TempDir::new().expect("temp dir");
+    let store = FileEventStore::open(dir.path()).expect("open");
+    let id = CommandStateSnapshotId::try_new("legacy").expect("id");
+    let account = stream("account");
+    let snapshot = |n| {
+        CommandStateSnapshot::new(
+            serde_json::json!(n),
+            HashMap::from([(account.clone(), StreamVersion::new(n))]),
+        )
+    };
+    let path = store.shared.roots.snapshot_path(&snapshot_filename(&id));
+    for bytes in [
+        b"{".to_vec(),
+        vec![0xff],
+        serde_json::to_vec(&serde_json::json!({"snapshot": snapshot(0), "prefixes": {}}))
+            .expect("missing fingerprint"),
+        serde_json::to_vec(&snapshot(7)).expect("legacy snapshot"),
+    ] {
+        fs::write(&path, bytes).expect("write");
+        assert!(
+            store
+                .load_command_state_snapshot(id.clone())
+                .await
+                .expect("load unbound")
+                .is_none()
+        );
+    }
+
+    // When a replacement covers an empty stream, it remains valid after an append
+    store
+        .save_command_state_snapshot(id.clone(), snapshot(0))
+        .await
+        .expect("replace");
+    append_one(&store, &account, 0, "new").await;
+    // Then a nonexistent version cannot displace a usable snapshot
+    assert!(
+        store
+            .save_command_state_snapshot(id.clone(), snapshot(5))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .load_command_state_snapshot(id)
+            .await
+            .expect("load")
+            .expect("cached")
+            .state,
+        serde_json::json!(0)
     );
 }
 

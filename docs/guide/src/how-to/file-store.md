@@ -156,13 +156,13 @@ against the history it loaded
 ([#80](https://github.com/jwilger/eventcore/issues/80)). In a long-running
 process, drop the store and open it again when the working tree changes.
 
-**Delete `.eventcore/snapshots/` after every merge or branch switch.** A
-[command-state snapshot](../concepts/snapshots.md) taken before a merge
-stays in use after it, even when the merge put other events earlier in the
-stream, so a command that uses snapshots can decide on state that matches no
-prefix of its stream
-([#61](https://github.com/jwilger/eventcore/issues/61)). Snapshots are local
-to a clone and are rebuilt as commands run.
+Leave `.eventcore/snapshots/` in place. When a command loads a local
+[command-state snapshot](../concepts/snapshots.md), the store checks that
+its saved versions still cover the same events in the same order. It ignores
+snapshots invalidated by a merge or branch switch, and old files without
+that check. If you downgrade to 3.1.0, remove the local snapshot files while
+the store is closed: that version cannot read the new format and requires
+manual invalidation after every history change.
 
 ### Detect forks
 
@@ -268,14 +268,13 @@ empty acknowledgements do not write a stream.
 ### A startup sequence that works
 
 1. Close every store on the directory, then merge.
-2. Delete `.eventcore/snapshots/`.
-3. Open the store and call `status()`. Stop on an error, missing parents or
+2. Open the store and call `status()`. Stop on an error, missing parents or
    integrity failures. Investigate unexpected `replica_conflicts()`.
-4. Review `forks()` and settle them on one clone. Check `unresolved_streams()`
+3. Review `forks()` and settle them on one clone. Check `unresolved_streams()`
    and take a fresh status before resuming work that depends on those streams.
-5. Commit and push the new files in `events/`, including any decisions
+4. Commit and push the new files in `events/`, including any decisions
    without events, so other clones see the decisions instead of repeating them.
-6. Rebuild any read model that cannot take late arrivals, as described under
+5. Rebuild any read model that cannot take late arrivals, as described under
    [Projections after a merge](#projections-after-a-merge).
 
 ### Ordering after a merge

@@ -144,13 +144,12 @@ that execution and the streams are replayed in full.
 
 ## Conflicts and correctness
 
-On the in-memory, SQLite and PostgreSQL stores a snapshot does not weaken the
-consistency guarantee. The expected versions sent with the append are the
+A snapshot does not weaken the consistency guarantee. The expected versions
+sent with the append are the
 snapshot's versions plus the events read since, so they are the true versions
 as of this attempt's read, and the store checks them exactly as it does for a
-full replay. A stale snapshot cannot cause a stale decision, because the tail
-is always read. The file store is the exception after a merge, described
-[below](#which-backends-store-snapshots).
+full replay. The tail is always read. The file store also checks that a
+[merge has not changed the saved prefix](#which-backends-store-snapshots).
 
 The store checks every expected version even when `handle` returns no
 events. If `handle` returns an error, `execute` makes the same check with an
@@ -158,7 +157,7 @@ empty append whenever the attempt read more than one distinct stream. A
 version conflict in either case follows the usual retry policy. Each retry
 loads the snapshot again and catches up from the first changed stream.
 
-A store replaces a stored snapshot only when the new one covers at least the
+A store replaces a valid snapshot only when the new one covers at least the
 stored version of every stream the stored one lists. A slow attempt that read
 older history therefore cannot overwrite a newer snapshot with an older one.
 The rule has a consequence for snapshot IDs: if two executions under one key
@@ -201,14 +200,18 @@ fails, the command fails with an `EventStoreError` before `handle` runs, even
 though the events themselves could have been read, so a command that opts in
 is exposed to one more kind of outage than one that does not.
 
-> **Warning:** The file store does not invalidate snapshots when a `git merge`
-> changes history, a known defect ([#61]). A merge can place another clone's
-> events ahead of local ones in a stream's order. A snapshot taken before the
-> merge then holds state folded from a history that no longer exists, and a
-> command that restores it can decide on that state and commit. If you use
-> snapshots with a file store that is merged, delete the files in
-> `.eventcore/snapshots/` after each merge, while the store is closed. They
-> are rebuilt on demand.
+A file-store merge can change which events are the first 100 in a stream.
+Suppose a hold from another desk lands before the hundredth event. Restoring
+state at version 100 and reading only the tail would miss the hold and fold
+one of the original events twice. The file store checks a fingerprint of the
+ordered event IDs through each saved version. If any prefix changed or is
+now shorter, the entire snapshot counts as absent, including for the next
+save. A command replays in full and can save a replacement even at lower
+versions. A new event *after* the saved prefix only requires normal catch-up.
+
+Files written by EventCore 3.1.0 lack these fingerprints and are ignored.
+[Close the store before merging](../how-to/file-store.md#prepare-the-directory)
+so it builds the index from the new history when it reopens.
 
 ## What must not go in a snapshot
 
@@ -260,7 +263,6 @@ choose stream IDs.
 [Design guidelines](design-guidelines.md#bound-a-long-history-by-starting-a-new-stream)
 shows how to start a new stream for each period.
 
-[#61]: https://github.com/jwilger/eventcore/issues/61
 [#63]: https://github.com/jwilger/eventcore/issues/63
 [#71]: https://github.com/jwilger/eventcore/issues/71
 [#77]: https://github.com/jwilger/eventcore/issues/77

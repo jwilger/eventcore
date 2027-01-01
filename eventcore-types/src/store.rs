@@ -534,7 +534,10 @@ pub trait EventStore: Sync {
     /// The default implementation always returns `Ok(None)`, which makes
     /// every command fold its streams from the first event. A store that
     /// keeps snapshots returns the value most recently accepted by
-    /// [`save_command_state_snapshot`](Self::save_command_state_snapshot).
+    /// [`save_command_state_snapshot`](Self::save_command_state_snapshot)
+    /// while the covered stream prefixes remain intact. If history can change
+    /// (for example, by merging files), return `Ok(None)` when a recorded
+    /// version no longer identifies the same ordered events.
     ///
     /// # Errors
     ///
@@ -558,7 +561,9 @@ pub trait EventStore: Sync {
     /// it, and otherwise leaves the stored one in place and returns `Ok`. The
     /// rule keeps an attempt that read older history from overwriting a
     /// snapshot that includes more events, so the comparison and the
-    /// replacement should be atomic with respect to other saves.
+    /// replacement should be atomic with respect to other saves. A snapshot
+    /// invalidated by a change to the covered history counts as absent, so a
+    /// rebuilt snapshot can replace it even at lower versions.
     ///
     /// The default implementation stores nothing and returns `Ok(())`.
     ///

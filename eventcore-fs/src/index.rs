@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::config::Roots;
@@ -21,6 +22,26 @@ pub(crate) struct IndexedEvent {
     pub(crate) event_data: serde_json::Value,
 }
 
+/// A canonical stream and the identity of each prefix (ADR-0054). Compute
+/// these once as events arrive, not by rereading history on snapshot hits.
+#[derive(Debug, Default)]
+pub(crate) struct CanonicalStream(Vec<(IndexedEvent, [u8; 32])>);
+
+impl CanonicalStream {
+    pub(crate) fn push(&mut self, event: IndexedEvent) {
+        let mut hash = Sha256::new();
+        if let Some((_, previous)) = self.0.last() {
+            hash.update(previous);
+        }
+        hash.update(event.event_id.as_bytes());
+        self.0.push((event, hash.finalize().into()));
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &IndexedEvent> {
+        self.0.iter().map(|(event, _)| event)
+    }
+}
+
 /// The linearized read model, rebuilt from `events/` on open.
 #[derive(Debug, Default)]
 pub(crate) struct Index {
@@ -33,7 +54,7 @@ pub(crate) struct Index {
     /// after everything already ingested.
     pub(crate) by_ingestion: Vec<(Uuid, IndexedEvent)>,
     /// Per-stream events in canonical order.
-    pub(crate) streams: HashMap<String, Vec<IndexedEvent>>,
+    pub(crate) streams: HashMap<String, CanonicalStream>,
     /// Transactions with no children — the current head(s).
     pub(crate) tips: Vec<Uuid>,
     /// This replica's local-ingestion order (sequence-per-event), held so the
@@ -61,7 +82,17 @@ impl Index {
     }
 
     pub(crate) fn stream_head(&self, stream_id: &str) -> usize {
-        self.streams.get(stream_id).map(Vec::len).unwrap_or(0)
+        self.streams
+            .get(stream_id)
+            .map_or(0, |stream| stream.0.len())
+    }
+
+    /// The empty prefix exists even for a stream with no events.
+    pub(crate) fn prefix(&self, stream_id: &str, count: usize) -> Option<[u8; 32]> {
+        let Some(offset) = count.checked_sub(1) else {
+            return Some([0; 32]);
+        };
+        Some(self.streams.get(stream_id)?.0.get(offset)?.1)
     }
 
     /// Record a newly-appended event in local-ingestion order: allocate the
@@ -173,7 +204,7 @@ fn build_index(
     // checkpoint stays valid across reopen); events new to this replica — newly
     // appended or arrived via a `git merge` — get fresh, larger sequences so a
     // cursor advances forward to cover them (ADR-0043(c)).
-    let mut streams: HashMap<String, Vec<IndexedEvent>> = HashMap::new();
+    let mut streams: HashMap<String, CanonicalStream> = HashMap::new();
     let mut positioned: Vec<(Uuid, IndexedEvent)> = Vec::new();
     let mut new_entries: Vec<(Uuid, u64)> = Vec::new();
     for &transaction_id in &order {

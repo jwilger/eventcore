@@ -5,7 +5,8 @@
 
 use eventcore_memory::InMemoryEventStore;
 use eventcore_testing::contract::{
-    backend_contract_tests, test_empty_append_validates_versions, test_positioned_decode_failure,
+    backend_contract_tests, test_command_state_snapshot_round_trip_and_monotonic,
+    test_empty_append_validates_versions, test_positioned_decode_failure,
     test_selected_decode_failure,
 };
 use eventcore_types::{
@@ -101,6 +102,18 @@ impl EventReader for LossyReader {
             .flatten()
             .collect())
     }
+}
+
+#[tokio::test]
+async fn snapshot_round_trip_contract_detects_a_store_that_discards_saves() {
+    // Given a wrapper that keeps the trait's no-storage defaults
+    let factory = || LossyReader(InMemoryEventStore::new());
+    // When explicitly checking for snapshot persistence
+    let failure = test_command_state_snapshot_round_trip_and_monotonic(factory)
+        .await
+        .expect_err("no persistence");
+    // Then the test reaches the load and reports the missing record
+    assert!(failure.to_string().contains("saved snapshot was missing"));
 }
 
 #[tokio::test]

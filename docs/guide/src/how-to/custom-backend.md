@@ -168,7 +168,9 @@ To support snapshots, store one `CommandStateSnapshot` per
 `CommandStateSnapshotId`, and replace a stored snapshot only when the new
 one `covers` it, meaning its recorded stream versions are all at least as
 high. That keeps a command that lost a retry race from overwriting a newer
-snapshot with an older one.
+snapshot with an older one. If merging or switching histories can change
+which events a version covers, verify the ordered prefixes on load. Treat a
+mismatch as no snapshot, including when comparing versions before a save.
 
 ## Implement `EventReader`
 

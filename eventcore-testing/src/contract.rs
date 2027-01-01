@@ -267,9 +267,10 @@ where
 /// Checks that a saved command-state snapshot loads back intact and is not
 /// replaced by an older one.
 ///
-/// The test saves a snapshot, then saves under the same ID a second snapshot
-/// whose stream versions are all lower, and loads. The store must return the
-/// first snapshot's state, stream versions and replay checkpoints.
+/// The test populates two streams, saves a snapshot covering both, then saves
+/// under the same ID a second snapshot whose stream versions are all lower.
+/// On load the store must return the first snapshot's state, stream versions
+/// and replay checkpoints.
 ///
 /// A store that keeps the trait's default snapshot methods saves nothing and
 /// fails here, although the trait permits the defaults
@@ -287,6 +288,18 @@ where
     let snapshot_id = contract_snapshot_id(SCENARIO)?;
     let primary_stream = contract_stream_id(SCENARIO, "primary")?;
     let secondary_stream = contract_stream_id(SCENARIO, "secondary")?;
+    // A backend may bind a snapshot to the actual history it covers.
+    let mut writes = StreamWrites::new();
+    for (stream, count) in [(&primary_stream, 4), (&secondary_stream, 9)] {
+        writes = register_contract_stream(SCENARIO, writes, stream, StreamVersion::new(0))?;
+        for _ in 0..count {
+            writes = append_contract_event(SCENARIO, writes, stream)?;
+        }
+    }
+    let _ = store
+        .append_events(writes)
+        .await
+        .map_err(|error| ContractTestFailure::store_error(SCENARIO, "append_events", error))?;
     let newer = contract_snapshot(&primary_stream, &secondary_stream, 4, 9, 200);
     let stale = contract_snapshot(&primary_stream, &secondary_stream, 3, 8, 100);
 
