@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v1.0.1
 
 ## [Unreleased]
 
+## [4.0.0](https://github.com/jwilger/eventcore/compare/eventcore-v3.1.0...eventcore-v4.0.0) - 2027-01-01
+
+### Bug Fixes
+
+- *(sqlite)* reject configured keys when SQLCipher is unavailable
+- *(projection)* account for every selected row before advancing
+- *(postgres)* deprecate UUID-checkpointed projection runs
+- *(projection)* select historical event names and match literal prefixes
+- *(command)* validate no-ops and multi-stream refusals
+- *(postgres)* [**breaking**] share projector locks and await leadership handoff
+- *(projections)* [**breaking**] distinguish standby contention and fence lost leaders
+- *(stores)* [**breaking**] preserve backend causes and identify the failed operation
+- *(snapshots)* replay unusable caches before reading stream tails
+- *(execution)* [**breaking**] bound discovery and retry waits and reject nonfinite settings
+- *(projection)* support guarded replay and cooperative catch-up
+- *(stores)* preserve command and projection capabilities through wrappers
+- *(api)* expose application types through the facade
+- *(commands)* share retry telemetry across snapshot and full replay
+- *(macros)* preserve generic commands and format refusals lazily
+- *(build)* declare and verify Rust 1.95 and document optional APIs
+- *(model)* preserve owner scope and report provenance per field
+
+### Documentation
+
+- *(guide)* add the EventCore guide as a tested mdBook
+- rewrite the API documentation for every crate
+
+### Features
+
+- *(core)* select every event store through the eventcore facade
+- *(model)* forward snapshot and failure hooks and trace empty decisions
+
 ### Changed
 
 - The workspace now declares and tests Rust 1.95 as its minimum supported version. The repository lint scan runs in CI, not in downstream builds; `CHECK_NO_ALLOW` is no longer used.
