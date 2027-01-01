@@ -22,20 +22,37 @@ const DELIVERY_SOURCE_VERSION: i64 = 1;
 const DELIVERY_SOURCE_MIGRATION: &str =
     include_str!("../../projection-migrations/0001_delivery_source.sql");
 
-/// Errors returned by [`PostgresProjectionSource`].
+/// Error returned by [`PostgresProjectionSource`].
+///
+/// Inside a run, the read variants arrive wrapped in
+/// [`TransactionalProjectionError::Source`](crate::projections::TransactionalProjectionError::Source).
+/// The enum is `#[non_exhaustive]`.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum PostgresProjectionSourceError {
-    /// Connecting the source's PostgreSQL pool failed.
+    /// [`PostgresProjectionSource::new`] or `with_config` could not open its
+    /// connection pool. Check the connection string and that the server is
+    /// reachable.
     #[error("failed to connect projection source")]
     ConnectionFailed(#[source] sqlx::Error),
-    /// Applying the projection source's component-scoped migration failed.
+    /// [`PostgresProjectionSource::migrate`] failed and was rolled back.
+    ///
+    /// Common causes are a role that may not create tables or lock
+    /// `eventcore_events`, and an event store whose own migrations have not
+    /// run, so that `eventcore_events` does not exist.
     #[error("failed to migrate projection source")]
     MigrationFailed(#[source] sqlx::Error),
-    /// Reading the committed delivery sequence failed.
+    /// Reading the high-water mark or a page of events failed.
+    ///
+    /// A missing `eventcore_projection_delivery_frontier` table means the
+    /// source migration has not run. Otherwise run the projection again.
     #[error("failed to read projection delivery source")]
     ReadFailed(#[source] sqlx::Error),
-    /// A persisted delivery value cannot satisfy the public delivery contract.
+    /// A stored value does not fit the type the delivery contract gives it.
+    ///
+    /// `field` names the column, for example a stream ID that is empty or a
+    /// position that is not positive. The data was damaged or written by an
+    /// incompatible version; it cannot be fixed by retrying.
     #[error("invalid persisted {field}: {detail}")]
     InvalidPersistedValue {
         /// Name of the persisted field that could not be represented.
@@ -45,7 +62,22 @@ pub enum PostgresProjectionSourceError {
     },
 }
 
-/// PostgreSQL implementation of the strict, lossless projection delivery source.
+/// The event side of a transactional projection: reads events from a
+/// PostgreSQL event store in the order their appends committed.
+///
+/// A source pairs a pool on the database that holds `eventcore_events` with a
+/// [`DeliverySourceId`], a name you choose for this event log. The identifier
+/// is stored with every projector's progress, and a projector refuses to
+/// continue against a source with a different identifier, so keep it fixed for
+/// the life of the log.
+///
+/// Events are read through the [`ProjectionSource`] implementation, in
+/// *delivery position* order. Positions are consecutive integers starting at 1,
+/// assigned by a trigger when an append's insert runs, under a lock that is
+/// held until the append commits. They therefore follow commit order without
+/// gaps, which `event_id` order does not ([#67](https://github.com/jwilger/eventcore/issues/67)). Call
+/// [`migrate`](Self::migrate) once to install that machinery. A clone shares
+/// the pool.
 #[derive(Debug, Clone)]
 pub struct PostgresProjectionSource {
     pool: Pool<Postgres>,
@@ -53,7 +85,15 @@ pub struct PostgresProjectionSource {
 }
 
 impl PostgresProjectionSource {
-    /// Creates a source with the default PostgreSQL pool configuration.
+    /// Connects to the event store's database with the default
+    /// [`PostgresConfig`] and the given source identifier.
+    ///
+    /// The schema is not touched; call [`migrate`](Self::migrate).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PostgresProjectionSourceError::ConnectionFailed`] if the pool
+    /// cannot connect.
     pub async fn new<S: Into<String>>(
         connection_string: S,
         source_id: DeliverySourceId,
@@ -61,7 +101,13 @@ impl PostgresProjectionSource {
         Self::with_config(connection_string, PostgresConfig::default(), source_id).await
     }
 
-    /// Creates a source with an explicit PostgreSQL pool configuration.
+    /// Connects to the event store's database with the given pool settings and
+    /// source identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PostgresProjectionSourceError::ConnectionFailed`] if the pool
+    /// cannot connect.
     pub async fn with_config<S: Into<String>>(
         connection_string: S,
         config: PostgresConfig,
@@ -78,12 +124,53 @@ impl PostgresProjectionSource {
         Ok(Self::from_pool(pool, source_id))
     }
 
-    /// Creates a source from an existing pool and a stable application-supplied source identity.
+    /// Wraps an `sqlx` pool that you built, under the given source identifier,
+    /// without connecting.
+    ///
+    /// The pool may be the one a [`PostgresEventStore`](crate::PostgresEventStore)
+    /// uses.
     pub fn from_pool(pool: Pool<Postgres>, source_id: DeliverySourceId) -> Self {
         Self { pool, source_id }
     }
 
-    /// Applies the source-owned delivery migration without using SQLx's shared migration ledger.
+    /// Installs the delivery sequence on the event store's database.
+    ///
+    /// In one transaction the migration creates the tables
+    /// `eventcore_projection_delivery` and
+    /// `eventcore_projection_delivery_frontier`, assigns a delivery position to
+    /// every event already stored, and installs a trigger on
+    /// `eventcore_events` that assigns positions to new events. It is recorded
+    /// in `eventcore_projection_schema_versions`, apart from the SQLx ledger,
+    /// and changes nothing when already applied. The connecting role must be
+    /// allowed to create tables even then, because the ledger table is created
+    /// with `CREATE TABLE IF NOT EXISTS` before the check
+    /// ([#143](https://github.com/jwilger/eventcore/issues/143)); calling it on every
+    /// start is safe only under such a role. The event store's own migrations
+    /// must have run first.
+    ///
+    /// Three consequences deserve planning:
+    ///
+    /// - The migration holds `LOCK TABLE eventcore_events IN ACCESS EXCLUSIVE
+    ///   MODE` until it commits. Every command and every read of the event
+    ///   store blocks meanwhile, and the backfill inserts one row per existing
+    ///   event. On a large store, rehearse it and run it in a maintenance
+    ///   window.
+    /// - Events that existed before the migration receive positions in
+    ///   `(stream_id, stream_version, event_id)` order, because their commit
+    ///   order was not recorded. They are delivered stream by stream, not
+    ///   interleaved as they happened.
+    /// - Afterwards every append locks the single frontier row from its insert
+    ///   until its commit. Appends to unrelated streams, which otherwise commit
+    ///   in parallel, wait for each other at that point. The trigger runs as
+    ///   the appending role, which therefore needs `SELECT, INSERT` on
+    ///   `eventcore_projection_delivery` and `SELECT, UPDATE` on
+    ///   `eventcore_projection_delivery_frontier`; without them every append
+    ///   fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PostgresProjectionSourceError::MigrationFailed`] if any
+    /// statement fails; the transaction is rolled back.
     pub async fn migrate(&self) -> Result<(), PostgresProjectionSourceError> {
         run_component_migration(
             &self.pool,
@@ -96,13 +183,26 @@ impl PostgresProjectionSource {
     }
 }
 
+/// Reads committed events from the delivery sequence that
+/// [`migrate`](PostgresProjectionSource::migrate) installs.
 impl ProjectionSource for PostgresProjectionSource {
     type Error = PostgresProjectionSourceError;
 
+    /// Returns the identifier this source was created with.
     fn source_id(&self) -> &DeliverySourceId {
         &self.source_id
     }
 
+    /// Returns the delivery position of the newest committed event, or `None`
+    /// when no event has a position yet.
+    ///
+    /// Every position up to the returned one belongs to a committed event, so
+    /// a reader that stops there misses nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PostgresProjectionSourceError::ReadFailed`] if the query
+    /// fails, which includes a source that was not migrated.
     async fn high_watermark(&self) -> Result<Option<DeliveryPosition>, Self::Error> {
         let watermark: Option<i64> = query_scalar(
             "SELECT NULLIF(last_position, 0) FROM eventcore_projection_delivery_frontier WHERE singleton = TRUE",
@@ -114,6 +214,23 @@ impl ProjectionSource for PostgresProjectionSource {
         watermark.map(delivery_position).transpose()
     }
 
+    /// Returns up to `limit` selected events with positions after `after` and
+    /// within `through`, in ascending position order.
+    ///
+    /// An event is selected when its type name is one of the selection's event
+    /// types and its stream passes the selection's filter. A prefix is compared
+    /// literally and case-sensitively, unlike the `LIKE` match of
+    /// [`EventReader::read_events`](eventcore_types::EventReader::read_events)
+    /// ([#104](https://github.com/jwilger/eventcore/issues/104)); a pattern is translated to an anchored regular
+    /// expression. The limit counts selected events, so an empty result means
+    /// no selected event remains in the range. Payload and metadata are
+    /// returned as the stored JSON text, undecoded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PostgresProjectionSourceError::ReadFailed`] if the query
+    /// fails and [`PostgresProjectionSourceError::InvalidPersistedValue`] if a
+    /// row holds a value the envelope types reject.
     async fn read_envelopes(
         &self,
         selection: &ProjectionSelection,

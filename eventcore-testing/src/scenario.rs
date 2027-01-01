@@ -1,11 +1,121 @@
-//! Given-When-Then testing helpers for eventcore commands.
+//! Given/When/Then tests of a single command against an in-memory store.
 
 use eventcore_memory::InMemoryEventStore;
 use eventcore_types::{
     CommandLogic, Event, EventStore, StreamId, StreamVersion, StreamWrites, collect_events,
 };
 
-/// Builder for Given-When-Then command tests.
+/// A Given/When/Then test of one command.
+///
+/// A scenario owns an empty `InMemoryEventStore`.
+/// [`given_events`](TestScenario::given_events) appends the facts the command
+/// should find, [`when`](TestScenario::when) runs the command through
+/// [`execute`](eventcore::execute) with the default retry policy, and the
+/// [`ScenarioResult`] it returns asserts on the outcome and on what the store
+/// then holds. Because the command goes through `execute`, the scenario also
+/// checks that the command declares the streams it reads and writes, which a
+/// test calling `apply` and `handle` directly does not.
+///
+/// A scenario ends with its command. To run several commands in sequence, to
+/// assert on a read model, or to inject a store fault, use a store directly:
+/// the scenario gives no access to its store or its retry policy.
+///
+/// # Examples
+///
+/// ```
+/// use eventcore::{
+///     Command, CommandError, CommandLogic, Event, NewEvents, StreamId, require,
+/// };
+/// use eventcore_testing::TestScenario;
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// enum LibraryEvent {
+///     CopyAcquired { copy: StreamId },
+///     CopyLent { copy: StreamId, member: StreamId },
+/// }
+/// #
+/// # impl Event for LibraryEvent {
+/// #     fn stream_id(&self) -> &StreamId {
+/// #         match self {
+/// #             LibraryEvent::CopyAcquired { copy } | LibraryEvent::CopyLent { copy, .. } => copy,
+/// #         }
+/// #     }
+/// #
+/// #     fn event_type_name() -> &'static str {
+/// #         "LibraryEvent"
+/// #     }
+/// # }
+///
+/// #[derive(Debug, thiserror::Error)]
+/// #[error("the copy is not on the shelf")]
+/// struct CopyNotOnShelf;
+/// #
+/// # impl From<CopyNotOnShelf> for CommandError {
+/// #     fn from(error: CopyNotOnShelf) -> Self {
+/// #         CommandError::business_rule_violated(error)
+/// #     }
+/// # }
+///
+/// #[derive(Command)]
+/// struct LendCopy {
+///     #[stream]
+///     copy: StreamId,
+///     member: StreamId,
+/// }
+///
+/// impl CommandLogic for LendCopy {
+///     type Event = LibraryEvent;
+///     /// Whether the copy is on the shelf.
+///     type State = bool;
+///
+///     fn apply(&self, _on_shelf: bool, event: &LibraryEvent) -> bool {
+///         matches!(event, LibraryEvent::CopyAcquired { .. })
+///     }
+///
+///     fn handle(&self, on_shelf: bool) -> Result<NewEvents<LibraryEvent>, CommandError> {
+///         require!(on_shelf, CopyNotOnShelf);
+///         Ok(vec![LibraryEvent::CopyLent {
+///             copy: self.copy.clone(),
+///             member: self.member.clone(),
+///         }]
+///         .into())
+///     }
+/// }
+///
+/// # #[tokio::main]
+/// # async fn main() {
+/// let dune = StreamId::try_new("copy-7").expect("a valid stream ID");
+/// let ada = StreamId::try_new("member-12").expect("a valid stream ID");
+/// let acquired = LibraryEvent::CopyAcquired { copy: dune.clone() };
+/// let lent = LibraryEvent::CopyLent {
+///     copy: dune.clone(),
+///     member: ada.clone(),
+/// };
+/// let lend = || LendCopy {
+///     copy: dune.clone(),
+///     member: ada.clone(),
+/// };
+///
+/// // A copy on the shelf can be lent.
+/// let _ = TestScenario::new()
+///     .given_events(dune.clone(), vec![acquired.clone()])
+///     .await
+///     .when(lend())
+///     .await
+///     .succeeded()
+///     .then_events(vec![acquired.clone(), lent.clone()]);
+///
+/// // A copy that is already out cannot.
+/// let _ = TestScenario::new()
+///     .given_events(dune.clone(), vec![acquired, lent])
+///     .await
+///     .when(lend())
+///     .await
+///     .failed_with(CopyNotOnShelf)
+///     .then_event_count(2);
+/// # }
+/// ```
 pub struct TestScenario {
     store: InMemoryEventStore,
 }
@@ -17,14 +127,25 @@ impl Default for TestScenario {
 }
 
 impl TestScenario {
-    /// Create a new test scenario with an empty event store.
+    /// Creates a scenario whose store holds no events.
     pub fn new() -> Self {
         Self {
             store: InMemoryEventStore::new(),
         }
     }
 
-    /// Seed events into a stream as preconditions (the "Given" step).
+    /// Appends `events` to the end of one stream, bypassing commands.
+    ///
+    /// The events are written in one append at the stream's current version, so
+    /// calls for the same stream add to it in call order and calls for different
+    /// streams build up the history across streams. No command's rules are
+    /// consulted: a Given may describe a history that no sequence of commands
+    /// would produce. An empty `events` does nothing.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an event's own `stream_id()` differs from `stream_id`, or if
+    /// the stream cannot be read or appended to.
     pub async fn given_events<E: Event>(self, stream_id: StreamId, events: Vec<E>) -> Self {
         if events.is_empty() {
             return self;
@@ -59,7 +180,19 @@ impl TestScenario {
         self
     }
 
-    /// Execute a command (the "When" step). Returns a result for assertions.
+    /// Executes `command` and captures its outcome and the store's events.
+    ///
+    /// The command runs through [`execute`](eventcore::execute) with
+    /// `RetryPolicy::new()`. Afterwards an [`EventCollector`](crate::EventCollector)
+    /// gathers the events of type `C::Event` from all streams, Givens included, in
+    /// the order they were stored. That read is one batch-mode projection run, so
+    /// it returns at most the first 1,000 events
+    /// ([#56](https://github.com/jwilger/eventcore/issues/56)), and if it fails the
+    /// error is discarded and the result holds the events gathered before the
+    /// failure.
+    ///
+    /// The `ExecutionResponse` of a successful command is discarded, so a scenario
+    /// cannot assert on the number of attempts.
     pub async fn when<C>(self, command: C) -> ScenarioResult<C::Event>
     where
         C: CommandLogic,
@@ -86,14 +219,22 @@ impl TestScenario {
     }
 }
 
-/// Result of executing a command in a test scenario (the "Then" step).
+/// The outcome of a [`TestScenario`]: whether the command succeeded, and the
+/// events the store held afterwards.
+///
+/// Returned by [`TestScenario::when`]. Each assertion panics with a message on
+/// failure and returns `&Self` on success, so assertions chain.
 pub struct ScenarioResult<E> {
     result: Result<(), eventcore_types::CommandError>,
     all_events: Vec<E>,
 }
 
 impl<E: PartialEq + std::fmt::Debug> ScenarioResult<E> {
-    /// Assert the command succeeded.
+    /// Asserts that the command succeeded.
+    ///
+    /// # Panics
+    ///
+    /// Panics with the command's error if it failed.
     pub fn succeeded(&self) -> &Self {
         assert!(
             self.result.is_ok(),
@@ -103,11 +244,18 @@ impl<E: PartialEq + std::fmt::Debug> ScenarioResult<E> {
         self
     }
 
-    /// Assert the command failed with a specific error.
+    /// Asserts that the command failed with an error that reads the same as
+    /// `expected`.
     ///
-    /// Accepts any error type that implements `Into<CommandError>`, matching
-    /// the same pattern used with the `require!` macro. The error is converted
-    /// to `CommandError` via `Into` and compared against the actual result.
+    /// `expected` is converted into a [`CommandError`](eventcore_types::CommandError),
+    /// so a refusal can be given as the application's own error type, the value
+    /// passed to `require!`. The comparison is between the two errors' `Display`
+    /// text and not their types or variants: any error with the same message
+    /// passes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the command succeeded or its error has a different message.
     pub fn failed_with<Err: Into<eventcore_types::CommandError>>(&self, expected: Err) -> &Self {
         let expected_error = expected.into();
         match &self.result {
@@ -126,7 +274,16 @@ impl<E: PartialEq + std::fmt::Debug> ScenarioResult<E> {
         self
     }
 
-    /// Assert the events in the store match the expected list.
+    /// Asserts that the store holds exactly `expected`.
+    ///
+    /// The comparison covers every event in the store and their order, so
+    /// `expected` starts with the Given events in the order they were appended,
+    /// followed by what the command recorded. For a refused command it is the
+    /// Givens alone.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the events differ.
     pub fn then_events(&self, expected: Vec<E>) -> &Self {
         assert_eq!(
             self.all_events, expected,
@@ -135,7 +292,11 @@ impl<E: PartialEq + std::fmt::Debug> ScenarioResult<E> {
         self
     }
 
-    /// Assert the number of events in the store.
+    /// Asserts that the store holds `expected` events, Givens included.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the count differs.
     pub fn then_event_count(&self, expected: usize) -> &Self {
         assert_eq!(
             self.all_events.len(),

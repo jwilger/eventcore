@@ -1,25 +1,84 @@
-//! Chaos testing for EventCore backends.
+//! An event store wrapper that fails stream reads and appends at random.
 //!
-//! This module provides [`ChaosEventStore`], a wrapper around any `EventStore`
-//! that injects probabilistic read/write failures and version conflicts. Use it
-//! to verify that command retry logic handles transient errors correctly.
+//! [`ChaosEventStore`] wraps any `EventStore` and, before passing a call on,
+//! decides from the probabilities in a [`ChaosConfig`] whether to return an
+//! error instead. It serves two kinds of test. With a probability of `1.0` it
+//! is a store that always fails, which is how to test what calling code does
+//! with [`CommandError::EventStoreError`](eventcore_types::CommandError). With
+//! a probability between zero and one it supports a soak test: run many
+//! commands and assert a property that must hold whatever faults occurred, such
+//! as "a command that reported success wrote its events and one that reported
+//! failure wrote nothing".
 //!
-//! The canonical entry point is the [`ChaosEventStoreExt::with_chaos`] extension
-//! method, which is implemented for every `EventStore`:
+//! The wrapper rejects a call before the wrapped store sees it. It never
+//! simulates an append that commits and then reports failure, it adds no delay,
+//! and because it implements only `EventStore` it cannot be handed to
+//! `run_projection` or disturb a projection's reads and checkpoint writes.
 //!
-//! ```no_run
+//! # Examples
+//!
+//! A store that fails every operation ends a command on its first read.
+//! [`execute`](eventcore::execute) retries version conflicts only, so the retry
+//! policy does not come into it.
+//!
+//! ```
+//! use eventcore::{
+//!     Command, CommandError, CommandLogic, Event, NewEvents, RetryPolicy, StreamId, execute,
+//! };
 //! use eventcore_memory::InMemoryEventStore;
 //! use eventcore_testing::chaos::{ChaosConfig, ChaosEventStoreExt};
+//! use serde::{Deserialize, Serialize};
 //!
-//! // Deterministic seed so failures are reproducible across runs.
-//! let base_store = InMemoryEventStore::new();
-//! let chaos_store =
-//!     base_store.with_chaos(ChaosConfig::deterministic().with_failure_probability(0.5));
+//! # #[derive(Debug, Clone, Serialize, Deserialize)]
+//! # struct CopyAcquired {
+//! #     copy: StreamId,
+//! # }
+//! #
+//! # impl Event for CopyAcquired {
+//! #     fn stream_id(&self) -> &StreamId {
+//! #         &self.copy
+//! #     }
+//! #
+//! #     fn event_type_name() -> &'static str {
+//! #         "CopyAcquired"
+//! #     }
+//! # }
+//! #
+//! #[derive(Command)]
+//! struct AcquireCopy {
+//!     #[stream]
+//!     copy: StreamId,
+//! }
 //!
-//! // `chaos_store` is itself an `EventStore`, so it can be passed to
-//! // `eventcore::execute()` like any other backend.
-//! # let _ = chaos_store;
+//! impl CommandLogic for AcquireCopy {
+//!     type Event = CopyAcquired;
+//!     type State = ();
+//!
+//!     fn apply(&self, _state: (), _event: &CopyAcquired) {}
+//!
+//!     fn handle(&self, _state: ()) -> Result<NewEvents<CopyAcquired>, CommandError> {
+//!         Ok(vec![CopyAcquired { copy: self.copy.clone() }].into())
+//!     }
+//! }
+//!
+//! # #[tokio::main]
+//! # async fn main() {
+//! let store = InMemoryEventStore::new()
+//!     .with_chaos(ChaosConfig::deterministic().with_failure_probability(1.0));
+//! let command = AcquireCopy {
+//!     copy: StreamId::try_new("copy-7").expect("a valid stream ID"),
+//! };
+//!
+//! let error = execute(&store, command, RetryPolicy::new())
+//!     .await
+//!     .expect_err("the store fails every read");
+//!
+//! assert!(matches!(error, CommandError::EventStoreError(_)));
+//! # }
 //! ```
+//!
+//! [Test for conflicts and failures](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/testing-failures.md)
+//! shows a soak test built on this wrapper.
 
 use std::{future::Future, sync::Mutex};
 
@@ -30,22 +89,25 @@ use eventcore_types::{
 use nutype::nutype;
 use rand::{RngExt, SeedableRng, random, rngs::StdRng};
 
-/// Probability of injecting read/write failures for chaos testing.
+/// The chance, from `0.0` to `1.0`, that a [`ChaosEventStore`] fails a stream
+/// read or an append with a store failure.
 ///
-/// FailureProbability represents a value in the range [0.0, 1.0] where 0.0 means
-/// never inject failures and 1.0 means always inject failures.
+/// `0.0` never injects and `1.0` always does. [`ChaosConfig`] builds this value
+/// from a plain `f32` in [`ChaosConfig::with_failure_probability`], so tests
+/// rarely construct it themselves.
+///
+/// `try_new` rejects values outside the range but accepts NaN
+/// ([#115](https://github.com/jwilger/eventcore/issues/115)).
 ///
 /// # Examples
 ///
-/// ```no_run
+/// ```
 /// use eventcore_testing::chaos::FailureProbability;
 ///
-/// let never = FailureProbability::try_new(0.0).expect("0.0 is valid");
-/// let sometimes = FailureProbability::try_new(0.5).expect("0.5 is valid");
-/// let always = FailureProbability::try_new(1.0).expect("1.0 is valid");
-/// # let _ = (never, sometimes, always);
+/// let half = FailureProbability::try_new(0.5).expect("0.5 is in range");
+/// assert_eq!(half.into_inner(), 0.5);
 ///
-/// // Values outside [0.0, 1.0] are rejected
+/// // Values outside 0.0..=1.0 are rejected.
 /// assert!(FailureProbability::try_new(1.5).is_err());
 /// assert!(FailureProbability::try_new(-0.1).is_err());
 /// ```
@@ -55,22 +117,24 @@ use rand::{RngExt, SeedableRng, random, rngs::StdRng};
 )]
 pub struct FailureProbability(f32);
 
-/// Probability of injecting version conflicts for chaos testing.
+/// The chance, from `0.0` to `1.0`, that a [`ChaosEventStore`] fails an append
+/// with a version conflict.
 ///
-/// VersionConflictProbability represents a value in the range [0.0, 1.0] where 0.0
-/// means never inject conflicts and 1.0 means always inject conflicts.
+/// `0.0` never injects and `1.0` always does. [`ChaosConfig`] builds this value
+/// from a plain `f32` in [`ChaosConfig::with_version_conflict_probability`].
+///
+/// `try_new` rejects values outside the range but accepts NaN
+/// ([#115](https://github.com/jwilger/eventcore/issues/115)).
 ///
 /// # Examples
 ///
-/// ```no_run
+/// ```
 /// use eventcore_testing::chaos::VersionConflictProbability;
 ///
-/// let never = VersionConflictProbability::try_new(0.0).expect("0.0 is valid");
-/// let sometimes = VersionConflictProbability::try_new(0.5).expect("0.5 is valid");
-/// let always = VersionConflictProbability::try_new(1.0).expect("1.0 is valid");
-/// # let _ = (never, sometimes, always);
+/// let half = VersionConflictProbability::try_new(0.5).expect("0.5 is in range");
+/// assert_eq!(half.into_inner(), 0.5);
 ///
-/// // Values outside [0.0, 1.0] are rejected
+/// // Values outside 0.0..=1.0 are rejected.
 /// assert!(VersionConflictProbability::try_new(1.5).is_err());
 /// assert!(VersionConflictProbability::try_new(-0.1).is_err());
 /// ```
@@ -80,20 +144,23 @@ pub struct FailureProbability(f32);
 )]
 pub struct VersionConflictProbability(f32);
 
-/// Configuration controlling how a [`ChaosEventStore`] injects failures.
+/// How often, and how reproducibly, a [`ChaosEventStore`] injects faults.
 ///
-/// A `ChaosConfig` holds an optional deterministic seed plus the probabilities
-/// of injecting store failures and version conflicts. The probabilities default
-/// to `0.0` (no injection); use the builder methods to raise them.
-///
-/// Start from either [`ChaosConfig::default`] (random seed, no injection) or
-/// [`ChaosConfig::deterministic`] (fixed seed for reproducible runs), then chain
+/// A config holds two probabilities and the choice of random seed. Both
+/// probabilities start at zero, so a config injects nothing until one is
+/// raised. Start from [`ChaosConfig::deterministic`] when a failing run has to
+/// be reproducible, or from [`ChaosConfig::default`] when each run should see
+/// different faults, and raise the probabilities with
 /// [`with_failure_probability`](ChaosConfig::with_failure_probability) and
 /// [`with_version_conflict_probability`](ChaosConfig::with_version_conflict_probability).
 ///
-/// ```no_run
+/// # Examples
+///
+/// ```
 /// use eventcore_testing::chaos::ChaosConfig;
 ///
+/// // One append in ten conflicts and one read or append in four fails, with
+/// // the same faults on every run.
 /// let config = ChaosConfig::deterministic()
 ///     .with_failure_probability(0.25)
 ///     .with_version_conflict_probability(0.1);
@@ -107,13 +174,14 @@ pub struct ChaosConfig {
 }
 
 impl ChaosConfig {
-    /// Creates a config with a fixed seed so injected failures are reproducible.
+    /// Returns a config with a fixed random seed and both probabilities at zero.
     ///
-    /// The failure and version-conflict probabilities still default to `0.0`;
-    /// chain [`with_failure_probability`](ChaosConfig::with_failure_probability)
-    /// and
-    /// [`with_version_conflict_probability`](ChaosConfig::with_version_conflict_probability)
-    /// to enable injection.
+    /// A store built from it draws from a generator seeded with `0`, so the same
+    /// sequence of store calls meets the same faults on every run of the same
+    /// build. The sequence is per store: each [`ChaosEventStore`] starts it from
+    /// the beginning. Calls that race each other on several tasks reach the
+    /// generator in an order the scheduler chooses, so which call receives which
+    /// fault is reproducible only when the calls are made in a fixed order.
     pub fn deterministic() -> Self {
         Self {
             deterministic_seed: Some(0),
@@ -121,20 +189,37 @@ impl ChaosConfig {
         }
     }
 
-    /// Sets the probability of injecting a store failure on reads and appends.
+    /// Sets the chance that a stream read or an append fails with
+    /// [`EventStoreError::StoreFailure`].
     ///
-    /// `probability` is clamped to the `[0.0, 1.0]` range, where `0.0` never
-    /// injects a failure and `1.0` always does.
+    /// The default is `0.0`. Values below `0.0` are raised to `0.0` and values
+    /// above `1.0` are lowered to `1.0`. At `0.0` no failure is injected and at
+    /// `1.0` every read and append fails.
+    ///
+    /// A NaN is accepted here and makes the store panic on the first call that
+    /// consults the probability
+    /// ([#115](https://github.com/jwilger/eventcore/issues/115)), so check a
+    /// probability that a test computes.
     pub fn with_failure_probability(mut self, probability: f32) -> Self {
         self.failure_probability = FailureProbability::try_new(probability.clamp(0.0, 1.0))
             .expect("clamped value is always valid");
         self
     }
 
-    /// Sets the probability of injecting a version conflict on appends.
+    /// Sets the chance that an append fails with
+    /// [`EventStoreError::VersionConflict`].
     ///
-    /// `probability` is clamped to the `[0.0, 1.0]` range, where `0.0` never
-    /// injects a conflict and `1.0` always does.
+    /// The default is `0.0`. Values below `0.0` are raised to `0.0` and values
+    /// above `1.0` are lowered to `1.0`. Stream reads are never affected. An
+    /// injected conflict changes nothing in the wrapped store, so when
+    /// [`execute`](eventcore::execute) retries, the command reads the same history
+    /// and makes the same decision. At `1.0` every append conflicts, and a
+    /// command ends with
+    /// [`CommandError::ConcurrencyError`](eventcore_types::CommandError) when
+    /// its retries run out.
+    ///
+    /// A NaN is accepted here and makes the store panic on the first append
+    /// ([#115](https://github.com/jwilger/eventcore/issues/115)).
     pub fn with_version_conflict_probability(mut self, probability: f32) -> Self {
         self.version_conflict_probability =
             VersionConflictProbability::try_new(probability.clamp(0.0, 1.0))
@@ -144,6 +229,9 @@ impl ChaosConfig {
 }
 
 impl Default for ChaosConfig {
+    /// Returns a config with both probabilities at zero and a seed drawn at
+    /// random for each store built from it, so two runs of a test see
+    /// different faults.
     fn default() -> Self {
         Self {
             deterministic_seed: None,
@@ -155,34 +243,62 @@ impl Default for ChaosConfig {
     }
 }
 
-/// Extension trait that wraps any `EventStore` in a [`ChaosEventStore`].
+/// Adds [`with_chaos`](ChaosEventStoreExt::with_chaos) to every event store.
 ///
-/// This is the canonical entry point for chaos testing. It is implemented for
-/// every `EventStore`, so call `with_chaos` directly on a base store:
+/// The trait is implemented for every `EventStore` that is `Sync`, and also for
+/// a shared reference to one. Wrapping a reference keeps the original store
+/// available to the test, which can then read back what the command wrote
+/// without going through the fault injection.
 ///
-/// ```no_run
+/// # Examples
+///
+/// ```
 /// use eventcore_memory::InMemoryEventStore;
 /// use eventcore_testing::chaos::{ChaosConfig, ChaosEventStoreExt};
 ///
-/// let chaos_store =
-///     InMemoryEventStore::new().with_chaos(ChaosConfig::deterministic().with_failure_probability(0.5));
-/// # let _ = chaos_store;
+/// let store = InMemoryEventStore::new();
+/// let flaky = (&store).with_chaos(ChaosConfig::deterministic().with_failure_probability(0.3));
+/// // Run commands through `flaky`, then inspect `store`.
+/// # let _ = flaky;
 /// ```
 pub trait ChaosEventStoreExt: Sized {
-    /// Wraps `self` in a [`ChaosEventStore`] configured by `config`.
+    /// Wraps the store in a [`ChaosEventStore`] that injects faults as `config`
+    /// describes.
     fn with_chaos(self, config: ChaosConfig) -> ChaosEventStore<Self>;
 }
 
-/// An `EventStore` wrapper that injects probabilistic failures and conflicts.
+/// An `EventStore` that fails some calls and passes the rest to the store it
+/// wraps.
 ///
-/// `ChaosEventStore` forwards reads and appends to the wrapped store, but first
-/// rolls against the probabilities in its [`ChaosConfig`]: it may return a
-/// `StoreFailure` on either operation, or a `VersionConflict` on appends. Because
-/// it implements `EventStore`, it can be passed anywhere a backend is expected,
-/// including `eventcore::execute()`.
+/// Build one with [`ChaosEventStoreExt::with_chaos`] and pass it to
+/// [`execute`](eventcore::execute) in place of the wrapped store.
 ///
-/// Prefer constructing one via [`ChaosEventStoreExt::with_chaos`] rather than
-/// calling [`ChaosEventStore::new`] directly.
+/// On `read_stream`, the wrapper returns
+/// [`EventStoreError::StoreFailure`] with `Operation::ReadStream` at the
+/// failure probability and otherwise reads from the wrapped store.
+///
+/// On `append_events`, it first decides on a version conflict and then on a
+/// failure. If the conflict is chosen it returns
+/// [`EventStoreError::VersionConflict`], naming the placeholder stream
+/// `chaos-conflict` with expected version 0 and actual version 1 whatever the
+/// append contained. Otherwise, if the failure is chosen, it returns
+/// `StoreFailure` with `Operation::AppendEvents`. Otherwise the append goes to
+/// the wrapped store. In both failure cases the wrapped store is not called, so
+/// an injected fault never leaves events behind.
+///
+/// The decision is made when the method is called, before the returned future
+/// is first polled.
+///
+/// Only `read_stream` and `append_events` are forwarded. The snapshot methods
+/// keep the trait's defaults, which load nothing and save nothing, so a command
+/// that uses command-state snapshots runs without them through this wrapper
+/// ([#92](https://github.com/jwilger/eventcore/issues/92)). The type does not
+/// implement `EventReader`, `CheckpointStore` or `ProjectorCoordinator`.
+///
+/// # Panics
+///
+/// A store call panics if the probability it consults is NaN
+/// ([#115](https://github.com/jwilger/eventcore/issues/115)).
 pub struct ChaosEventStore<S> {
     store: S,
     config: ChaosConfig,
@@ -190,11 +306,12 @@ pub struct ChaosEventStore<S> {
 }
 
 impl<S> ChaosEventStore<S> {
-    /// Wraps `store` with chaos injection driven by `config`.
+    /// Wraps `store` so that it injects faults as `config` describes.
     ///
-    /// If the config carries a deterministic seed, the internal RNG is seeded
-    /// from it for reproducible failures; otherwise a random seed is used.
-    /// Most callers should use [`ChaosEventStoreExt::with_chaos`] instead.
+    /// The random generator is created here: seeded with a fixed value if the
+    /// config came from [`ChaosConfig::deterministic`], and with a random one
+    /// otherwise. [`ChaosEventStoreExt::with_chaos`] does the same and reads
+    /// better in a chain.
     pub fn new(store: S, config: ChaosConfig) -> Self {
         let rng = match config.deterministic_seed {
             Some(seed) => StdRng::seed_from_u64(seed),

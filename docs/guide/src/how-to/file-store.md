@@ -51,7 +51,9 @@ command-line tool cannot use one directory at the same moment.
 
 `with_fsync` chooses between `FsyncPolicy::Full`, the default, and
 `FsyncPolicy::None`. Under `Full`, an append returns only after the
-transaction file has been flushed to disk. `None` skips the flush, which
+transaction file has been flushed to disk. The flush of the `events/`
+directory that follows is attempted and its failure is ignored, a known
+defect ([#122](https://github.com/jwilger/eventcore/issues/122)). `None` skips the flush, which
 makes test suites much faster and leaves recent commands exposed to a power
 failure.
 
@@ -87,7 +89,7 @@ nothing, and its expected versions are not checked, a known defect
 gives the consequences).
 
 The file is JSON Lines. Its first line is a header that names the clone that
-wrote it by its replica identifier, the transactions that were the newest
+wrote it by its replica identity, the transactions that were the newest
 that clone knew at the time (its *parents*), and the version at which the
 command expected each stream in its consistency boundary. Each following
 line is one event. The store computes every stream's order and versions from
@@ -147,11 +149,11 @@ your forks has to expect forks that need nothing.
 
 Each of these guards against a defect in 3.1.0.
 
-**Record events on one git branch per clone.** The replica identifier belongs
+**Record events on one git branch per clone.** The replica identity belongs
 to the directory and does not change with the branch. If one clone records a
 command on a feature branch, switches to `main`, records another there and
 merges the branches, the store finds two unordered transactions with one
-replica identifier and takes them for a
+replica identity and takes them for a
 [duplicated identity](#replica-identity-and-copied-directories), a known
 defect ([#103](https://github.com/jwilger/eventcore/issues/103)). From then
 on `status`, `detect_forks` and `reconcile` fail, and nothing repairs the
@@ -238,7 +240,7 @@ content is the resolution events.
 > **Warning:** In 3.1.0 `reconcile` can leave the store permanently unable
 > to report forks, a known defect
 > ([#102](https://github.com/jwilger/eventcore/issues/102)). A resolution is
-> stamped with this clone's replica identifier and descends only from the
+> stamped with this clone's replica identity and descends only from the
 > fork's own transactions. Anything else this clone has written that those
 > transactions do not descend from is then an unordered transaction with the
 > same identifier, and the store reports `ReplicaIdentityConflict` from then
@@ -352,11 +354,17 @@ processes on the same machine and is released if the holder dies.
 
 Checkpoints are positions in the order `index/` records. If you delete
 `index/`, delete `checkpoints/` as well and let projectors rebuild; a
-checkpoint that outlives its index points at the wrong events.
+checkpoint that outlives its index points at the wrong events
+([#137](https://github.com/jwilger/eventcore/issues/137)). A crash can leave the last line of `index/ingestion.log`
+cut short, after which `open` fails with `Corrupted` until the log is deleted
+([#138](https://github.com/jwilger/eventcore/issues/138)). If an append
+stores its transaction file and then cannot write that order, it returns
+`StoreFailure` although the events are stored, a known defect
+([#132](https://github.com/jwilger/eventcore/issues/132)).
 
 ## Replica identity and copied directories
 
-Every clone that writes has a replica identifier, a UUID kept in
+Every clone that writes has a replica identity, a UUID kept in
 `.eventcore/` and stamped into the header of each transaction it writes. The
 store expects all transactions with one identifier to form a single chain.
 Two that are unordered are taken as proof that an identity was duplicated,
@@ -384,8 +392,22 @@ The index is built by reading every file in `events/` at open and lives in
 memory, so startup time and memory grow with the total number of events, and
 the repository grows by a file per command. `read_stream` also decodes a
 whole stream before it returns the first event, a known defect
-([#107](https://github.com/jwilger/eventcore/issues/107)). The store suits
-histories in the thousands or tens of thousands of commands.
+([#107](https://github.com/jwilger/eventcore/issues/107)). For reads and
+appends the store suits histories in the thousands or tens of thousands of
+commands.
+
+The merge methods have a much lower ceiling in 3.1.0. `status`,
+`detect_forks` and `reconcile` compare every pair of transactions that carry
+one replica identity, and the time that takes grows far faster than the
+history. In one measurement a clone that had written 500 transactions waited
+1.5 seconds for `status()`, 15 seconds at 1,000 and 81 seconds at 2,000, a
+known defect ([#140](https://github.com/jwilger/eventcore/issues/140)). Until it is fixed, plan for no
+more than a few thousand commands from each clone in a store you merge.
+
+Opening has a ceiling of its own. `open` walks each transaction's ancestors
+recursively, and in a release build it overflowed the stack and aborted the
+process between 20,000 and 30,000 transactions when called on a Tokio worker
+thread ([#139](https://github.com/jwilger/eventcore/issues/139)).
 
 A directory has one writer at a time, and every append takes a single lock,
 so the store offers no write concurrency.

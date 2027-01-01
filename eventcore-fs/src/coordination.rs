@@ -51,14 +51,48 @@ fn map_try_lock_to_store_locked(error: fs4::TryLockError, path: &Path) -> FsEven
     }
 }
 
-/// A file-based [`CheckpointStore`]: one JSON file per subscription.
+/// Projector checkpoints kept as one small file per projector name.
+///
+/// The files live under `<root>/checkpoints`, each named by the hex encoding
+/// of the projector's name. Open it on the same root as the
+/// [`FileEventStore`](crate::FileEventStore) whose events the projector reads;
+/// it does not take the store's lock, so it can be opened while the store is.
+/// A clone refers to the same directory.
+///
+/// Checkpoints are positions in one clone's ingestion order. They are excluded
+/// from git by the generated `.gitignore` and must stay that way, and they must
+/// be deleted together with `<root>/index`, whose order they refer to.
+///
+/// # Examples
+///
+/// ```
+/// use eventcore_fs::FileCheckpointStore;
+/// use eventcore_types::{CheckpointStore, StreamPosition};
+///
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let directory = tempfile::tempdir()?;
+/// let checkpoints = FileCheckpointStore::open(directory.path())?;
+/// assert_eq!(checkpoints.load("overdue-loans").await?, None);
+///
+/// let position = StreamPosition::new(uuid::Uuid::now_v7());
+/// checkpoints.save("overdue-loans", position).await?;
+/// assert_eq!(checkpoints.load("overdue-loans").await?, Some(position));
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone)]
 pub struct FileCheckpointStore {
     dir: PathBuf,
 }
 
 impl FileCheckpointStore {
-    /// Open (or create) a checkpoint store under `<root>/checkpoints`.
+    /// Opens the checkpoint store for `root`, creating `<root>/checkpoints` if
+    /// it does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsCheckpointError::Io`] if the directory cannot be created.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, FsCheckpointError> {
         let dir = root.as_ref().join("checkpoints");
         fs::create_dir_all(&dir)?;
@@ -70,9 +104,17 @@ impl FileCheckpointStore {
     }
 }
 
+/// Keeps each projector's checkpoint in a file of its own.
 impl CheckpointStore for FileCheckpointStore {
     type Error = FsCheckpointError;
 
+    /// Returns the position last saved for `name`, or `None` if the projector
+    /// has no checkpoint file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsCheckpointError::Corrupted`] if the file does not contain a
+    /// UUID and [`FsCheckpointError::Io`] if it cannot be read.
     async fn load(&self, name: &str) -> Result<Option<StreamPosition>, Self::Error> {
         let path = self.path(name);
         match fs::read_to_string(&path) {
@@ -90,6 +132,19 @@ impl CheckpointStore for FileCheckpointStore {
         }
     }
 
+    /// Stores `position` as the checkpoint for `name`, replacing any earlier
+    /// value without comparing the two.
+    ///
+    /// The file is replaced by a rename, so a reader never sees a partial
+    /// value. It is not flushed to disk under either
+    /// [`FsyncPolicy`](crate::FsyncPolicy)
+    /// ([#136](https://github.com/jwilger/eventcore/issues/136)), so a power failure can set a
+    /// projector back to an earlier checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsCheckpointError::Io`] if the file cannot be written or
+    /// renamed.
     async fn save(&self, name: &str, position: StreamPosition) -> Result<(), Self::Error> {
         let path = self.path(name);
         let tmp = path.with_extension("json.tmp");
@@ -99,14 +154,48 @@ impl CheckpointStore for FileCheckpointStore {
     }
 }
 
-/// A file-based [`ProjectorCoordinator`]: per-subscription OS advisory locks.
+/// Projector leadership through operating-system file locks.
+///
+/// Each projector name has a lock file under `<root>/locks`, and the leader
+/// holds an exclusive advisory lock on it. The lock excludes every other
+/// holder on the same machine, in this process or another, and the operating
+/// system releases it if the holder dies. It does not coordinate processes on
+/// different machines. A clone refers to the same directory.
+///
+/// # Examples
+///
+/// ```
+/// use eventcore_fs::{FileProjectorCoordinator, FsCoordinationError};
+/// use eventcore_types::ProjectorCoordinator;
+///
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let directory = tempfile::tempdir()?;
+/// let coordinator = FileProjectorCoordinator::open(directory.path())?;
+///
+/// let leader = coordinator.try_acquire("overdue-loans").await?;
+/// assert!(matches!(
+///     coordinator.try_acquire("overdue-loans").await,
+///     Err(FsCoordinationError::LeadershipNotAcquired { .. })
+/// ));
+///
+/// drop(leader);
+/// assert!(coordinator.try_acquire("overdue-loans").await.is_ok());
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone)]
 pub struct FileProjectorCoordinator {
     dir: PathBuf,
 }
 
 impl FileProjectorCoordinator {
-    /// Open (or create) a coordinator under `<root>/locks`.
+    /// Opens the coordinator for `root`, creating `<root>/locks` if it does
+    /// not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsCoordinationError::Io`] if the directory cannot be created.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, FsCoordinationError> {
         let dir = root.as_ref().join("locks");
         fs::create_dir_all(&dir)?;
@@ -114,10 +203,21 @@ impl FileProjectorCoordinator {
     }
 }
 
+/// Grants leadership for a projector name to one holder per machine.
 impl ProjectorCoordinator for FileProjectorCoordinator {
     type Error = FsCoordinationError;
     type Guard = FileLeadershipGuard;
 
+    /// Takes leadership for `subscription_name` if nobody holds its lock file,
+    /// without waiting.
+    ///
+    /// Leadership lasts until the returned guard is dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`FsCoordinationError::LeadershipNotAcquired`] if the lock is held, and
+    /// [`FsCoordinationError::Io`] if the lock file cannot be created or the
+    /// lock request fails for another reason.
     async fn try_acquire(&self, subscription_name: &str) -> Result<Self::Guard, Self::Error> {
         let path = self
             .dir
@@ -133,7 +233,11 @@ impl ProjectorCoordinator for FileProjectorCoordinator {
     }
 }
 
-/// Leadership guard. Dropping it closes the file, releasing the advisory lock.
+/// Proof of leadership for one projector name, returned by
+/// [`FileProjectorCoordinator`]'s `try_acquire`.
+///
+/// The guard holds the open lock file. Dropping it closes the file, which
+/// releases the lock at once; the lock file itself stays on disk.
 #[derive(Debug)]
 pub struct FileLeadershipGuard {
     _file: File,

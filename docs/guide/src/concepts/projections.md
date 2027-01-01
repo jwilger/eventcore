@@ -289,7 +289,7 @@ How far the lock reaches depends on the backend:
 | `eventcore-memory` | A table inside the store value | Runners sharing that store value |
 | `eventcore-sqlite` | A set inside the store value | Runners sharing that store value. Other processes using the same file, and other store values in the same process, are not excluded ([#68]) |
 | `eventcore-postgres` | A session advisory lock keyed by a hash of the name | Every process connected to the database. It is released when the run ends or its connection closes |
-| `eventcore-fs` | An operating-system file lock in the coordinator's directory | Every process using that directory |
+| `eventcore-fs` | An operating-system file lock in the coordinator's directory | Every process on the same machine using that directory. Processes on other machines are not excluded |
 
 On SQLite, then, two processes can run the same projector against one
 database file, each applying every event and overwriting the other's

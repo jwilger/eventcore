@@ -17,7 +17,11 @@ const PROJECTION_DESTINATION_MIGRATION: &str =
     include_str!("../../projection-migrations/0002_projection_destination.sql");
 const PROJECTION_LEADER_NAMESPACE: &str = "eventcore:transactional-projection:";
 
-/// Durable progress committed beside a projection's read-model effects.
+/// How far a transactional projector has got, as stored beside its read model.
+///
+/// Returned by [`PostgresProjectionStore::progress`]. The row is written in the
+/// same transaction as each event's effect, so the read model reflects exactly
+/// the selected events up to [`position`](Self::position).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectionProgress {
     source_id: DeliverySourceId,
@@ -26,30 +30,52 @@ pub struct ProjectionProgress {
 }
 
 impl ProjectionProgress {
-    /// Returns the delivery source identity bound to this progress row.
+    /// Returns the identifier of the source the position refers to.
     pub fn source_id(&self) -> &DeliverySourceId {
         &self.source_id
     }
 
-    /// Returns the selection identity bound to this progress row.
+    /// Returns the identifier of the selection the projector ran with.
     pub fn selection_id(&self) -> &ProjectionSelectionId {
         &self.selection_id
     }
 
-    /// Returns the last transactionally committed delivery position.
+    /// Returns the delivery position of the last event committed or skipped.
     pub fn position(&self) -> DeliveryPosition {
         self.position
     }
 }
 
-/// PostgreSQL destination containing a transactional projection's read model and progress.
+/// The read-model side of a transactional projection: the database that holds
+/// your read-model tables and one row of progress per projector.
+///
+/// The runner takes one connection from this store's pool per running
+/// projector and keeps it for the whole run, holding the projector's leadership
+/// lock on it and running every read-model transaction through it. Size the
+/// pool for one such connection per projector plus your own queries, and
+/// connect directly or through a pooler in session mode. The leadership lock is
+/// a session-scoped advisory lock derived from the projector name; it is not
+/// the lock `eventcore::run_projection` takes for the same name.
+///
+/// Call [`migrate`](Self::migrate) once before the first run. A clone shares
+/// the pool.
 #[derive(Debug, Clone)]
 pub struct PostgresProjectionStore {
     pool: Pool<Postgres>,
 }
 
 impl PostgresProjectionStore {
-    /// Connects a destination pool with the standard EventCore PostgreSQL configuration.
+    /// Connects to the read-model database with the default
+    /// [`PostgresConfig`]: 10 connections, a 30 second acquire timeout and a
+    /// 600 second idle timeout.
+    ///
+    /// There is no `with_config`; for other settings build the pool yourself
+    /// and use [`from_pool`](Self::from_pool). The schema is not touched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionalProjectionError::ProgressStore`] if the pool
+    /// cannot connect.
     pub async fn new<S: Into<String>>(
         connection_string: S,
     ) -> Result<Self, TransactionalProjectionError> {
@@ -65,12 +91,29 @@ impl PostgresProjectionStore {
         Ok(Self::from_pool(pool))
     }
 
-    /// Creates a projection destination from an application-owned pool.
+    /// Wraps an `sqlx` pool that you built, without connecting.
+    ///
+    /// Pass the pool your application already uses for the read model to share
+    /// it, keeping in mind the connection each running projector pins.
     pub fn from_pool(pool: Pool<Postgres>) -> Self {
         Self { pool }
     }
 
-    /// Applies the destination-owned progress migration through the separate projection ledger.
+    /// Creates the `eventcore_projection_progress` table if it does not exist.
+    ///
+    /// The migration is recorded in `eventcore_projection_schema_versions`,
+    /// apart from the SQLx ledger, and changes nothing when already applied.
+    /// The connecting role must be allowed to create tables even then, because
+    /// the ledger table is created with `CREATE TABLE IF NOT EXISTS` before
+    /// the check ([#143](https://github.com/jwilger/eventcore/issues/143)); calling it on
+    /// every start is safe only under such a role. It does not create your
+    /// read-model tables. At run time the application's role needs `SELECT`, `INSERT`,
+    /// `UPDATE` and `DELETE` on the progress table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionalProjectionError::ProgressStore`] if a statement
+    /// fails; the transaction is rolled back.
     pub async fn migrate(&self) -> Result<(), TransactionalProjectionError> {
         run_component_migration(
             &self.pool,
@@ -82,7 +125,32 @@ impl PostgresProjectionStore {
         .map_err(progress_error)
     }
 
-    /// Reads public durable progress for one projector, if it has committed an event.
+    /// Returns the stored progress of `projector`, or `None` if it has not yet
+    /// committed or skipped an event, or was reset.
+    ///
+    /// The query does not take leadership, so it is safe to call for
+    /// monitoring while the projector runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionalProjectionError::ProgressStore`] if the query
+    /// fails, which includes a destination that was not migrated, or if the
+    /// stored row holds an invalid identifier or position.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use eventcore_postgres::projections::{PostgresProjectionStore, ProjectorName};
+    ///
+    /// # async fn example(destination: PostgresProjectionStore) -> Result<(), Box<dyn std::error::Error>> {
+    /// let name = ProjectorName::try_new("catalog-v1")?;
+    /// match destination.progress(&name).await? {
+    ///     Some(progress) => println!("applied through {}", progress.position().get()),
+    ///     None => println!("nothing applied yet"),
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn progress(
         &self,
         projector: &ProjectorName,

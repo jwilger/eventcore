@@ -39,7 +39,6 @@ jobs:
               - 'eventcore-check/tests/fixtures/**'
               - 'scripts/verify-experimental-model-isolation.sh'
               - 'docs/**'
-              - 'ARCHITECTURE.md'
               - 'README.md'
               - 'rust-toolchain.toml'
               - '.github/workflows/ci.yml'
@@ -130,6 +129,25 @@ jobs:
 
       - name: Build the guide
         run: mdbook build docs/guide
+
+  rustdoc:
+    name: Rustdoc
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build API documentation
+        run: cargo doc --workspace --all-features --no-deps
 
   clippy:
     name: Clippy

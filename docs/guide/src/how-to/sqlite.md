@@ -150,7 +150,10 @@ runs in parallel. Two commands on unrelated streams commit one after the
 other. Throughput is bounded by how fast one connection commits, which with
 the default `synchronous = FULL` means a sync to disk per command. A long
 operation delays all others: a projector reading a large page of events holds
-the mutex while it reads, and commands wait.
+the mutex while it reads, and commands wait. `read_stream` holds it until
+the stream it returned is drained or dropped, so a stream of more than 64
+events that you keep without polling blocks every other call on the store, a
+known defect ([#121]).
 
 > **Warning:** Do not open one database file from two processes, or through
 > two `SqliteEventStore` values in one process. SQLite's file locking keeps
@@ -197,4 +200,5 @@ keeps checkpoints in a different file from the events.
 [#68]: https://github.com/jwilger/eventcore/issues/68
 [#78]: https://github.com/jwilger/eventcore/issues/78
 [#88]: https://github.com/jwilger/eventcore/issues/88
+[#121]: https://github.com/jwilger/eventcore/issues/121
 [#89]: https://github.com/jwilger/eventcore/issues/89

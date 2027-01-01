@@ -240,7 +240,10 @@ today ([#68]).
 
 `eventcore-testing` packages the behavior every backend must have as one
 macro. Give it a name for the generated test module and three factories,
-each an expression that can be called with no arguments.
+each an expression that can be called with no arguments. The macro compiles
+each factory inside the module it generates, so write its path in full or
+from `crate::`; a name brought in by `use` in the test file does not resolve
+there.
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_backends/custom_backend.rs:contract_suite}}

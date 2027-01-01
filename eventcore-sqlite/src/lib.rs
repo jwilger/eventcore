@@ -1,24 +1,138 @@
-//! SQLite event store backend for EventCore.
+//! An event store that keeps events, projector checkpoints and command-state
+//! snapshots in one SQLite database file.
 //!
-//! This crate provides a lightweight, file-based [`SqliteEventStore`] suitable
-//! for testing, development, and single-machine deployments.
+//! Choose this backend for a desktop or command-line application, an embedded
+//! device, or a service that runs as a single process. There is no server to
+//! operate, and the file can be encrypted at rest with SQLCipher. Applications
+//! usually reach the crate as `eventcore::sqlite`, through the `sqlite` feature
+//! of `eventcore`; depend on `eventcore-sqlite` directly to enable the
+//! `encryption` feature.
 //!
-//! Optional SQLCipher encryption is supported via the `encryption_key` field
-//! in [`SqliteConfig`]. When an encryption key is provided, the database file
-//! is encrypted at rest using SQLCipher.
+//! # What it guarantees
 //!
-//! SQLCipher encryption only takes effect when the `encryption` Cargo feature
-//! is enabled (it is off by default). Without it the crate links vanilla
-//! SQLite, the `encryption_key` PRAGMA is silently ignored, and the database
-//! is written unencrypted.
+//! [`SqliteEventStore`] owns one connection behind an asynchronous mutex. Every
+//! read, append, checkpoint save and projection poll takes that mutex in turn,
+//! so within one process and one store value appends are atomic and
+//! version-checked, and nothing runs in parallel: commands on unrelated streams
+//! commit one after the other.
 //!
-//! `SqliteEventStore` implements `EventStore`, `EventReader`, `CheckpointStore`,
-//! and projector coordination from `eventcore-types`. Its normal migration
-//! creates the durable command-state snapshot table used by snapshot-enabled
-//! commands.
+//! - **Durability.** An append returns after SQLite has committed its
+//!   transaction. [`SqliteEventStore::new`] switches the file to write-ahead
+//!   logging and leaves SQLite's `synchronous` setting at its default.
+//! - **One process, one store value per file.** A second connection to the same
+//!   file, from this process or another, keeps the database intact but breaks
+//!   two things. An append that loses a race with the other connection fails
+//!   with [`EventStoreError::StoreFailure`], which `execute` does not retry,
+//!   where a version conflict would have been retried ([#88](https://github.com/jwilger/eventcore/issues/88)). And
+//!   projector leadership is a set in the store value's memory, so each store
+//!   value runs every projector ([#68](https://github.com/jwilger/eventcore/issues/68)).
+//! - **Checkpoints and snapshots** are rows in the same file as the events and
+//!   last as long as the file does.
+//! - **Stored events are not protected from edits.** The schema has no triggers
+//!   that refuse `UPDATE` or `DELETE` ([#89](https://github.com/jwilger/eventcore/issues/89)); file permissions, and
+//!   encryption where it applies, are the only protection.
 //!
-//! Construct a store using [`SqliteEventStore::from_connection`] with a
-//! `rusqlite::Connection`. Use `:memory:` for in-memory stores in tests.
+//! It is not suitable for a service that runs as several processes, or for a
+//! busy server where commands must commit concurrently. Use `eventcore-postgres`
+//! there.
+//!
+//! # Example
+//!
+//! The example opens a private in-memory database, creates the schema, appends
+//! one event and reads it back. For a database file, replace
+//! [`SqliteEventStore::in_memory`] with [`SqliteEventStore::new`]. Most code
+//! passes the store to `eventcore::execute` and `eventcore::run_projection`
+//! and never calls the storage traits itself.
+//!
+//! ```
+//! use eventcore_sqlite::SqliteEventStore;
+//! use eventcore_types::{
+//!     Event, EventStore, StreamId, StreamVersion, StreamWrites, collect_events,
+//! };
+//! use serde::{Deserialize, Serialize};
+//!
+//! #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+//! enum LibraryEvent {
+//!     MemberJoined { member: StreamId, name: String },
+//! }
+//!
+//! impl Event for LibraryEvent {
+//!     fn stream_id(&self) -> &StreamId {
+//!         match self {
+//!             LibraryEvent::MemberJoined { member, .. } => member,
+//!         }
+//!     }
+//!
+//!     fn event_type_name() -> &'static str {
+//!         "LibraryEvent"
+//!     }
+//! }
+//!
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let store = SqliteEventStore::in_memory()?;
+//! store.migrate().await?;
+//!
+//! let member = StreamId::try_new("member-ada")?;
+//! let joined = LibraryEvent::MemberJoined {
+//!     member: member.clone(),
+//!     name: "Ada".to_string(),
+//! };
+//! let writes = StreamWrites::new()
+//!     .register_stream(member.clone(), StreamVersion::new(0))?
+//!     .append(joined.clone())?;
+//! store.append_events(writes).await?;
+//!
+//! let events: Vec<LibraryEvent> = collect_events(store.read_stream(member).await?).await?;
+//! assert_eq!(events, vec![joined]);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Configuration
+//!
+//! [`SqliteConfig`] has two public fields and no `Default`.
+//!
+//! | Field | Type | Default | Valid values |
+//! | --- | --- | --- | --- |
+//! | `path` | `PathBuf` | Required | Path of the database file, which is created if absent |
+//! | `encryption_key` | `Option<String>` | Required | `None`, or a SQLCipher key. Ignored without the `encryption` feature ([#78](https://github.com/jwilger/eventcore/issues/78)) |
+//!
+//! [`SqliteEventStore::new`] sets the journal mode to write-ahead logging and
+//! applies the key. Nothing else is configurable there; for any other pragma,
+//! open the connection yourself and pass it to
+//! [`SqliteEventStore::from_connection`]. No constructor creates the schema:
+//! call [`SqliteEventStore::migrate`] on every start.
+//!
+//! # Feature flags
+//!
+//! | Feature | Default | Effect |
+//! | --- | --- | --- |
+//! | `bundled` | yes | Compiles SQLite from source and links it statically, so the target machine needs no SQLite library. Disable it to link a system SQLite. |
+//! | `encryption` | no | Links a bundled SQLCipher with a vendored OpenSSL in place of plain SQLite, which makes `encryption_key` take effect. |
+//!
+//! Without `encryption`, a configured key is silently ignored and the database
+//! is written unencrypted ([#78](https://github.com/jwilger/eventcore/issues/78)). [`SqliteConfig::encryption_key`]
+//! shows how to detect that at startup.
+//!
+//! # Items
+//!
+//! | Item | Purpose |
+//! | --- | --- |
+//! | [`SqliteEventStore`] | Events, checkpoints, snapshots and leadership in one value. The type to pass to `execute` and `run_projection`. |
+//! | [`SqliteConfig`] | Path and optional key for [`SqliteEventStore::new`] and [`SqliteCheckpointStore::new`]. |
+//! | [`SqliteCheckpointStore`] | Checkpoints alone, for keeping them in a different file from the events. |
+//! | [`SqliteProjectorCoordinator`] | In-process leadership alone. |
+//! | [`SqliteCoordinationGuard`] | Held while a projector is leader; dropping it releases leadership. |
+//! | [`SqliteEventStoreError`], [`SqliteCheckpointError`], [`SqliteCoordinationError`] | Errors of construction and migration, of checkpoints, and of leadership. |
+//! | [`rusqlite`] | The `rusqlite` version this crate links, for building a connection to hand to `from_connection`. |
+//!
+//! # Further reading
+//!
+//! [Run on SQLite](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/sqlite.md) covers backups under write-ahead
+//! logging, encryption and the concurrency model.
+//! [Choose a backend](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/choose-a-backend.md) compares the four
+//! backends.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -29,6 +143,13 @@ use eventcore_types::{
     EventReader, EventStore, EventStoreError, EventStream, EventStreamSlice, Operation,
     ProjectorCoordinator, StreamId, StreamPosition, StreamVersion, StreamWriteEntry, StreamWrites,
 };
+/// The `rusqlite` crate this backend is compiled against.
+///
+/// A connection passed to [`SqliteEventStore::from_connection`] must come from
+/// this exact version, because a second `rusqlite` in the build is an unrelated
+/// type and two crates that each link a native SQLite library do not build
+/// together. Use this re-export and do not add `rusqlite` to your own
+/// `Cargo.toml`. The version can change with any EventCore release.
 pub use rusqlite;
 use rusqlite::OptionalExtension;
 use rusqlite::{params, params_from_iter};
@@ -41,63 +162,143 @@ use uuid::Uuid;
 // Error types
 // ---------------------------------------------------------------------------
 
-/// Errors that can occur when creating or using a [`SqliteEventStore`].
+/// Error returned when opening or migrating a [`SqliteEventStore`] or a
+/// [`SqliteCheckpointStore`].
+///
+/// Reads and appends do not use this type; they report
+/// [`EventStoreError`].
 #[derive(Debug, Error)]
 pub enum SqliteEventStoreError {
+    /// The database could not be opened or prepared.
+    ///
+    /// Causes are a path that cannot be opened or created, a failure to switch
+    /// to write-ahead logging, and, when SQLCipher is linked, a key that does
+    /// not fit the file (a wrong key, or a key given for an unencrypted file).
+    /// Check the path, its permissions and the key.
     #[error("failed to open SQLite connection: {0}")]
     ConnectionFailed(#[source] rusqlite::Error),
 
+    /// A `CREATE TABLE` or `CREATE INDEX` statement in `migrate` failed.
+    ///
+    /// The usual causes are a read-only file or directory, a full disk, and a
+    /// file locked by another connection.
     #[error("migration failed: {0}")]
     MigrationFailed(#[source] rusqlite::Error),
 
+    /// The blocking task that runs the migration panicked or was cancelled
+    /// because the Tokio runtime is shutting down.
+    ///
+    /// The string is the join error's message.
     #[error("internal task failed: {0}")]
     TaskFailed(String),
 }
 
-/// Errors from checkpoint store operations on a [`SqliteEventStore`].
+/// Error returned by the SQLite [`CheckpointStore`] implementations.
 #[derive(Debug, Error)]
 pub enum SqliteCheckpointError {
+    /// SQLite rejected the checkpoint query or update.
+    ///
+    /// The most common cause is a database that was never migrated, so the
+    /// `eventcore_subscription_versions` table does not exist. Call `migrate`
+    /// once before loading or saving checkpoints.
     #[error("database operation failed: {0}")]
     DatabaseError(#[source] rusqlite::Error),
 
+    /// The stored position is not a UUID.
+    ///
+    /// EventCore writes only UUIDs, so the row was changed by something else.
+    /// `position` is the text found. Correct or delete the projector's row in
+    /// `eventcore_subscription_versions`; deleting it makes the projector start
+    /// from the first event.
     #[error("corrupted checkpoint: invalid position UUID '{position}': {source}")]
     CorruptedCheckpoint {
+        /// The text found in the row where a UUID was expected.
         position: String,
+        /// The UUID parse failure for that text.
         #[source]
         source: uuid::Error,
     },
 
+    /// The blocking task that runs the query panicked or was cancelled because
+    /// the Tokio runtime is shutting down.
+    ///
+    /// The string is the join error's message.
     #[error("internal task failed: {0}")]
     TaskFailed(String),
 }
 
-/// Errors from projector coordination (advisory locking) on a [`SqliteEventStore`].
+/// Error returned by the SQLite [`ProjectorCoordinator`] implementations.
 #[derive(Debug, Error)]
 pub enum SqliteCoordinationError {
+    /// A guard for `subscription_name` is alive on the same store or
+    /// coordinator value, so that projector is already running.
+    ///
+    /// This is the expected result of starting a projector twice. Leave the
+    /// running projector alone, or try again after its guard has been dropped.
     #[error(
         "leadership not acquired for subscription '{subscription_name}': another instance holds the lock"
     )]
-    LeadershipNotAcquired { subscription_name: String },
+    LeadershipNotAcquired {
+        /// The projector name whose leadership is held.
+        subscription_name: String,
+    },
 
+    /// A thread panicked while holding the lock that guards the leadership set.
+    ///
+    /// The lock stays poisoned, so every later call on the same value fails the
+    /// same way. Open a new store or coordinator.
     #[error("coordination lock poisoned: {message}")]
-    LockPoisoned { message: String },
+    LockPoisoned {
+        /// The message of the poisoned lock's error.
+        message: String,
+    },
 }
 
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
 
-/// Configuration for SQLite event store connections.
+/// Where the database file is and, optionally, the key that encrypts it.
 ///
-/// The `encryption_key` field is redacted from `Debug` output to prevent
-/// accidental exposure in logs.
+/// Both fields are public and there is no `Default`, so build a value with a
+/// struct literal. [`SqliteEventStore::new`] and [`SqliteCheckpointStore::new`]
+/// accept it. `Debug` prints `[REDACTED]` in place of a key.
+///
+/// # Examples
+///
+/// ```
+/// use eventcore_sqlite::SqliteConfig;
+///
+/// let config = SqliteConfig {
+///     path: "library.db".into(),
+///     encryption_key: Some("correct horse battery staple".to_string()),
+/// };
+///
+/// assert!(!format!("{config:?}").contains("correct horse"));
+/// ```
 #[derive(Clone)]
 pub struct SqliteConfig {
-    /// Filesystem location of the database file.
+    /// Path of the database file. There is no default.
+    ///
+    /// The file is created if it does not exist; its parent directory must
+    /// already exist. In write-ahead logging mode SQLite keeps `-wal` and `-shm`
+    /// files next to it, and that mode does not work on a network file system.
     pub path: PathBuf,
-    /// Optional SQLCipher key. Only honored when the `encryption` Cargo
-    /// feature is enabled; on the default (vanilla SQLite) build it is
-    /// silently ignored and the database is written unencrypted.
+    /// SQLCipher key for encryption at rest, or `None` for a plain database.
+    /// There is no default.
+    ///
+    /// The key takes effect only when this crate is compiled with the
+    /// `encryption` feature. Without it the crate links plain SQLite, which
+    /// accepts `PRAGMA key` without an error and writes the database
+    /// unencrypted ([#78](https://github.com/jwilger/eventcore/issues/78)). To detect that, run `PRAGMA cipher_version`
+    /// on a connection at startup: it returns a row only under SQLCipher.
+    ///
+    /// With SQLCipher linked, the key is applied before anything else and
+    /// checked by reading the schema table, so a wrong key, or a key given for
+    /// an unencrypted file, fails the constructor with
+    /// [`SqliteEventStoreError::ConnectionFailed`]. There is no key rotation;
+    /// SQLCipher's `PRAGMA rekey` is available through a connection of your
+    /// own.
     pub encryption_key: Option<String>,
 }
 
@@ -245,13 +446,24 @@ fn try_acquire_lock(
 // SqliteEventStore
 // ---------------------------------------------------------------------------
 
-/// SQLite-backed event store implementing EventCore's storage traits.
+/// Event store, event reader, checkpoint store and projector coordinator backed
+/// by one SQLite connection.
 ///
-/// Supports single-file or in-memory persistence. Construct via
-/// [`SqliteEventStore::from_connection`] with a `rusqlite::Connection`; for an
-/// in-memory store, open the connection with `":memory:"` (useful in tests).
+/// Open a store with [`new`](Self::new) for a database file,
+/// [`in_memory`](Self::in_memory) for a private database that vanishes with the
+/// store, or [`from_connection`](Self::from_connection) for a connection you
+/// configured yourself. Then call [`migrate`](Self::migrate) before anything
+/// else. The [crate documentation](crate) has a complete example.
 ///
-/// All SQLite operations are executed via `spawn_blocking` for async compatibility.
+/// The store is not `Clone`. `execute` and `run_projection` take it by
+/// reference, so wrap it in an [`Arc`] to share it between tasks. Every method
+/// except the constructors runs its SQL on Tokio's blocking thread pool and so
+/// needs a Tokio runtime.
+///
+/// All operations share one connection and take turns on it. Open each database
+/// file through exactly one store value in exactly one process; the
+/// [crate documentation](crate#what-it-guarantees) lists what goes wrong
+/// otherwise.
 pub struct SqliteEventStore {
     conn: Arc<Mutex<rusqlite::Connection>>,
     locks: Arc<std::sync::RwLock<HashSet<String>>>,
@@ -264,9 +476,37 @@ impl std::fmt::Debug for SqliteEventStore {
 }
 
 impl SqliteEventStore {
-    /// Open (or create) a SQLite store at the configured path, applying
-    /// EventCore's default pragmas (WAL, plus the SQLCipher key when configured
-    /// and the `encryption` feature is enabled).
+    /// Opens the database file at `config.path`, creating it if it does not
+    /// exist.
+    ///
+    /// The connection is prepared in this order: the encryption key, if one is
+    /// configured, is applied and checked; then the journal mode is set to
+    /// write-ahead logging. No tables are created; call
+    /// [`migrate`](Self::migrate) next. A configured key has no effect unless
+    /// the crate is compiled with the `encryption` feature
+    /// ([#78](https://github.com/jwilger/eventcore/issues/78)); see [`SqliteConfig::encryption_key`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteEventStoreError::ConnectionFailed`] if the file cannot
+    /// be opened or created, if the key does not fit the file, or if the
+    /// journal mode cannot be changed.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use eventcore_sqlite::{SqliteConfig, SqliteEventStore};
+    ///
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let store = SqliteEventStore::new(SqliteConfig {
+    ///     path: "library.db".into(),
+    ///     encryption_key: None,
+    /// })?;
+    /// store.migrate().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn new(config: SqliteConfig) -> Result<Self, SqliteEventStoreError> {
         let conn = open_connection(&config.path, config.encryption_key.as_deref())?;
         Ok(Self {
@@ -275,7 +515,18 @@ impl SqliteEventStore {
         })
     }
 
-    /// Create an ephemeral in-memory store, useful for tests.
+    /// Opens a private in-memory database that is discarded when the store is
+    /// dropped.
+    ///
+    /// Each call creates a separate database. It still needs
+    /// [`migrate`](Self::migrate). Unlike `eventcore-memory`, this store writes
+    /// events as JSON and reads them back through SQL, which makes it the
+    /// better test double for an application that ships on SQLite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteEventStoreError::ConnectionFailed`] if SQLite cannot
+    /// create the database.
     pub fn in_memory() -> Result<Self, SqliteEventStoreError> {
         let conn = open_in_memory_connection()?;
         Ok(Self {
@@ -284,14 +535,29 @@ impl SqliteEventStore {
         })
     }
 
-    /// Construct a store from a connection the consumer has already opened
-    /// and configured.
+    /// Wraps a connection that you opened and configured.
     ///
-    /// The connection is taken as-is. The consumer is responsible for any
-    /// pragmas (journal mode, encryption keys, attached databases, etc.).
-    /// Use this constructor when you need fine-grained control over connection
-    /// setup; otherwise prefer [`SqliteEventStore::new`] or
-    /// [`SqliteEventStore::in_memory`].
+    /// The store applies nothing to the connection: no write-ahead logging, no
+    /// encryption key, no other pragma. Set what you need before handing it
+    /// over, with `PRAGMA key` first on an encrypted database. Build the
+    /// connection with the re-exported [`rusqlite`] so that its type matches.
+    /// The schema is not created; call [`migrate`](Self::migrate) next.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use eventcore_sqlite::{SqliteEventStore, rusqlite};
+    ///
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let connection = rusqlite::Connection::open_in_memory()?;
+    /// connection.pragma_update(None, "synchronous", "NORMAL")?;
+    ///
+    /// let store = SqliteEventStore::from_connection(connection);
+    /// store.migrate().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn from_connection(conn: rusqlite::Connection) -> Self {
         Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -299,8 +565,22 @@ impl SqliteEventStore {
         }
     }
 
-    /// Create EventCore's event, subscription, and command-state projection
-    /// tables if they do not exist.
+    /// Creates EventCore's tables and indexes if they do not exist.
+    ///
+    /// The statements are all `CREATE TABLE IF NOT EXISTS` and `CREATE INDEX IF
+    /// NOT EXISTS`, so call this on every start. It creates `eventcore_events`
+    /// with a unique index on `(stream_id, stream_version)`,
+    /// `eventcore_subscription_versions` for projector checkpoints, and
+    /// `eventcore_command_state_snapshots`. On a store that was not migrated,
+    /// appends, stream reads and snapshot calls fail with
+    /// [`EventStoreError::StoreFailure`], and checkpoint calls with
+    /// [`SqliteCheckpointError::DatabaseError`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteEventStoreError::MigrationFailed`] if SQLite rejects a
+    /// statement, and [`SqliteEventStoreError::TaskFailed`] if the blocking
+    /// task panics or the runtime shuts down.
     pub async fn migrate(&self) -> Result<(), SqliteEventStoreError> {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
@@ -435,7 +715,34 @@ impl SqliteEventStore {
     }
 }
 
+/// Stores each event as a row of `eventcore_events`, with its payload as JSON
+/// text.
+///
+/// A stream's version is the number of events in it; the first event of a
+/// stream has `stream_version` 1. Every SQLite error is reported as
+/// [`EventStoreError::StoreFailure`] with the operation that failed. The
+/// underlying error is written to the log at error level and is not carried in
+/// the returned value ([#95](https://github.com/jwilger/eventcore/issues/95)).
 impl EventStore for SqliteEventStore {
+    /// Returns the events of one stream, oldest first, deserialized from their
+    /// stored JSON as `E`.
+    ///
+    /// A stream that was never written yields no events. The method itself
+    /// returns `Ok` once the read has been started; failures arrive as items of
+    /// the stream, after which the stream ends. An event whose JSON does not
+    /// deserialize as `E` yields [`EventStoreError::DeserializationFailed`], and
+    /// a SQLite error, including a missing table, yields
+    /// [`EventStoreError::StoreFailure`]. An event stored as a different type
+    /// is returned as `E` whenever its JSON happens to fit
+    /// ([#62](https://github.com/jwilger/eventcore/issues/62)).
+    ///
+    /// The read holds the store's connection until the returned stream is
+    /// exhausted or dropped, with at most 64 events buffered ahead of the
+    /// consumer. Every other operation on the store waits meanwhile, so a
+    /// stream of more than 64 events that is neither polled nor dropped blocks
+    /// every other call on the store
+    /// ([#121](https://github.com/jwilger/eventcore/issues/121)). Drain or
+    /// drop the stream before calling the store again from the same task.
     #[instrument(name = "sqlite.read_stream", skip(self))]
     async fn read_stream<E: Event>(
         &self,
@@ -449,6 +756,11 @@ impl EventStore for SqliteEventStore {
         self.read_stream_from(stream_id, None).await
     }
 
+    /// Returns the events of one stream whose version is greater than
+    /// `exclusive_version`, oldest first.
+    ///
+    /// The database seeks to that version; earlier events are not read.
+    /// Everything else is as for [`read_stream`](EventStore::read_stream).
     #[instrument(name = "sqlite.read_stream_after", skip(self))]
     async fn read_stream_after<E: Event>(
         &self,
@@ -459,6 +771,28 @@ impl EventStore for SqliteEventStore {
             .await
     }
 
+    /// Appends every event in `writes` in one SQLite transaction, or none of
+    /// them.
+    ///
+    /// Inside the transaction the store compares each registered stream's
+    /// current version with the expected one, then inserts the events with
+    /// consecutive versions and a UUIDv7 each as their global position.
+    ///
+    /// When `writes` contains no events the method returns `Ok` at once without
+    /// opening a transaction, so the expected versions are not checked
+    /// ([#58](https://github.com/jwilger/eventcore/issues/58)).
+    ///
+    /// # Errors
+    ///
+    /// [`EventStoreError::VersionConflict`] names the first stream whose
+    /// version differs from the expected one; nothing has been written, and
+    /// `eventcore::execute` retries the command.
+    ///
+    /// [`EventStoreError::StoreFailure`] reports every other failure, among
+    /// them an unmigrated database and a full disk. It also reports an append
+    /// that lost a race with a second connection to the same file, which
+    /// surfaces as a unique-index violation or SQLite's busy error and is not
+    /// retried by `execute` ([#88](https://github.com/jwilger/eventcore/issues/88)).
     #[instrument(name = "sqlite.append_events", skip(self, writes))]
     async fn append_events(
         &self,
@@ -592,6 +926,14 @@ impl EventStore for SqliteEventStore {
         .map_err(|e| map_join_error(e, Operation::AppendEvents))?
     }
 
+    /// Returns the snapshot stored under `snapshot_id`, or `None` if there is
+    /// none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EventStoreError::StoreFailure`] if the query fails or the
+    /// stored JSON is not a snapshot. `execute` does not fall back to a full
+    /// replay in that case ([#71](https://github.com/jwilger/eventcore/issues/71)).
     #[instrument(name = "sqlite.snapshot.load", skip(self))]
     async fn load_command_state_snapshot(
         &self,
@@ -629,6 +971,19 @@ impl EventStore for SqliteEventStore {
         .map_err(|e| map_join_error(e, Operation::ReadStream))?
     }
 
+    /// Stores a snapshot under `snapshot_id` unless a newer one is already
+    /// there.
+    ///
+    /// In one transaction the store reads the existing row and replaces it only
+    /// when the new snapshot [covers](CommandStateSnapshot::covers) it, that
+    /// is, records every stream of the old one at the same or a later version.
+    /// Otherwise the call returns `Ok` and leaves the row alone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EventStoreError::StoreFailure`] if the snapshot cannot be
+    /// serialized, if the existing row is not a readable snapshot, or if SQLite
+    /// rejects a statement.
     #[instrument(name = "sqlite.snapshot.save", skip(self, snapshot))]
     async fn save_command_state_snapshot(
         &self,
@@ -708,9 +1063,40 @@ impl EventStore for SqliteEventStore {
     }
 }
 
+/// Reads events across all streams in the order of their event identifiers.
+///
+/// Each event's identifier is a UUIDv7 generated when it was appended, and the
+/// same value is its [`StreamPosition`]. With the single connection this store
+/// requires, that order is the order of appends.
 impl EventReader for SqliteEventStore {
     type Error = EventStoreError;
 
+    /// Returns up to one page of events matching `filter`, in position order,
+    /// each with its position.
+    ///
+    /// The page starts after [`EventPage::after_position`], or at the first
+    /// event when that is `None`. Events are selected in SQL by event type
+    /// name (the one set on the filter, or `E::event_type_name()` when the
+    /// filter sets none) and by stream, and the page limit counts selected
+    /// rows.
+    ///
+    /// A stream prefix is matched with SQL `LIKE`, so `_` and `%` in the prefix
+    /// are wildcards and ASCII letters match without regard to case
+    /// ([#104](https://github.com/jwilger/eventcore/issues/104)). A stream pattern is matched with SQLite's `GLOB`,
+    /// which negates a character class with `^` and not with `!`. A class
+    /// written `[!...]` therefore matches `!` and the listed characters
+    /// instead of excluding them ([#144](https://github.com/jwilger/eventcore/issues/144)). A filter
+    /// never carries both.
+    ///
+    /// A selected row whose JSON does not deserialize as `E` is dropped without
+    /// an error ([#66](https://github.com/jwilger/eventcore/issues/66)), so a page can hold fewer events than the
+    /// limit while more remain, and an empty page does not prove that the end
+    /// was reached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EventStoreError::StoreFailure`] if SQLite rejects the query,
+    /// which includes a database that was not migrated.
     #[instrument(name = "sqlite.read_events", skip(self))]
     async fn read_events<E: Event>(
         &self,
@@ -817,9 +1203,22 @@ impl EventReader for SqliteEventStore {
     }
 }
 
+/// Keeps one checkpoint per projector name in the
+/// `eventcore_subscription_versions` table, in the same file as the events.
+///
+/// A backup of the database therefore covers events and checkpoints together.
 impl CheckpointStore for SqliteEventStore {
     type Error = SqliteCheckpointError;
 
+    /// Returns the position last saved for `name`, or `None` if the projector
+    /// has no checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteCheckpointError::DatabaseError`] if the query fails,
+    /// [`SqliteCheckpointError::CorruptedCheckpoint`] if the stored text is not
+    /// a UUID, and [`SqliteCheckpointError::TaskFailed`] if the blocking task
+    /// does not complete.
     #[instrument(name = "sqlite.checkpoint.load", skip(self))]
     async fn load(&self, name: &str) -> Result<Option<StreamPosition>, Self::Error> {
         let conn = self.conn.clone();
@@ -832,6 +1231,17 @@ impl CheckpointStore for SqliteEventStore {
         .map_err(map_join_error_checkpoint)?
     }
 
+    /// Stores `position` as the checkpoint for `name`, replacing any earlier
+    /// value and recording the time of the update.
+    ///
+    /// The store does not compare positions, so saving an earlier position
+    /// moves the checkpoint backwards.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteCheckpointError::DatabaseError`] if the statement fails
+    /// and [`SqliteCheckpointError::TaskFailed`] if the blocking task does not
+    /// complete.
     #[instrument(name = "sqlite.checkpoint.save", skip(self))]
     async fn save(&self, name: &str, position: StreamPosition) -> Result<(), Self::Error> {
         let conn = self.conn.clone();
@@ -846,10 +1256,26 @@ impl CheckpointStore for SqliteEventStore {
     }
 }
 
+/// Grants leadership for a projector name to one caller per store value.
+///
+/// The leadership set lives in this store value's memory and not in the
+/// database. A second `SqliteEventStore` on the same file, in this process or
+/// another, grants leadership for the same name independently, so both run the
+/// projector ([#68](https://github.com/jwilger/eventcore/issues/68)).
 impl ProjectorCoordinator for SqliteEventStore {
     type Error = SqliteCoordinationError;
     type Guard = SqliteCoordinationGuard;
 
+    /// Takes leadership for `subscription_name` if nobody holds it on this
+    /// store value, without waiting and without touching the database.
+    ///
+    /// Leadership lasts until the returned guard is dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`SqliteCoordinationError::LeadershipNotAcquired`] if a guard for the
+    /// same name is alive, and [`SqliteCoordinationError::LockPoisoned`] if a
+    /// thread panicked while holding the leadership set's lock.
     #[instrument(name = "sqlite.coordinator.try_acquire", skip(self))]
     async fn try_acquire(&self, subscription_name: &str) -> Result<Self::Guard, Self::Error> {
         try_acquire_lock(&self.locks, subscription_name)?;
@@ -864,10 +1290,13 @@ impl ProjectorCoordinator for SqliteEventStore {
 // SqliteCoordinationGuard
 // ---------------------------------------------------------------------------
 
-/// Guard that releases leadership when dropped.
+/// Proof of leadership for one projector name, returned by the SQLite
+/// [`ProjectorCoordinator::try_acquire`] implementations.
 ///
-/// Uses `std::sync::RwLock` (not `tokio::sync::RwLock`) so that cleanup
-/// works reliably in `Drop` without requiring an async runtime.
+/// Dropping the guard releases leadership synchronously, with no need for an
+/// async runtime. If the leadership set's lock is poisoned at that moment the
+/// release is skipped and logged as an error, and the name stays taken on that
+/// store or coordinator value.
 #[derive(Debug)]
 pub struct SqliteCoordinationGuard {
     subscription_name: String,
@@ -891,8 +1320,33 @@ impl Drop for SqliteCoordinationGuard {
 // SqliteCheckpointStore (standalone)
 // ---------------------------------------------------------------------------
 
-/// Standalone SQLite-backed [`CheckpointStore`] for persisting projection
-/// positions independently of an event store.
+/// Checkpoint storage in a SQLite database of its own, separate from the event
+/// store.
+///
+/// [`SqliteEventStore`] already implements [`CheckpointStore`] and keeps
+/// checkpoints next to the events; use this type to keep them in a different
+/// file, or to give a projector that reads another backend a durable
+/// checkpoint. It owns one connection behind a mutex, is not `Clone`, and
+/// needs [`migrate`](Self::migrate) before its first use.
+///
+/// # Examples
+///
+/// ```
+/// use eventcore_sqlite::SqliteCheckpointStore;
+/// use eventcore_types::{CheckpointStore, StreamPosition};
+///
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let checkpoints = SqliteCheckpointStore::in_memory()?;
+/// checkpoints.migrate().await?;
+/// assert_eq!(checkpoints.load("overdue-loans").await?, None);
+///
+/// let position = StreamPosition::new(uuid::Uuid::now_v7());
+/// checkpoints.save("overdue-loans", position).await?;
+/// assert_eq!(checkpoints.load("overdue-loans").await?, Some(position));
+/// # Ok(())
+/// # }
+/// ```
 pub struct SqliteCheckpointStore {
     conn: Arc<Mutex<rusqlite::Connection>>,
 }
@@ -905,9 +1359,18 @@ impl std::fmt::Debug for SqliteCheckpointStore {
 }
 
 impl SqliteCheckpointStore {
-    /// Open (or create) a SQLite checkpoint store at the configured path,
-    /// applying EventCore's default pragmas (WAL, plus the SQLCipher key when
-    /// configured and the `encryption` feature is enabled).
+    /// Opens the database file at `config.path`, creating it if it does not
+    /// exist.
+    ///
+    /// The connection is prepared exactly as in [`SqliteEventStore::new`]: the
+    /// key, if any, and then write-ahead logging. Call
+    /// [`migrate`](Self::migrate) next.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteEventStoreError::ConnectionFailed`] if the file cannot
+    /// be opened or created, if the key does not fit the file, or if the
+    /// journal mode cannot be changed.
     pub fn new(config: SqliteConfig) -> Result<Self, SqliteEventStoreError> {
         let conn = open_connection(&config.path, config.encryption_key.as_deref())?;
         Ok(Self {
@@ -915,7 +1378,13 @@ impl SqliteCheckpointStore {
         })
     }
 
-    /// Create an ephemeral in-memory checkpoint store, useful for tests.
+    /// Opens a private in-memory database that is discarded when the store is
+    /// dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteEventStoreError::ConnectionFailed`] if SQLite cannot
+    /// create the database.
     pub fn in_memory() -> Result<Self, SqliteEventStoreError> {
         let conn = open_in_memory_connection()?;
         Ok(Self {
@@ -923,21 +1392,27 @@ impl SqliteCheckpointStore {
         })
     }
 
-    /// Construct a checkpoint store from a connection the consumer has
-    /// already opened and configured.
+    /// Wraps a connection that you opened and configured.
     ///
-    /// The connection is taken as-is. The consumer is responsible for any
-    /// pragmas (journal mode, encryption keys, attached databases, etc.).
-    /// Use this constructor when you need fine-grained control over connection
-    /// setup; otherwise prefer [`SqliteCheckpointStore::new`] or
-    /// [`SqliteCheckpointStore::in_memory`].
+    /// The store applies no pragma to it, as with
+    /// [`SqliteEventStore::from_connection`], and does not create the table.
     pub fn from_connection(conn: rusqlite::Connection) -> Self {
         Self {
             conn: Arc::new(Mutex::new(conn)),
         }
     }
 
-    /// Create the `eventcore_subscription_versions` table if it does not exist.
+    /// Creates the `eventcore_subscription_versions` table if it does not
+    /// exist, and nothing else.
+    ///
+    /// The statement is idempotent, so call this on every start. The table has
+    /// the same definition as the one [`SqliteEventStore::migrate`] creates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteEventStoreError::MigrationFailed`] if SQLite rejects the
+    /// statement, and [`SqliteEventStoreError::TaskFailed`] if the blocking
+    /// task panics or the runtime shuts down.
     pub async fn migrate(&self) -> Result<(), SqliteEventStoreError> {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
@@ -957,9 +1432,20 @@ impl SqliteCheckpointStore {
     }
 }
 
+/// Keeps one checkpoint per projector name in the
+/// `eventcore_subscription_versions` table of this store's database.
 impl CheckpointStore for SqliteCheckpointStore {
     type Error = SqliteCheckpointError;
 
+    /// Returns the position last saved for `name`, or `None` if the projector
+    /// has no checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// As for [`SqliteEventStore`]'s implementation:
+    /// [`SqliteCheckpointError::DatabaseError`],
+    /// [`SqliteCheckpointError::CorruptedCheckpoint`] or
+    /// [`SqliteCheckpointError::TaskFailed`].
     #[instrument(name = "sqlite.checkpoint.load", skip(self))]
     async fn load(&self, name: &str) -> Result<Option<StreamPosition>, Self::Error> {
         let conn = self.conn.clone();
@@ -972,6 +1458,14 @@ impl CheckpointStore for SqliteCheckpointStore {
         .map_err(map_join_error_checkpoint)?
     }
 
+    /// Stores `position` as the checkpoint for `name`, replacing any earlier
+    /// value without comparing the two.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteCheckpointError::DatabaseError`] if the statement fails
+    /// and [`SqliteCheckpointError::TaskFailed`] if the blocking task does not
+    /// complete.
     #[instrument(name = "sqlite.checkpoint.save", skip(self))]
     async fn save(&self, name: &str, position: StreamPosition) -> Result<(), Self::Error> {
         let conn = self.conn.clone();
@@ -990,24 +1484,63 @@ impl CheckpointStore for SqliteCheckpointStore {
 // SqliteProjectorCoordinator (standalone)
 // ---------------------------------------------------------------------------
 
-/// Standalone in-process [`ProjectorCoordinator`] providing advisory locking
-/// so a single instance leads each subscription.
+/// Projector leadership held in process memory, separate from any store.
+///
+/// [`SqliteEventStore`] already implements [`ProjectorCoordinator`]; use this
+/// type alongside a [`SqliteCheckpointStore`] or with code that takes a
+/// coordinator of its own. Despite the name it never touches a database.
+/// Clones share one leadership set and so exclude each other. Separately
+/// created values, and other processes, do not see each other, so this type
+/// cannot keep a projector single across processes ([#68](https://github.com/jwilger/eventcore/issues/68)).
+///
+/// # Examples
+///
+/// ```
+/// use eventcore_sqlite::{SqliteCoordinationError, SqliteProjectorCoordinator};
+/// use eventcore_types::ProjectorCoordinator;
+///
+/// # #[tokio::main]
+/// # async fn main() {
+/// let coordinator = SqliteProjectorCoordinator::new();
+///
+/// let leader = coordinator.try_acquire("overdue-loans").await.expect("first caller leads");
+/// assert!(matches!(
+///     coordinator.clone().try_acquire("overdue-loans").await,
+///     Err(SqliteCoordinationError::LeadershipNotAcquired { .. })
+/// ));
+///
+/// drop(leader);
+/// assert!(coordinator.try_acquire("overdue-loans").await.is_ok());
+/// # }
+/// ```
 #[derive(Debug, Clone, Default)]
 pub struct SqliteProjectorCoordinator {
     locks: Arc<std::sync::RwLock<HashSet<String>>>,
 }
 
 impl SqliteProjectorCoordinator {
-    /// Create a new coordinator with no leadership locks held.
+    /// Creates a coordinator under which no projector has a leader.
     pub fn new() -> Self {
         Self::default()
     }
 }
 
+/// Grants leadership for a projector name to one caller among this coordinator
+/// and its clones.
 impl ProjectorCoordinator for SqliteProjectorCoordinator {
     type Error = SqliteCoordinationError;
     type Guard = SqliteCoordinationGuard;
 
+    /// Takes leadership for `subscription_name` if nobody holds it, without
+    /// waiting.
+    ///
+    /// Leadership lasts until the returned guard is dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`SqliteCoordinationError::LeadershipNotAcquired`] if a guard for the
+    /// same name is alive, and [`SqliteCoordinationError::LockPoisoned`] if a
+    /// thread panicked while holding the leadership set's lock.
     #[instrument(name = "sqlite.coordinator.try_acquire", skip(self))]
     async fn try_acquire(&self, subscription_name: &str) -> Result<Self::Guard, Self::Error> {
         try_acquire_lock(&self.locks, subscription_name)?;

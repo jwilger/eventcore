@@ -1,32 +1,64 @@
-//! Deterministic testing utilities for event stores.
-//!
-//! This module provides wrapper stores that inject predictable failures
-//! for testing retry logic and conflict handling.
+//! An event store wrapper that reports an exact number of version conflicts.
 
 use eventcore_types::{
     Event, EventStore, EventStoreError, EventStream, EventStreamSlice, StreamId, StreamVersion,
     StreamWrites,
 };
 
-/// A wrapper around an event store that injects a deterministic number
-/// of version conflicts before delegating to the inner store.
+/// An `EventStore` that answers its first *n* appends with a version conflict
+/// and then behaves as the store it wraps.
 ///
-/// This is useful for testing retry logic where you need predictable
-/// conflict behavior rather than the probabilistic chaos testing approach.
+/// Use it to test a retry policy and whatever calling code does when retries
+/// run out, without arranging a real race. With *n* at or below the policy's
+/// retry limit, [`execute`](eventcore::execute) succeeds on attempt *n* + 1.
+/// With *n* above it, `execute` returns
+/// [`CommandError::ConcurrencyError`](eventcore_types::CommandError).
+///
+/// The count covers every `append_events` call on the wrapper, whichever
+/// command or stream it belongs to, so build one wrapper per command under
+/// test. Each injected conflict is returned without calling the wrapped store
+/// and names the placeholder stream `deterministic-conflict`, with expected
+/// version 0 and actual version 1. Nothing in the store changes, so the retried
+/// command reads the same history and decides the same way. That makes this
+/// wrapper unsuitable for testing that a rule holds when another command
+/// changes a stream between the read and the append.
+///
+/// Stream reads always pass through. The snapshot methods of `EventStore` are
+/// not forwarded and keep the trait's defaults, so a command that uses
+/// command-state snapshots runs without them through this wrapper
+/// ([#92](https://github.com/jwilger/eventcore/issues/92)). The type implements
+/// only `EventStore`, so it cannot be passed to `run_projection`. Wrap a
+/// reference to a store, as the example does, to keep the store for reading
+/// back.
 ///
 /// # Examples
 ///
-/// ```no_run
-/// use eventcore_testing::deterministic::DeterministicConflictStore;
+/// ```
+/// use eventcore::StreamId;
 /// use eventcore_memory::InMemoryEventStore;
+/// use eventcore_testing::ContractTestEvent;
+/// use eventcore_testing::deterministic::DeterministicConflictStore;
+/// use eventcore_types::{EventStore, EventStoreError, StreamVersion, StreamWrites};
 ///
-/// // Create a store that will fail with VersionConflict twice before succeeding
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), EventStoreError> {
 /// let inner = InMemoryEventStore::new();
-/// let store = DeterministicConflictStore::new(inner, 2);
-/// # let _ = store;
+/// let store = DeterministicConflictStore::new(&inner, 1);
+/// let copy = StreamId::try_new("copy-7").expect("a valid stream ID");
+/// let append = || {
+///     StreamWrites::new()
+///         .register_stream(copy.clone(), StreamVersion::new(0))?
+///         .append(ContractTestEvent::new(copy.clone()))
+/// };
 ///
-/// // First two append_events calls will return VersionConflict
-/// // Third call will delegate to inner store
+/// // The first append is refused although its expected version is right.
+/// let first = store.append_events(append()?).await;
+/// assert!(matches!(first, Err(EventStoreError::VersionConflict { .. })));
+///
+/// // The second reaches the wrapped store.
+/// store.append_events(append()?).await?;
+/// # Ok(())
+/// # }
 /// ```
 pub struct DeterministicConflictStore<S> {
     inner: S,
@@ -34,13 +66,10 @@ pub struct DeterministicConflictStore<S> {
 }
 
 impl<S> DeterministicConflictStore<S> {
-    /// Creates a new `DeterministicConflictStore` that will inject `conflict_count`
-    /// version conflicts before delegating to the inner store.
+    /// Wraps `store` so that its next `conflict_count` appends report a version
+    /// conflict.
     ///
-    /// # Arguments
-    ///
-    /// * `store` - The inner event store to delegate to after conflicts are exhausted
-    /// * `conflict_count` - Number of conflicts to inject before delegation
+    /// A count of zero gives a wrapper that passes every call through.
     pub fn new(store: S, conflict_count: u32) -> Self {
         Self {
             inner: store,

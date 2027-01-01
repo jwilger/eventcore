@@ -12,8 +12,8 @@ pub(crate) enum StoreEffect {
     ///
     /// The shell opens the stream via `EventStore::read_stream`, then pumps
     /// events into the pipeline one at a time (via `StoreEffectResult::StreamEvent`)
-    /// so the executor folds them without ever materializing the whole stream
-    /// in memory. This is the memory win behind issue #364.
+    /// so the executor folds them without collecting the whole stream in
+    /// memory.
     ReadStream { stream_id: StreamId },
     /// Atomically append events to one or more streams.
     AppendEvents { writes: StreamWrites },

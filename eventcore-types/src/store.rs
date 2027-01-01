@@ -9,34 +9,103 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 
-/// Collection of events to write, organized by stream.
+/// One atomic write: the events to append, and the version every stream in
+/// the consistency boundary is expected to have.
 ///
-/// StreamWrites represents the output of a command's handle() method,
-/// ready to be persisted atomically across multiple streams.
+/// The executor builds a `StreamWrites` for each attempt of a command and
+/// passes it to [`EventStore::append_events`]. It registers every stream the
+/// command read, with the number of events it read from that stream, and then
+/// adds the events the command returned. A stream the command only read is
+/// registered too, with no events, so that a change to it still causes a
+/// version conflict.
 ///
-/// Uses type erasure to store events of different types in the same collection.
-/// Events are boxed as `Box<dyn Any>` for storage and later downcast when reading.
+/// Application code rarely builds one. Backend authors consume it through
+/// [`expected_versions`](Self::expected_versions) and
+/// [`into_entries`](Self::into_entries), and tests of a backend build one to
+/// append directly.
+///
+/// # Examples
+///
+/// ```
+/// use eventcore_types::{Event, EventStoreError, StreamId, StreamVersion, StreamWrites};
+/// # use serde::{Deserialize, Serialize};
+/// #
+/// # #[derive(Debug, Clone, Serialize, Deserialize)]
+/// # struct CopyReturned {
+/// #     copy: StreamId,
+/// # }
+/// #
+/// # impl Event for CopyReturned {
+/// #     fn stream_id(&self) -> &StreamId {
+/// #         &self.copy
+/// #     }
+/// #
+/// #     fn event_type_name() -> &'static str {
+/// #         "CopyReturned"
+/// #     }
+/// # }
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let copy = StreamId::try_new("copy-0042")?;
+/// let member = StreamId::try_new("member-1001")?;
+///
+/// // The copy's stream held three events when it was read, the member's five.
+/// let writes = StreamWrites::new()
+///     .register_stream(copy.clone(), StreamVersion::new(3))?
+///     .register_stream(member.clone(), StreamVersion::new(5))?
+///     .append(CopyReturned { copy: copy.clone() })?;
+///
+/// assert_eq!(writes.expected_versions().len(), 2);
+/// let entries = writes.into_entries();
+/// assert_eq!(entries[0].event_type, "CopyReturned");
+/// assert_eq!(entries[0].event_data.get(), r#"{"copy":"copy-0042"}"#);
+///
+/// // An event for a stream that was not registered is rejected.
+/// let other = StreamId::try_new("copy-0043")?;
+/// let undeclared = StreamWrites::new()
+///     .register_stream(copy, StreamVersion::new(3))?
+///     .append(CopyReturned { copy: other.clone() });
+/// assert_eq!(
+///     undeclared.err(),
+///     Some(EventStoreError::UndeclaredStream { stream_id: other }),
+/// );
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug)]
 pub struct StreamWrites {
     entries: Vec<StreamWriteEntry>,
     expected_versions: HashMap<StreamId, StreamVersion>,
 }
 
+/// One event of a [`StreamWrites`], ready for a backend to store.
+///
+/// [`StreamWrites::append`] creates an entry for each event, and
+/// [`StreamWrites::into_entries`] hands them to the backend.
 #[derive(Debug)]
 pub struct StreamWriteEntry {
+    /// The stream to append to, taken from [`Event::stream_id`].
     pub stream_id: StreamId,
+    /// The event value itself, type-erased.
+    ///
+    /// A backend that keeps events in memory can store this box and downcast
+    /// it when the stream is read. A backend that stores JSON ignores it and
+    /// uses [`event_data`](Self::event_data).
     pub event: Box<dyn std::any::Any + Send>,
+    /// The event's type name, from [`Event::event_type_name`]. Store it with
+    /// the event, because [`EventReader::read_events`](crate::EventReader::read_events)
+    /// selects by it.
     pub event_type: &'static str,
-    /// Event payload serialized to JSON exactly once, at append time. Backends
-    /// bind this pre-serialized form directly (verbatim into JSONB/TEXT) rather
-    /// than re-serializing a `serde_json::Value`.
+    /// The event serialized to JSON, produced once when the entry was
+    /// created.
+    ///
+    /// `event_data.get()` returns the JSON text. Store it as it is, without
+    /// parsing and serializing it again.
     pub event_data: Box<RawValue>,
 }
 
 impl StreamWrites {
-    /// Create a new empty collection of stream writes.
-    ///
-    /// Returns an empty StreamWrites ready to have events appended via builder pattern.
+    /// Creates a write with no registered streams and no events.
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
@@ -44,11 +113,19 @@ impl StreamWrites {
         }
     }
 
-    /// Register a stream and its expected version prior to appending events.
+    /// Registers a stream with the version it is expected to have when the
+    /// write is appended.
     ///
-    /// Commands must declare their optimistic concurrency expectation for each
-    /// stream before appending events. The stream identifier must match one of
-    /// the streams declared by the command's workflow.
+    /// The expected version is the number of events the writer read from the
+    /// stream, which is zero for a stream that does not exist yet. A stream
+    /// must be registered before [`append`](Self::append) accepts an event for
+    /// it. Registering the same stream again with the same version changes
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EventStoreError::ConflictingExpectedVersions`] when the
+    /// stream is already registered with a different version.
     pub fn register_stream(
         self,
         stream_id: StreamId,
@@ -79,12 +156,20 @@ impl StreamWrites {
         }
     }
 
-    /// Append an event to a previously registered stream using builder pattern.
+    /// Adds an event to the write, addressed to the stream named by its
+    /// [`stream_id`](Event::stream_id).
     ///
-    /// This method consumes self and returns a new StreamWrites with the event added.
-    /// It must only be called after the stream has been registered via
-    /// [`StreamWrites::register_stream`]. If the stream has not been registered,
-    /// the method returns [`EventStoreError::UndeclaredStream`].
+    /// The event is serialized to JSON here, once. Events keep the order in
+    /// which they were added.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EventStoreError::UndeclaredStream`] when the event's stream
+    /// has not been registered with
+    /// [`register_stream`](Self::register_stream), and
+    /// [`EventStoreError::SerializationFailed`] when `serde_json` cannot
+    /// serialize the event. In both cases the write is consumed and nothing
+    /// has been stored.
     pub fn append<E: Event>(self, event: E) -> Result<Self, EventStoreError> {
         let mut writes = self;
         let stream_id = event.stream_id().clone();
@@ -111,85 +196,285 @@ impl StreamWrites {
         Ok(writes)
     }
 
+    /// Returns the expected version of every registered stream.
+    ///
+    /// The map includes streams that receive no event in this write. A
+    /// backend must check all of them.
     pub fn expected_versions(&self) -> &HashMap<StreamId, StreamVersion> {
         &self.expected_versions
     }
 
+    /// Consumes the write and returns its events in the order they were
+    /// added.
+    ///
+    /// The expected versions are dropped with the write, so a backend reads
+    /// [`expected_versions`](Self::expected_versions) first.
     pub fn into_entries(self) -> Vec<StreamWriteEntry> {
         self.entries
     }
 }
 
 impl Default for StreamWrites {
+    /// Equivalent to [`StreamWrites::new`].
     fn default() -> Self {
         Self::new()
     }
 }
 
-/// Trait defining the contract for event store implementations.
+/// The storage a command executes against: ordered reads of one stream and
+/// atomic, version-checked appends to several.
 ///
-/// Event stores provide two core operations:
-/// 1. Read events from streams for state reconstruction
-/// 2. Atomically append events to streams with version checking
+/// Application code passes an implementation to `execute` in the `eventcore`
+/// crate and does not call these methods itself. EventCore ships four
+/// implementations: `InMemoryEventStore` (`eventcore-memory`),
+/// `SqliteEventStore` (`eventcore-sqlite`), `PostgresEventStore`
+/// (`eventcore-postgres`) and `FileEventStore` (`eventcore-fs`). This page is
+/// the specification for anyone writing another. The guide chapter
+/// [Write an event store backend](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/custom-backend.md)
+/// builds one step by step.
 ///
-/// The EventStore trait hides implementation details of how backends achieve
-/// atomicity (PostgreSQL uses ACID transactions, in-memory uses locks, etc.).
-/// Library consumers interact with simple read/append operations.
+/// # The model
 ///
-/// Implementations include:
-/// - `eventcore-postgres`: Production PostgreSQL backend with ACID guarantees
-/// - `eventcore-memory`: In-memory backend for testing
+/// A store holds streams, each identified by a [`StreamId`] and each an
+/// ordered sequence of events. A stream's version is the number of events it
+/// holds. The first event appended to a stream has version 1, the next 2, and
+/// a stream nobody has written to is an empty stream at version 0. Nothing
+/// creates or deletes a stream.
 ///
-/// # Immutability Guarantee
+/// # What an implementation must guarantee
 ///
-/// Event stores are append-only. Once an event is written, it must never be
-/// modified or deleted. This is a fundamental invariant of event sourcing:
-/// events represent facts that have already occurred in the business domain.
+/// 1. **Ordered, complete reads.** [`read_stream`](Self::read_stream) yields
+///    every event of the stream, oldest first, each exactly once.
+/// 2. **Checked appends.** [`append_events`](Self::append_events) compares the
+///    current version of every stream in
+///    [`StreamWrites::expected_versions`] with the expected one, including
+///    streams that receive no event, and fails with
+///    [`EventStoreError::VersionConflict`] on the first mismatch.
+/// 3. **All or nothing.** An append stores every event of the write, across
+///    all its streams, or none of them.
+/// 4. **No interleaving.** The version check and the write are one atomic
+///    step with respect to every other append. Two appends that expect the
+///    same version of the same stream must not both succeed.
+/// 5. **Gap-free versions in the order given.** The events appended to one
+///    stream receive the next consecutive versions, in the order of
+///    [`StreamWrites::into_entries`].
+/// 6. **Agreement between reads and checks.** The executor counts the items
+///    `read_stream` yields and sends that count as the expected version, so
+///    the version an append checks must equal the number of events a read
+///    returns.
+/// 7. **Immutability.** A stored event is never modified or deleted, and
+///    where the storage can enforce that, it should. The PostgreSQL backend
+///    rejects `UPDATE` and `DELETE` with triggers, though not `TRUNCATE`
+///    ([#79](https://github.com/jwilger/eventcore/issues/79)), and the SQLite
+///    backend enforces nothing
+///    ([#89](https://github.com/jwilger/eventcore/issues/89)).
 ///
-/// Implementations MUST ensure this immutability through whatever mechanisms
-/// their storage backend provides:
-/// - SQL databases: Use triggers/rules to reject UPDATE/DELETE operations
-/// - Purpose-built event stores (e.g., Kurrent/EventStoreDB): Rely on native
-///   append-only semantics
-/// - In-memory stores: May omit enforcement (test-only, ephemeral)
+/// Errors carry meaning for the executor, which retries a command after
+/// `VersionConflict` and after nothing else. A lost race must therefore be
+/// reported as `VersionConflict` and every other failure as
+/// [`EventStoreError::StoreFailure`] with the [`Operation`] that failed. The
+/// SQLite backend reports one kind of lost race as `StoreFailure`
+/// ([#88](https://github.com/jwilger/eventcore/issues/88)), and the PostgreSQL
+/// backend reports some unrelated database errors as `VersionConflict`
+/// ([#105](https://github.com/jwilger/eventcore/issues/105)).
 ///
-/// The `eventcore-postgres` backend enforces immutability via database triggers
-/// that raise errors on any attempt to UPDATE or DELETE event records.
+/// The three methods with default implementations are optional improvements:
+/// [`read_stream_after`](Self::read_stream_after) lets a store seek, and the
+/// two snapshot methods let it keep command-state snapshots.
+///
+/// The trait requires `Sync`, and `&T` implements it whenever `T` does, so a
+/// store can be passed to `execute` by reference and shared between tasks.
+///
+/// # Testing an implementation
+///
+/// The `backend_contract_tests!` macro in `eventcore-testing` generates a
+/// test suite that every shipped backend passes. It covers the guarantees
+/// above sequentially. It never runs two appends at the same time
+/// ([#108](https://github.com/jwilger/eventcore/issues/108)), so guarantee 4
+/// needs a racing test of your own, and it fails a store that keeps the
+/// default snapshot methods although this trait permits them
+/// ([#77](https://github.com/jwilger/eventcore/issues/77)).
+///
+/// # Examples
+///
+/// Reading a stream, appending with the version that was read, and losing a
+/// race. `ShelfStore` stands for any implementation:
+///
+/// ```
+/// use eventcore_types::{
+///     Event, EventStore, EventStoreError, StreamId, StreamVersion, StreamWrites,
+///     collect_events,
+/// };
+/// # use eventcore_types::{EventStream, EventStreamSlice};
+/// # use serde::{Deserialize, Serialize};
+/// # use std::collections::HashMap;
+/// # use std::sync::Mutex;
+/// #
+/// # #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// # struct CopyAcquired {
+/// #     copy: StreamId,
+/// #     title: String,
+/// # }
+/// #
+/// # impl Event for CopyAcquired {
+/// #     fn stream_id(&self) -> &StreamId {
+/// #         &self.copy
+/// #     }
+/// #
+/// #     fn event_type_name() -> &'static str {
+/// #         "CopyAcquired"
+/// #     }
+/// # }
+/// #
+/// # #[derive(Default)]
+/// # struct ShelfStore {
+/// #     streams: Mutex<HashMap<StreamId, Vec<String>>>,
+/// # }
+/// #
+/// # impl EventStore for ShelfStore {
+/// #     async fn read_stream<E: Event>(
+/// #         &self,
+/// #         stream_id: StreamId,
+/// #     ) -> Result<EventStream<E>, EventStoreError> {
+/// #         let stored = self
+/// #             .streams
+/// #             .lock()
+/// #             .expect("lock")
+/// #             .get(&stream_id)
+/// #             .cloned()
+/// #             .unwrap_or_default();
+/// #         let items = stored.into_iter().map(move |json| {
+/// #             serde_json::from_str::<E>(&json).map_err(|error| {
+/// #                 EventStoreError::DeserializationFailed {
+/// #                     stream_id: stream_id.clone(),
+/// #                     detail: error.to_string(),
+/// #                 }
+/// #             })
+/// #         });
+/// #         Ok(EventStream::new(futures::stream::iter(items)))
+/// #     }
+/// #
+/// #     async fn append_events(
+/// #         &self,
+/// #         writes: StreamWrites,
+/// #     ) -> Result<EventStreamSlice, EventStoreError> {
+/// #         let mut streams = self.streams.lock().expect("lock");
+/// #         for (stream_id, expected) in writes.expected_versions() {
+/// #             let actual = StreamVersion::new(streams.get(stream_id).map_or(0, Vec::len));
+/// #             if actual != *expected {
+/// #                 return Err(EventStoreError::VersionConflict {
+/// #                     stream_id: stream_id.clone(),
+/// #                     expected: *expected,
+/// #                     actual,
+/// #                 });
+/// #             }
+/// #         }
+/// #         for entry in writes.into_entries() {
+/// #             streams
+/// #                 .entry(entry.stream_id)
+/// #                 .or_default()
+/// #                 .push(entry.event_data.get().to_owned());
+/// #         }
+/// #         Ok(EventStreamSlice)
+/// #     }
+/// # }
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let store = ShelfStore::default();
+/// let copy = StreamId::try_new("copy-0042")?;
+/// let acquired = CopyAcquired { copy: copy.clone(), title: "Middlemarch".into() };
+///
+/// // A stream nobody has written to is empty, at version 0.
+/// let history: Vec<CopyAcquired> = collect_events(store.read_stream(copy.clone()).await?).await?;
+/// let version = StreamVersion::new(history.len());
+/// assert_eq!(version, StreamVersion::new(0));
+///
+/// let writes = StreamWrites::new()
+///     .register_stream(copy.clone(), version)?
+///     .append(acquired.clone())?;
+/// store.append_events(writes).await?;
+///
+/// // A second writer that read the stream while it was empty is turned away.
+/// let stale = StreamWrites::new()
+///     .register_stream(copy.clone(), version)?
+///     .append(acquired.clone())?;
+/// let conflict = store.append_events(stale).await.err();
+/// assert_eq!(
+///     conflict,
+///     Some(EventStoreError::VersionConflict {
+///         stream_id: copy.clone(),
+///         expected: StreamVersion::new(0),
+///         actual: StreamVersion::new(1),
+///     }),
+/// );
+///
+/// let history: Vec<CopyAcquired> = collect_events(store.read_stream(copy).await?).await?;
+/// assert_eq!(history, vec![acquired]);
+/// # Ok(())
+/// # }
+/// ```
 pub trait EventStore: Sync {
-    /// Read all events from a stream.
+    /// Opens one stream for reading from its first event.
     ///
-    /// Loads the complete event history from a stream for state reconstruction.
-    /// Events are returned in stream version order (oldest to newest).
+    /// The returned [`EventStream`] yields the stream's events oldest first,
+    /// each deserialized into `E`. The executor folds the items as they
+    /// arrive, so a backend should produce them incrementally where it can;
+    /// the in-memory and filesystem backends build the whole stream first
+    /// ([#107](https://github.com/jwilger/eventcore/issues/107)). A stream
+    /// that has never been written to is not an error: return `Ok` with a
+    /// stream that yields nothing. For a stream of more than 64 events the
+    /// SQLite backend holds its one connection until the returned stream is
+    /// drained or dropped, so every other call on that store waits meanwhile
+    /// ([#121](https://github.com/jwilger/eventcore/issues/121)).
     ///
-    /// The generic type parameter T is the consumer's event payload type.
-    /// Callers must specify what event type they expect from the stream.
+    /// `E` is the reader's event type, which need not be the type that wrote
+    /// the events. The durable backends accept any stored event whose JSON
+    /// deserializes into `E`, while the in-memory backend compares Rust types
+    /// and never deserializes
+    /// ([#62](https://github.com/jwilger/eventcore/issues/62),
+    /// [#101](https://github.com/jwilger/eventcore/issues/101)).
     ///
-    /// # Parameters
+    /// # Errors
     ///
-    /// * `stream_id` - Identifier of the stream to read
-    ///
-    /// # Returns
-    ///
-    /// * `Ok(EventStream<T>)` - An async stream yielding each event in
-    ///   stream-version order. Opening the stream may fail up front (e.g.
-    ///   connection/setup); per-event decode failures surface as `Err` items
-    ///   yielded by the stream.
-    /// * `Err(EventStoreError)` - If the stream cannot be opened
-    ///
-    /// Callers that want the whole history materialized as a `Vec` should use
-    /// the [`collect_events`] convenience helper.
+    /// Returns [`EventStoreError::StoreFailure`] with
+    /// [`Operation::ReadStream`] when the stream cannot be opened. An
+    /// implementation may defer opening until the first item is requested,
+    /// as the SQLite and PostgreSQL backends do, so `Ok` does not mean the
+    /// storage was reached. A failure that occurs later is yielded as an
+    /// `Err` item:
+    /// [`EventStoreError::DeserializationFailed`] for a stored event that
+    /// does not deserialize into `E`, or `StoreFailure` when the storage
+    /// fails in mid-read. An implementation must not skip an event it cannot
+    /// decode, because a command would then decide on a history with a hole
+    /// in it. The executor stops at the first `Err` item and fails the
+    /// command.
     fn read_stream<E: Event>(
         &self,
         stream_id: StreamId,
     ) -> impl Future<Output = Result<EventStream<E>, EventStoreError>> + Send;
 
-    /// Read events written after an already-reconstructed stream version.
+    /// Opens one stream for reading after the first `exclusive_version`
+    /// events.
     ///
-    /// `exclusive_version` is a count of events already represented in state;
-    /// the returned stream therefore excludes that prefix. Backends may
-    /// override this to seek directly to `exclusive_version`.
-    /// The default implementation preserves compatibility for existing stores
-    /// by skipping the prefix after opening a normal stream.
+    /// The returned stream yields the events with versions greater than
+    /// `exclusive_version`, oldest first, and nothing when the stream holds no
+    /// more than `exclusive_version` events. The executor uses this method
+    /// when it restores a command-state snapshot: it adds the number of items
+    /// yielded to `exclusive_version` to obtain the version it expects at the
+    /// append, so an implementation must yield exactly the events after that
+    /// version.
+    ///
+    /// The default implementation calls [`read_stream`](Self::read_stream)
+    /// and discards the first `exclusive_version` items, which reads and
+    /// deserializes the whole stream. Override it when the storage can seek
+    /// to a version.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`read_stream`](Self::read_stream). In the default
+    /// implementation a discarded event that fails to deserialize is skipped
+    /// with the rest of the prefix and reports no error.
     fn read_stream_after<E: Event>(
         &self,
         stream_id: StreamId,
@@ -202,62 +487,62 @@ pub trait EventStore: Sync {
         }
     }
 
-    /// Atomically append events to multiple streams with optimistic concurrency control.
+    /// Appends the events of `writes` to their streams in one atomic step,
+    /// provided every registered stream is still at its expected version.
     ///
-    /// This method provides the core write operation for event sourcing. It atomically
-    /// appends events to one or more streams while enforcing version constraints to
-    /// prevent concurrent modification conflicts.
+    /// An implementation first compares, for every entry of
+    /// [`StreamWrites::expected_versions`], the stream's current version with
+    /// the expected one. Streams that receive no event are checked like the
+    /// others: a command that read a member's stream to check a loan limit and
+    /// writes only to a copy's stream must still fail if the member's stream
+    /// has moved. If all versions match, it stores every event from
+    /// [`StreamWrites::into_entries`], giving the events of each stream the
+    /// next consecutive versions in entry order. The check and the write must
+    /// be atomic with respect to other appends, and the write must be all or
+    /// nothing across streams.
     ///
-    /// # Atomicity Guarantee
+    /// When `writes` carries expected versions and no events, the versions
+    /// should still be checked. Of the shipped backends only the in-memory
+    /// one does so; the others return `Ok` without looking at the versions
+    /// ([#58](https://github.com/jwilger/eventcore/issues/58)).
     ///
-    /// All events in the write batch are committed atomically - either all events are
-    /// persisted or none are. If any stream's version check fails, the entire operation
-    /// is rolled back and no events are written.
+    /// The returned [`EventStreamSlice`] carries no information.
     ///
-    /// # Optimistic Concurrency Control
+    /// # Errors
     ///
-    /// Each stream write includes an expected version. The store verifies that each
-    /// stream's current version matches the expected version before writing. If any
-    /// version mismatch is detected, the operation fails with `EventStoreError::VersionConflict`.
+    /// Returns [`EventStoreError::VersionConflict`] naming the first stream
+    /// found at a version other than the expected one. Nothing has been
+    /// written, and the caller should read the streams again before it
+    /// decides again, which is what the executor does.
     ///
-    /// This prevents lost updates when multiple commands attempt to modify the same
-    /// stream(s) concurrently. The caller should retry the entire command execution
-    /// (reload state, re-validate, re-generate events) when conflicts occur.
-    ///
-    /// # Parameters
-    ///
-    /// * `writes` - Collection of events to append, organized by stream with expected versions
-    ///
-    /// # Returns
-    ///
-    /// * `Ok(EventStreamSlice)` - Events successfully appended to all streams
-    /// * `Err(EventStoreError::VersionConflict)` - One or more streams had version mismatches
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// let writes = StreamWrites::new()
-    ///     .register_stream(stream_id.clone(), StreamVersion::new(0))
-    ///     .and_then(|writes| writes.append(event1))
-    ///     .and_then(|writes| writes.append(event2))
-    ///     .expect("builder pattern should succeed");
-    ///
-    /// match store.append_events(writes).await {
-    ///     Ok(_) => println!("Events persisted"),
-    ///     Err(EventStoreError::VersionConflict { .. }) => println!("Concurrent modification detected"),
-    /// }
-    /// ```
+    /// Returns [`EventStoreError::StoreFailure`] for every other failure,
+    /// with [`Operation::AppendEvents`], [`Operation::BeginTransaction`],
+    /// [`Operation::SetExpectedVersions`] or [`Operation::CommitTransaction`]
+    /// according to the step that failed. After a failure to commit, the
+    /// caller cannot know whether the events were stored. The filesystem
+    /// backend also returns `StoreFailure` when the events are committed and
+    /// only its ingestion log could not be written
+    /// ([#132](https://github.com/jwilger/eventcore/issues/132)).
     fn append_events(
         &self,
         writes: StreamWrites,
     ) -> impl Future<Output = Result<EventStreamSlice, EventStoreError>> + Send;
 
-    /// Load a command-state projection.
+    /// Returns the command-state snapshot stored under `snapshot_id`, or
+    /// `None` when there is none.
     ///
-    /// A loaded snapshot contains serialized command state, a per-stream
-    /// version vector, and replay checkpoints used to preserve multi-stream
-    /// reconstruction order. Stores that do not persist command-state
-    /// projections return `None`, preserving normal full reconstruction.
+    /// The default implementation always returns `Ok(None)`, which makes
+    /// every command fold its streams from the first event. A store that
+    /// keeps snapshots returns the value most recently accepted by
+    /// [`save_command_state_snapshot`](Self::save_command_state_snapshot).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EventStoreError::StoreFailure`] when the snapshot cannot be
+    /// read. The executor then fails the command; it does not fall back to
+    /// folding the streams from the first event
+    /// ([#71](https://github.com/jwilger/eventcore/issues/71)). The shipped backends report
+    /// [`Operation::ReadStream`] here.
     fn load_command_state_snapshot(
         &self,
         _snapshot_id: CommandStateSnapshotId,
@@ -265,14 +550,25 @@ pub trait EventStore: Sync {
         async { Ok(None) }
     }
 
-    /// Persist a command-state projection.
+    /// Stores `snapshot` under `snapshot_id`, unless an existing snapshot is
+    /// newer.
     ///
-    /// Implementations should only replace an existing projection when the new
-    /// version vector covers every stored stream version. This prevents a retry
-    /// that reconstructed older state from regressing a newer projection. The
-    /// default is a no-op so existing third-party `EventStore` implementations
-    /// continue to reconstruct state normally until they opt into projection
-    /// persistence.
+    /// An implementation keeps one snapshot per ID. It replaces a stored
+    /// snapshot only when the new one [covers](CommandStateSnapshot::covers)
+    /// it, and otherwise leaves the stored one in place and returns `Ok`. The
+    /// rule keeps an attempt that read older history from overwriting a
+    /// snapshot that includes more events, so the comparison and the
+    /// replacement should be atomic with respect to other saves.
+    ///
+    /// The default implementation stores nothing and returns `Ok(())`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EventStoreError::StoreFailure`] when the snapshot cannot be
+    /// written, which fails the command that triggered the save. The shipped
+    /// backends report [`Operation::AppendEvents`],
+    /// [`Operation::BeginTransaction`] or [`Operation::CommitTransaction`]
+    /// here.
     fn save_command_state_snapshot(
         &self,
         _snapshot_id: CommandStateSnapshotId,
@@ -282,15 +578,54 @@ pub trait EventStore: Sync {
     }
 }
 
-/// Stream identifier domain type.
+/// The name of a stream: a validated, non-empty string.
 ///
-/// StreamId uniquely identifies an event stream within the event store.
-/// Uses nutype for compile-time validation ensuring all stream IDs are:
-/// - Non-empty (trimmed strings with at least 1 character)
-/// - Within reasonable length (max 255 characters)
-/// - Sanitized (leading/trailing whitespace removed)
-/// - Free of glob metacharacters (`*`, `?`, `[`, `]`) per ADR-017
+/// A stream ID identifies one sequence of events, such as the history of one
+/// library member (`member-1001`) or one physical copy (`copy-0042`). The ID
+/// is the only thing that defines a stream. EventCore attaches no meaning to
+/// its contents, although a shared prefix lets an [`EventFilter`] select
+/// related streams.
 ///
+/// `StreamId::try_new` accepts anything that converts into a `String`. It
+/// trims leading and trailing whitespace and then requires that the result
+///
+/// - is not empty,
+/// - is at most 255 characters long, and
+/// - contains none of the glob metacharacters `*`, `?`, `[` and `]`, which
+///   are reserved for [`StreamPattern`].
+///
+/// A value that exists is therefore always valid. Deserializing with serde
+/// applies the same rules, and the ID serializes as a plain string. The inner
+/// string is available through `Display`, `AsRef<str>`, `Deref<Target = str>`
+/// and `into_inner`.
+///
+/// The error type that `try_new` returns is not exported from this crate or
+/// from `eventcore` ([#75](https://github.com/jwilger/eventcore/issues/75)),
+/// so it cannot be named in a signature. Convert it with `map_err`, or let
+/// `?` box it as the example does.
+///
+/// [`EventFilter`]: crate::EventFilter
+///
+/// # Examples
+///
+/// ```
+/// use eventcore_types::StreamId;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let member = StreamId::try_new("  member-1001 ")?;
+/// assert_eq!(member.as_ref(), "member-1001");
+/// assert_eq!(member.to_string(), "member-1001");
+/// assert!(member.starts_with("member-"));
+///
+/// assert!(StreamId::try_new("   ").is_err());
+/// assert!(StreamId::try_new("member-*").is_err());
+/// assert!(StreamId::try_new("m".repeat(256)).is_err());
+///
+/// assert_eq!(serde_json::to_string(&member)?, r#""member-1001""#);
+/// assert!(serde_json::from_str::<StreamId>(r#""member-[1]""#).is_err());
+/// # Ok(())
+/// # }
+/// ```
 #[nutype(
     sanitize(trim),
     validate(not_empty, len_char_max = 255, predicate = no_glob_metacharacters),
@@ -310,22 +645,31 @@ pub trait EventStore: Sync {
 )]
 pub struct StreamId(String);
 
-/// Stream prefix domain type for filtering events by stream ID prefix.
+/// A literal prefix that selects the streams whose IDs start with it.
 ///
-/// StreamPrefix represents a literal prefix string used to filter events from
-/// streams whose IDs start with this prefix. It is used in subscription
-/// queries to select a subset of streams (e.g., all streams starting with
-/// "account-") via simple "starts with" matching on StreamId.
+/// Pass one to [`EventFilter::prefix`](crate::EventFilter::prefix) to read
+/// the events of a family of streams, such as every stream whose ID starts
+/// with `member-`. `StreamPrefix::try_new` applies the rules of [`StreamId`].
+/// For wildcard matching use [`StreamPattern`].
 ///
-/// Uses nutype for validation ensuring all prefixes are:
-/// - Non-empty (at least 1 character after trimming)
-/// - Within reasonable length (max 255 characters)
-/// - Sanitized (leading/trailing whitespace removed)
+/// The comparison is meant to be an exact, case-sensitive "starts with". The
+/// in-memory and filesystem backends implement it that way. The SQLite and
+/// PostgreSQL backends pass the prefix to `LIKE` unescaped, so `_` and `%` in
+/// a prefix act as wildcards there, and SQLite also ignores ASCII case
+/// ([#104](https://github.com/jwilger/eventcore/issues/104)).
 ///
-/// Note: StreamPrefix performs literal prefix matching only. Per ADR-017 it
-/// rejects glob metacharacters (`*`, `?`, `[`, `]`) at construction so that literal
-/// prefixes can never be confused with glob patterns. Glob pattern matching is
-/// provided by the dedicated [`StreamPattern`] type (ADR-0047).
+/// # Examples
+///
+/// ```
+/// use eventcore_types::StreamPrefix;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let members = StreamPrefix::try_new("member-")?;
+/// assert_eq!(members.as_ref(), "member-");
+/// assert!(StreamPrefix::try_new("member-*").is_err());
+/// # Ok(())
+/// # }
+/// ```
 #[nutype(
     sanitize(trim),
     validate(not_empty, len_char_max = 255, predicate = no_glob_metacharacters),
@@ -345,35 +689,47 @@ pub struct StreamId(String);
 )]
 pub struct StreamPrefix(String);
 
-/// Stream pattern domain type for filtering events by POSIX glob pattern.
+/// A glob pattern that selects the streams whose whole ID matches it.
 ///
-/// StreamPattern represents a POSIX glob pattern (per ADR-017 and ADR-0047)
-/// used to filter events from streams whose IDs match the pattern. Unlike
-/// [`StreamPrefix`], which performs literal "starts with" matching, a
-/// StreamPattern matches the *entire* stream ID against glob syntax:
+/// Pass one to [`EventFilter::pattern`](crate::EventFilter::pattern) when a
+/// literal [`StreamPrefix`] is not enough. The pattern is matched against the
+/// entire stream ID, not a part of it:
 ///
-/// - `*` matches any sequence of characters, including the stream separator
-///   `/` (the `glob` crate's `Pattern::matches` treats `/` as an ordinary
-///   character — there is no `require_literal_separator` distinction)
-/// - `?` matches exactly one character
-/// - `[...]` matches one character from the bracketed set or range
-///   (e.g. `[0-9]`, `[a-z]`)
+/// - `*` matches any sequence of characters, including none and including
+///   `/`, which is an ordinary character here;
+/// - `?` matches exactly one character;
+/// - `[...]` matches one character from a set or range, such as `[0-9]`;
+/// - `[!...]` matches one character that is not in the set or range.
 ///
-/// Uses nutype for validation ensuring all patterns are:
-/// - Non-empty (at least 1 character after trimming)
-/// - Within reasonable length (max 255 characters)
-/// - Sanitized (leading/trailing whitespace removed)
-/// - Compilable as a `glob::Pattern` (parse-don't-validate: an invalid pattern
-///   such as an unclosed character class can never be constructed)
+/// The SQLite backend passes the pattern to `GLOB`, which reads `!` in a
+/// class as an ordinary character, so a negated class selects different
+/// streams there than on the other backends
+/// ([#144](https://github.com/jwilger/eventcore/issues/144)).
+///
+/// `StreamPattern::try_new` trims whitespace and rejects an empty value, a
+/// value longer than 255 characters, and any text that the `glob` crate
+/// cannot compile, such as the unclosed class `copy-[`. Because a
+/// [`StreamId`] cannot contain a metacharacter, a pattern without one matches
+/// a single stream.
 ///
 /// # Examples
 ///
-/// ```no_run
+/// ```
 /// use eventcore_types::StreamPattern;
 ///
-/// let pattern = StreamPattern::try_new("account-*").unwrap();
-/// assert!(pattern.matches("account-123"));
-/// assert!(!pattern.matches("order-1"));
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let copies = StreamPattern::try_new("copy-*")?;
+/// assert!(copies.matches("copy-0042"));
+/// assert!(!copies.matches("member-1001"));
+/// assert!(!copies.matches("old-copy-0042"));
+///
+/// let first_ten = StreamPattern::try_new("copy-000[0-9]")?;
+/// assert!(first_ten.matches("copy-0007"));
+/// assert!(!first_ten.matches("copy-0042"));
+///
+/// assert!(StreamPattern::try_new("copy-[").is_err());
+/// # Ok(())
+/// # }
 /// ```
 #[nutype(
     sanitize(trim),
@@ -395,15 +751,11 @@ pub struct StreamPrefix(String);
 pub struct StreamPattern(String);
 
 impl StreamPattern {
-    /// Test whether the given stream ID matches this glob pattern.
+    /// Returns whether the whole of `stream_id` matches this pattern.
     ///
-    /// The whole `stream_id` is matched against the pattern. The wildcard `*`
-    /// matches across the stream separator `/`, consistent with the `glob`
-    /// crate's default `Pattern::matches` behavior.
-    ///
-    /// Construction validation guarantees the pattern compiles, so the
-    /// theoretically-impossible compile failure is treated as "no match"
-    /// rather than panicking (per the no-panics-in-production rule).
+    /// The pattern is compiled on every call. A backend that filters many
+    /// rows in its own query language should translate the pattern once and
+    /// must select the same streams this method would.
     pub fn matches(&self, stream_id: &str) -> bool {
         match glob::Pattern::new(self.as_ref()) {
             Ok(pattern) => pattern.matches(stream_id),
@@ -412,10 +764,30 @@ impl StreamPattern {
     }
 }
 
-/// Stream version domain type.
+/// The number of events in a stream, or equivalently the place of an event
+/// within its stream.
 ///
-/// StreamVersion represents the version (event count) of an event stream.
-/// Versions start at 0 (empty stream) and increment with each event.
+/// An empty stream, including one that has never been written to, is at
+/// version 0. Each appended event raises the version by one, so the event
+/// that brought a stream to version 3 is the third event of that stream. The
+/// executor records the version of every stream a command read and sends it
+/// with the append as the expected version, which is how a concurrent change
+/// is detected.
+///
+/// Versions of different streams are unrelated. To order events across
+/// streams, a reader uses a [`StreamPosition`](crate::StreamPosition).
+///
+/// `StreamVersion::new` accepts any `usize`, and `into_inner` returns it.
+///
+/// # Examples
+///
+/// ```
+/// use eventcore_types::StreamVersion;
+///
+/// let empty = StreamVersion::new(0);
+/// assert!(empty < empty.increment());
+/// assert_eq!(empty.increment().into_inner(), 1);
+/// ```
 #[nutype(derive(
     Clone,
     Copy,
@@ -432,40 +804,40 @@ impl StreamPattern {
 pub struct StreamVersion(usize);
 
 impl StreamVersion {
-    /// Increment the version by 1.
+    /// Returns the version one event later.
     ///
-    /// Returns a new StreamVersion with the incremented value.
-    /// This is used when appending events to advance the stream version.
+    /// # Panics
     ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// # use eventcore_types::StreamVersion;
-    /// let v0 = StreamVersion::new(0);
-    /// let v1 = v0.increment();
-    /// assert_eq!(v1, StreamVersion::new(1));
-    /// ```
+    /// Panics in debug builds, and wraps to zero in release builds, when the
+    /// version is `usize::MAX`.
     pub fn increment(self) -> Self {
         let inner: usize = self.into();
         Self::new(inner + 1)
     }
 }
 
-/// Identifies the event store operation that failed.
+/// The step of a store operation that failed, carried by
+/// [`EventStoreError::StoreFailure`].
 ///
-/// Used by `EventStoreError::StoreFailure` to provide strongly-typed
-/// identification of which operation encountered an infrastructure failure.
+/// The value says where an infrastructure failure happened and nothing about
+/// why ([#95](https://github.com/jwilger/eventcore/issues/95)). It displays as
+/// the snake-case name of the step, such as `append_events`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
-    /// Reading events from a stream.
+    /// Reading events. The shipped backends also report this for
+    /// [`EventReader::read_events`](crate::EventReader::read_events) and for
+    /// loading a command-state snapshot.
     ReadStream,
-    /// Appending events to streams.
+    /// Checking versions or writing events during an append. The shipped
+    /// backends also report this for saving a command-state snapshot.
     AppendEvents,
-    /// Beginning a database transaction.
+    /// Opening the transaction for an append or a snapshot save. Nothing was
+    /// written.
     BeginTransaction,
-    /// Setting expected versions for optimistic concurrency control.
+    /// Passing the expected versions to the database before the insert.
+    /// Only the PostgreSQL backend has this step. Nothing was written.
     SetExpectedVersions,
-    /// Committing a database transaction.
+    /// Committing the transaction. Whether the write took effect is unknown.
     CommitTransaction,
 }
 
@@ -481,73 +853,176 @@ impl std::fmt::Display for Operation {
     }
 }
 
-/// Error type returned by event store operations.
+/// An error from an [`EventStore`], or from building a [`StreamWrites`].
 ///
-/// EventStoreError represents failures during read or append operations,
-/// covering serialization, deserialization, version conflicts, infrastructure
-/// failures, and stream declaration violations.
+/// A caller of `execute` meets this type inside
+/// [`CommandError::EventStoreError`](crate::CommandError::EventStoreError).
+/// The executor retries [`VersionConflict`](Self::VersionConflict) and turns
+/// it into [`CommandError::ConcurrencyError`](crate::CommandError::ConcurrencyError)
+/// when its retries run out. It returns every other variant at once, without
+/// a retry.
+///
+/// The `eventcore` facade does not re-export this type
+/// ([#64](https://github.com/jwilger/eventcore/issues/64)), so matching on
+/// its variants requires a direct dependency on `eventcore-types`.
 #[derive(thiserror::Error, Debug, PartialEq)]
 pub enum EventStoreError {
-    /// Returned when a stream is assigned multiple different expected versions within the same write batch.
+    /// One [`StreamWrites`] was given two different expected versions for the
+    /// same stream.
+    ///
+    /// [`StreamWrites::register_stream`] returns this. The executor registers
+    /// each stream once, so the error points to a mistake in code that builds
+    /// writes by hand.
     #[error(
         "conflicting expected versions for stream {stream_id}: first={first_version}, second={second_version}"
     )]
     ConflictingExpectedVersions {
+        /// The stream that was registered twice.
         stream_id: StreamId,
+        /// The version given by the first registration, which stays in
+        /// effect.
         first_version: StreamVersion,
+        /// The differing version given by the rejected registration.
         second_version: StreamVersion,
     },
 
-    /// Returned when append attempts are made against a stream that has not been registered with an expected version.
-    #[error("stream {stream_id} must be registered before appending events")]
-    UndeclaredStream { stream_id: StreamId },
-
-    /// Returned when event serialization fails prior to persistence.
-    #[error("failed to serialize event for stream {stream_id}: {detail}")]
-    SerializationFailed { stream_id: StreamId, detail: String },
-
-    /// Returned when stored event payloads cannot be deserialized into the requested type.
-    #[error("failed to deserialize event for stream {stream_id}: {detail}")]
-    DeserializationFailed { stream_id: StreamId, detail: String },
-
-    /// Represents infrastructure failures surfaced by the backing store (e.g., connection drops).
-    #[error("{operation} operation failed")]
-    StoreFailure { operation: Operation },
-
-    /// Version conflict during optimistic concurrency control.
+    /// An event was addressed to a stream the write does not register.
     ///
-    /// Returned when append_events detects that the expected version
-    /// does not match the current stream version, indicating a concurrent
-    /// modification occurred between read and write.
+    /// [`StreamWrites::append`] returns this. Through `execute` it means that
+    /// `handle` returned an event whose
+    /// [`stream_id`](Event::stream_id) is outside the command's consistency
+    /// boundary: the stream was neither declared nor discovered. Nothing is
+    /// written, and the fix is to declare the stream or correct the event.
+    #[error("stream {stream_id} must be registered before appending events")]
+    UndeclaredStream {
+        /// The stream the event was addressed to.
+        stream_id: StreamId,
+    },
+
+    /// An event could not be serialized to JSON.
+    ///
+    /// [`StreamWrites::append`] returns this before anything reaches the
+    /// store, for example when the event contains a map whose keys are not
+    /// strings. Nothing is written, and the event type has to change.
+    #[error("failed to serialize event for stream {stream_id}: {detail}")]
+    SerializationFailed {
+        /// The stream the event was addressed to.
+        stream_id: StreamId,
+        /// The message of the `serde_json` error.
+        detail: String,
+    },
+
+    /// A stored event could not be read as the requested event type.
+    ///
+    /// [`EventStore::read_stream`] yields this as an item. The stream holds
+    /// an event that the reader's type cannot represent, because the type
+    /// changed incompatibly or because another event type was written to the
+    /// stream. Every command that reads the stream fails in the same way
+    /// until its event type can read the stored event.
+    #[error("failed to deserialize event for stream {stream_id}: {detail}")]
+    DeserializationFailed {
+        /// The stream that was being read.
+        stream_id: StreamId,
+        /// A description of the mismatch, usually the `serde_json` error
+        /// message.
+        detail: String,
+    },
+
+    /// The storage itself failed: a lost connection, a full disk, a poisoned
+    /// lock.
+    ///
+    /// The failure may be temporary, such as a dropped connection, or
+    /// permanent, such as a missing table, and the error does not say which.
+    /// It names the step and drops the cause
+    /// ([#95](https://github.com/jwilger/eventcore/issues/95)). The SQLite
+    /// and PostgreSQL backends log the cause through `tracing` where the
+    /// failure happens. A failure at
+    /// [`Operation::CommitTransaction`] leaves it unknown whether the write
+    /// took effect.
+    #[error("{operation} operation failed")]
+    StoreFailure {
+        /// The step that failed.
+        operation: Operation,
+    },
+
+    /// A stream was not at the version the write expected.
+    ///
+    /// [`EventStore::append_events`] returns this when another append changed
+    /// one of the registered streams after the writer read it. Nothing was
+    /// written. The remedy is to read the streams again and decide again,
+    /// which `execute` does automatically within its retry policy.
+    ///
+    /// When the PostgreSQL backend cannot tell which stream conflicted, it
+    /// reports the stream `unknown-conflict-stream` with both versions zero
+    /// ([#105](https://github.com/jwilger/eventcore/issues/105)).
     #[error("version conflict on stream {stream_id}: expected version {expected}, found {actual}")]
     VersionConflict {
+        /// The first stream found at an unexpected version.
         stream_id: StreamId,
+        /// The version the write registered for the stream.
         expected: StreamVersion,
+        /// The version the store found.
         actual: StreamVersion,
     },
 }
 
-/// An async stream of events read from a single stream, generic over the
-/// consumer's event payload type.
+/// The events of one stream, delivered oldest first as an asynchronous
+/// stream.
 ///
-/// `EventStream` is a named newtype wrapper around a boxed, pinned
-/// [`futures::Stream`]. It yields each event in stream-version order (oldest to
-/// newest) without materializing the entire history in memory at once. Each
-/// item is a `Result<E, EventStoreError>` so that per-event decode failures can
-/// surface individually rather than aborting the whole read up front.
+/// [`EventStore::read_stream`] returns this type. It implements
+/// [`futures::Stream`] with items of `Result<E, EventStoreError>`, so a
+/// consumer can fold a long history one event at a time without holding all
+/// of it in memory, and a failure to read or decode one event arrives as an
+/// `Err` item at the point where it occurred. Use the combinators of
+/// `futures::StreamExt`, or [`collect_events`] to gather everything into a
+/// `Vec`.
 ///
-/// The executor folds these items into command state one at a time (the real
-/// memory win for large streams). Callers that genuinely want every event as a
-/// `Vec` should use [`collect_events`].
+/// # Examples
+///
+/// ```
+/// use eventcore_types::{Event, EventStoreError, EventStream, StreamId, collect_events};
+/// # use serde::{Deserialize, Serialize};
+/// #
+/// # #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// # struct CopyReturned {
+/// #     copy: StreamId,
+/// # }
+/// #
+/// # impl Event for CopyReturned {
+/// #     fn stream_id(&self) -> &StreamId {
+/// #         &self.copy
+/// #     }
+/// #
+/// #     fn event_type_name() -> &'static str {
+/// #         "CopyReturned"
+/// #     }
+/// # }
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let copy = StreamId::try_new("copy-0042")?;
+/// let returned = CopyReturned { copy: copy.clone() };
+///
+/// // What a backend does: wrap any stream of per-event results.
+/// let items: Vec<Result<CopyReturned, EventStoreError>> = vec![Ok(returned.clone())];
+/// let stream = EventStream::new(futures::stream::iter(items));
+///
+/// // What a reader does.
+/// let events = futures::executor::block_on(collect_events(stream))?;
+/// assert_eq!(events, vec![returned]);
+/// # Ok(())
+/// # }
+/// ```
 pub struct EventStream<E: Event> {
     inner: Pin<Box<dyn Stream<Item = Result<E, EventStoreError>> + Send>>,
 }
 
 impl<E: Event> EventStream<E> {
-    /// Construct an `EventStream` from any `Send` stream of decode results.
+    /// Wraps a stream of per-event results.
     ///
-    /// Backends produce their per-event results (deserializing rows, downcasting
-    /// boxed events, etc.) and wrap the resulting stream here.
+    /// Backends call this at the end of
+    /// [`read_stream`](EventStore::read_stream). The inner stream must be
+    /// `Send + 'static`, so it has to own whatever it reads from, such as a
+    /// database connection or a vector of rows.
     pub fn new(stream: impl Stream<Item = Result<E, EventStoreError>> + Send + 'static) -> Self {
         Self {
             inner: Box::pin(stream),
@@ -566,15 +1041,20 @@ impl<E: Event> Stream for EventStream<E> {
     }
 }
 
-/// Collect every event from a stream into a `Vec`, in stream-version order.
+/// Collects a stream of events into a `Vec`, preserving its order.
 ///
-/// This is the convenience path for callers that genuinely want the whole
-/// history materialized at once (tests, small streams, ad-hoc inspection). The
-/// executor does NOT use this — it folds events incrementally as they arrive.
+/// This is the convenient way to read a whole stream in a test or for a small
+/// history. It accepts an [`EventStream`] or any other stream with the same
+/// item type, and holds every event in memory at once.
 ///
-/// The first `Err` item encountered (e.g. a per-event decode failure) is
-/// returned immediately, matching the previous behavior where a single bad
-/// event failed the entire read.
+/// # Errors
+///
+/// Returns the first `Err` item the stream yields and stops reading. The
+/// events collected before it are discarded.
+///
+/// # Examples
+///
+/// See [`EventStream`] and [`EventStore`].
 pub async fn collect_events<E, S>(stream: S) -> Result<Vec<E>, EventStoreError>
 where
     E: Event,
@@ -588,21 +1068,15 @@ where
     Ok(events)
 }
 
-/// Marker type returned by a successful `EventStore::append_events()` call.
+/// Confirmation that [`EventStore::append_events`] stored every event of a
+/// write.
 ///
-/// Currently a unit struct confirming that the append operation committed
-/// successfully. Future versions may carry metadata such as the assigned
-/// stream versions or projection cursors of the written events.
+/// The type is a unit struct and carries no data: neither the new versions of
+/// the streams nor the positions of the events.
 pub struct EventStreamSlice;
 
-/// Blanket implementation allowing EventStore trait to work with references.
-///
-/// This enables passing both owned and borrowed event stores to execute():
-/// - `execute(store, command)` - owned value
-/// - `execute(&store, command)` - borrowed reference
-///
-/// This is idiomatic Rust: traits that only need `&self` methods should work
-/// with references to avoid forcing consumers to clone or move stores.
+/// Forwards every method to the referenced store, so that `&store` can be
+/// passed wherever an [`EventStore`] is expected.
 impl<T: EventStore + Sync> EventStore for &T {
     async fn read_stream<E: Event>(
         &self,

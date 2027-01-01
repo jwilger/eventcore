@@ -15,32 +15,93 @@ fn output_schema() -> SchemaSettings {
     SchemaSettings::default().for_serialize()
 }
 
-/// Extracted independently of TEML. The Rust type names identify the concrete
-/// boundaries for inspection, not persistent IDs. Schemas and adapters are trusted.
+/// What the checker extracted from one binding: its kind, the Rust types
+/// behind it, and the shapes of everything it accepts and produces.
+///
+/// A contract is read from the JSON Schemas of the bound types and from the
+/// [`Scope`] given to the `Binding` constructor. It does not depend on any
+/// TEML document. Get one from [`Application::contract`] or
+/// [`Application::contracts`] to assert in a test that a type is seen the way
+/// you expect, or to print what a binding declares.
+///
+/// The schemas are trusted. A schema that a custom `Serialize` or
+/// `JsonSchema` implementation makes differ from the real wire format
+/// produces a contract that differs from the real behavior.
 #[derive(Debug)]
 pub struct Contract {
+    /// Whether the binding is a command, a view or an automation.
     pub kind: Kind,
+    /// The Rust type name of the bound command or projector, from
+    /// `std::any::type_name`. It identifies the binding to a reader and is not
+    /// a stable identifier.
     pub implementation: &'static str,
+    /// The Rust type name of the command's state or the projector's context.
     pub state: &'static str,
-    /// Default EventCore reader filter and persisted event type identity.
+    /// The bound event type's `Event::event_type_name`, the name its events
+    /// are stored under. Two bindings connect only if these are equal.
     pub event_type: &'static str,
+    /// The command's name and properties. `None` for a view or an automation.
     pub input: Option<(String, Fields)>,
+    /// The events named in [`Scope::history`], with their properties as the
+    /// event type deserializes them.
     pub history: Messages,
+    /// The events named in [`Scope::outputs`] with their properties as the
+    /// event type serializes them. For a view, the one view record. For an
+    /// automation, the commands it may select.
     pub outputs: Messages,
+    /// Every variant of the bound refusal type, with its properties. Empty for
+    /// a view or an automation.
     pub rejections: Messages,
+    /// The triggers from [`Scope::sources`].
     pub sources: BTreeSet<String>,
+    /// Whether an empty successful result is permitted, from
+    /// [`Scope::no_op`].
     pub no_op: bool,
 }
 
+/// The result of running one example, with the evidence of what was read.
+///
+/// Returned by [`Application::run`].
 pub struct Execution {
+    /// What the code produced, or its refusal.
     pub outcome: Outcome,
+    /// The streams the command declared and read, and the Given events that
+    /// reached `apply`.
     pub trace: probe::Trace,
 }
 
 type Runner = dyn Fn(&Binding, Example) -> Run;
 type Run = Pin<Box<dyn Future<Output = Result<Execution, String>>>>;
 
-/// An inspectable binding can only be created together with executable code.
+/// One command, view or automation, made inspectable and runnable.
+///
+/// A binding holds the [`Contract`] extracted from its types and a function
+/// that runs an [`Example`] against the real code. The three kinds have their
+/// own constructors: [`Binding::command`] and [`Binding::command_from`] for a
+/// command, [`Binding::view`] for a read model and [`Binding::automation`] for
+/// a projector that selects commands. Register the result with
+/// [`Application::register`].
+///
+/// # What the bound types must provide
+///
+/// The checker reads the JSON Schema that `schemars` generates for each type
+/// and rejects shapes outside the subset it understands, returning an error
+/// from the constructor:
+///
+/// - An event type, a refusal type and an automation's command type are
+///   externally tagged enums, which is serde's default. Each variant is a unit
+///   variant or has named fields. The variant name is the event, refusal or
+///   command name.
+/// - A command input and a view record are structs with named fields.
+/// - A field is a string, a boolean, an integer, a list of one of those, or an
+///   `Option` of any of those. A string whose schema has the format `uuid`,
+///   `date` or `date-time` is reported as `g`, `date` or `dt`. Floating-point
+///   numbers, maps, nested structs, lists of optional elements and any schema
+///   keyword beyond these are rejected.
+///
+/// A field whose Rust type has no `JsonSchema` implementation says what it
+/// looks like in JSON with a `schemars` attribute, such as
+/// `#[schemars(with = "String")]` on a `StreamId`.
 pub struct Binding {
     contract: Contract,
     input: Option<Record>,
@@ -103,9 +164,29 @@ fn tagged<T: Serialize>(values: Vec<T>) -> Result<Outcome, String> {
 }
 
 impl Binding {
-    /// Run the real command on a fresh store. `D` is the domain rejection
-    /// enum, downcast by type, never via Display. Use a separate input DTO
-    /// and `command_from` when the command needs a trusted translation.
+    /// Binds a command that can be deserialized directly from an example's
+    /// When.
+    ///
+    /// `C` is the command and `name` is the command name a When must carry.
+    /// `D` is the command's refusal type: an enum implementing
+    /// `std::error::Error` that the command returns through
+    /// `CommandError::BusinessRuleViolation`. A refusal is recognized by
+    /// downcasting to `D`, never by its message. Every variant of `D` is
+    /// recorded as a refusal of this command, and
+    /// [`teml::Workflow::compare`](teml/struct.Workflow.html#method.compare) asks for a
+    /// scenario of each
+    /// ([#111](https://github.com/jwilger/eventcore/issues/111)). A command
+    /// that never refuses binds an enum with no variants.
+    ///
+    /// When run, the binding builds the command from the When, appends the
+    /// Given events to a fresh in-memory store, and executes the command once
+    /// with retries disabled, as [`probe::command`] describes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if the schema of `C`, `C::Event` or `D` is outside
+    /// the supported subset, or if `scope` names an event that is not a
+    /// variant of `C::Event`.
     pub fn command<C, D>(name: &str, scope: Scope) -> Result<Self, String>
     where
         C: CommandLogic + JsonSchema + DeserializeOwned + 'static,
@@ -115,8 +196,24 @@ impl Binding {
         Self::command_from::<C, C, D>(name, scope, Ok)
     }
 
-    /// The translation receives only the logical When, never Then or the
-    /// Given history. It is an explicit trust boundary, not a purity proof.
+    /// Binds a command that is built from a separate input type.
+    ///
+    /// Use this when the real command cannot derive `Deserialize` and
+    /// `JsonSchema`, for example because it borrows a clock or holds a type
+    /// with no JSON form. `I` is the input record whose fields are the
+    /// command's properties in an example, and `translate` turns it into the
+    /// command. Otherwise this behaves as [`Binding::command`].
+    ///
+    /// `translate` receives the When alone, never the Given or the expected
+    /// result. It is trusted: a translation that changes a value makes the
+    /// check pass or fail for reasons the model does not show. An `Err` from
+    /// it fails the run with that message.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if the schema of `I`, `C::Event` or `D` is outside
+    /// the supported subset, or if `scope` names an event that is not a
+    /// variant of `C::Event`.
     pub fn command_from<I, C, D>(
         name: &str,
         scope: Scope,
@@ -178,7 +275,24 @@ impl Binding {
         })
     }
 
-    /// Replay a fresh projector and query its context. Persistence is not exercised.
+    /// Binds a read model as a projector and a query.
+    ///
+    /// `name` is the view's name and the name of the one record a run
+    /// returns. `history` lists the events allowed to reach the projector.
+    /// When run, the binding applies the Given events in order to a projector
+    /// made by `create`, starting from `P::Context::default()`, and passes
+    /// the resulting context to `query`. The record `V` that `query` returns
+    /// is the outcome. An `Err` from `query` fails the run.
+    ///
+    /// The projector is called directly, as [`probe::project`] describes.
+    /// `run_projection`, checkpoints and the read model's storage are not
+    /// exercised.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if the schema of `P::Event` or `V` is outside the
+    /// supported subset, or if `history` names an event that is not a
+    /// variant of `P::Event`.
     pub fn view<P, V>(
         name: &str,
         history: BTreeSet<String>,
@@ -212,8 +326,27 @@ impl Binding {
         )
     }
 
-    /// Replay the input projection, then run actual work selection. Observe
-    /// intended commands without dispatching them or performing external effects.
+    /// Binds an automation as a projector and a work selection.
+    ///
+    /// `T` is an enum with one variant for each command the automation can
+    /// issue. When run, the binding applies the Given events to a projector
+    /// made by `create`, as [`Binding::view`] does, and passes the context to
+    /// `select_work`. The commands it returns are the outcome, in order. They
+    /// are reported and not dispatched: no handler runs and no external effect
+    /// is performed by the checker itself.
+    ///
+    /// In `scope`, `history` lists the events allowed to reach the projector,
+    /// `outputs` the commands the automation may select, and `sources` the
+    /// automation's own name as `automation:Name`. [`Application::inspect`]
+    /// expects a separate command binding for each command named in `outputs`,
+    /// with the same command name and with that `automation:Name` among its
+    /// sources.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if the schema of `P::Event` or `T` is outside the
+    /// supported subset, or if `scope` names an event or command that is not a
+    /// variant of the bound type.
     pub fn automation<P, T>(
         scope: Scope,
         create: fn() -> P,
@@ -280,11 +413,26 @@ impl Binding {
     }
 }
 
-/// Explicit composition, not a scan of all code linked into the binary.
+/// The bindings chosen for checking, each under the name of the slice it
+/// implements.
+///
+/// An application is assembled by hand with [`Application::register`]. The
+/// checker does not scan the program for commands, so a command or projector
+/// that was not registered is invisible to every check.
+/// `Application::default()` is empty.
 #[derive(Default)]
 pub struct Application(BTreeMap<String, Binding>);
 
 impl Application {
+    /// Adds a binding under a slice name.
+    ///
+    /// The slice name is how [`Application::run`] and a TEML document refer to
+    /// the binding. It may differ from the command name given to
+    /// [`Binding::command`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if a binding is already registered under `slice`.
     pub fn register(&mut self, slice: &str, binding: Binding) -> Result<(), String> {
         match self.0.entry(slice.into()) {
             Entry::Occupied(_) => Err(format!("duplicate binding: {slice}")),
@@ -295,21 +443,43 @@ impl Application {
         }
     }
 
+    /// Returns every slice name with its [`Contract`], in name order.
     pub fn contracts(&self) -> impl Iterator<Item = (&str, &Contract)> {
         self.0
             .iter()
             .map(|(name, binding)| (name.as_str(), &binding.contract))
     }
 
+    /// Returns the [`Contract`] of the binding registered under `slice`, if
+    /// there is one.
     pub fn contract(&self, slice: &str) -> Option<&Contract> {
         self.0.get(slice).map(|b| &b.contract)
     }
 
-    /// Audit declared connections. Not a claim that a producer is reachable
-    /// or that this registry includes every route in the deployment. Each automation
-    /// command needs a separate Change binding with the same logical input name.
-    /// Checks field presence, nullability, lists and coarse scalar types (including
-    /// integer formats), not arbitrary schema constraints or custom Serde behavior.
+    /// Audits how the registered bindings connect to each other.
+    ///
+    /// No code under check runs. The findings, each located at a slice name,
+    /// report:
+    ///
+    /// - an application with no bindings;
+    /// - two command bindings with the same command name, or two that can
+    ///   commit the same event;
+    /// - a command or automation binding with no source in its scope;
+    /// - an event in a binding's history that no bound command commits under
+    ///   the same event type name and with a compatible shape;
+    /// - a command that an automation may select for which no command binding
+    ///   exists, or whose binding takes different properties, or does not
+    ///   list that automation among its sources;
+    /// - a command binding that lists an automation as a source when no bound
+    ///   automation selects that command.
+    ///
+    /// Shapes are compared by property presence, optionality, lists and the
+    /// coarse types of [`Fields`], with integers compared by width. Other
+    /// schema constraints and custom serde behavior are not seen.
+    ///
+    /// An empty result means the registered bindings are consistent with each
+    /// other. It does not mean that a producer is reachable or that the
+    /// application contains every route of the deployed system.
     pub fn inspect(&self) -> Vec<Finding> {
         let mut issues = vec![];
         if self.0.is_empty() {
@@ -397,8 +567,44 @@ impl Application {
         issues
     }
 
-    /// Check outcomes and replay scope against observed `apply` calls. Unread
-    /// fixture facts are allowed; an empty stream read is still recorded.
+    /// Runs one example against the binding registered under `slice`.
+    ///
+    /// The Given facts are checked against the event type and turned into
+    /// events. For a command, the When is checked and turned into the command,
+    /// which is executed once, with retries disabled, on a fresh in-memory
+    /// store holding the Given events. For a view or an automation the events
+    /// are applied to a fresh projector. The result comes back as an
+    /// [`Execution`].
+    ///
+    /// After the run, the result is checked against the binding's [`Scope`]:
+    /// every Given event that reached `apply` must be in `history`, every
+    /// committed event or selected command must be in `outputs` and fit its
+    /// declared shape, an empty successful result needs `no_op`, and a refusal
+    /// must be a variant of the bound refusal type. A Given event that never
+    /// reached `apply` is allowed even if its name is outside `history`,
+    /// provided it is a variant of the bound event type.
+    ///
+    /// This method compares nothing with an expected result. Assert on the
+    /// returned [`Execution::outcome`] yourself.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message, and no `Execution`, when
+    ///
+    /// - no binding is registered under `slice`;
+    /// - the When is missing for a command, present for a view or an
+    ///   automation, or names a different command;
+    /// - a Given or When fact has an unknown name, an unexpected property, or
+    ///   a missing or wrongly typed property, or does not deserialize into the
+    ///   bound type;
+    /// - the command fails with anything other than a refusal, such as a
+    ///   store error, a stream it did not declare, or a refusal of a type
+    ///   other than the bound one;
+    /// - a projector's `apply`, a view's query or an automation's selection
+    ///   returns an error;
+    /// - the result steps outside the scope as described above.
+    ///
+    /// The messages leave out application error text and stream IDs.
     pub async fn run(&self, slice: &str, example: Example) -> Result<Execution, String> {
         let (execution, validation) = self.observe(slice, example).await?;
         validation?;

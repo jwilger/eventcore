@@ -1,3 +1,6 @@
+//! The minimal banking domain the scenarios run: deposits and withdrawals on
+//! one stream, and transfers across two.
+
 use eventcore::{
     Command, CommandError, CommandLogic, Event, NewEvents, RetryPolicy, StreamId, execute,
 };
@@ -9,12 +12,15 @@ use uuid::Uuid;
 // Domain Types
 // =============================================================================
 
+/// An amount in whole cents, greater than zero and at most 65,535.
 #[nutype(
     validate(greater = 0),
     derive(Debug, Clone, Copy, PartialEq, Eq, Into, Serialize, Deserialize)
 )]
 pub struct MoneyAmount(u16);
 
+/// The events of the single-stream commands [`Deposit`] and [`Withdraw`],
+/// stored under the type name `BankAccountEvent`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BankAccountEvent {
     MoneyDeposited {
@@ -44,6 +50,8 @@ impl Event for BankAccountEvent {
 // State
 // =============================================================================
 
+/// The balance [`Withdraw`] folds from an account's stream. It saturates at
+/// zero and at 65,535 cents.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct AccountBalance {
     cents: u16,
@@ -66,7 +74,10 @@ impl AccountBalance {
 // Commands
 // =============================================================================
 
-/// Single-stream deposit: no state reconstruction needed.
+/// Deposits money into one account.
+///
+/// The command has no rules and folds no state, so it measures the cost of
+/// reading a stream and appending to it.
 #[derive(Clone, Command)]
 pub struct Deposit {
     #[stream]
@@ -91,7 +102,9 @@ impl CommandLogic for Deposit {
     }
 }
 
-/// Single-stream withdrawal: requires state reconstruction for balance check.
+/// Withdraws money from one account, refused when the balance is too low.
+///
+/// Unlike [`Deposit`], it folds the stream into a balance before deciding.
 #[derive(Clone, Command)]
 pub struct Withdraw {
     #[stream]
@@ -132,6 +145,8 @@ impl CommandLogic for Withdraw {
 // Transfer Types (Multi-Stream)
 // =============================================================================
 
+/// The events of [`TransferMoney`], stored under the type name
+/// `TransferEvent`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransferEvent {
     Debited {
@@ -157,7 +172,11 @@ impl Event for TransferEvent {
     }
 }
 
-/// Multi-stream atomic transfer across two accounts.
+/// Moves money between two accounts, writing one event to each stream in one
+/// atomic append.
+///
+/// The command checks no balance. It exists to exercise version checks across
+/// two streams.
 #[derive(Clone, Command)]
 pub struct TransferMoney {
     #[stream]
@@ -194,15 +213,25 @@ impl CommandLogic for TransferMoney {
 // Helpers
 // =============================================================================
 
+/// Returns a new Stream ID made from a UUIDv7.
 pub fn new_stream_id() -> StreamId {
     StreamId::try_new(Uuid::now_v7().to_string()).expect("valid stream id")
 }
 
+/// Returns `cents` as a [`MoneyAmount`].
+///
+/// # Panics
+///
+/// Panics if `cents` is zero.
 pub fn test_amount(cents: u16) -> MoneyAmount {
     MoneyAmount::try_new(cents).expect("valid amount")
 }
 
-/// Seed a stream with N deposit events using execute().
+/// Appends `count` deposits of 100 cents to a stream, one command at a time.
+///
+/// # Panics
+///
+/// Panics if a deposit fails.
 pub async fn seed_stream<S: eventcore_types::EventStore + Sync>(
     store: &S,
     account_id: &StreamId,

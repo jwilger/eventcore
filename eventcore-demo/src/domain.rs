@@ -1,16 +1,15 @@
-//! Domain vocabulary for the bank demo: semantic value types and the event
-//! enum. Every concept is a named type — no raw primitives leak into the
-//! domain. Primitives appear only at the serde / display IO boundary.
+//! The bank's vocabulary: validated value types, the event enum and the
+//! naming of account streams.
 
 use eventcore::{Event, StreamId};
 use nutype::nutype;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// The name of the person or entity that holds an account.
+/// The name of the person or organization that holds an account.
 ///
-/// Validated to be non-empty (after trimming surrounding whitespace) so that
-/// an account always has a meaningful holder.
+/// `try_new` trims surrounding whitespace and rejects a name that is then
+/// empty.
 #[nutype(
     sanitize(trim),
     validate(not_empty),
@@ -18,10 +17,10 @@ use uuid::Uuid;
 )]
 pub struct AccountHolder(String);
 
-/// A validated monetary amount in whole cents.
+/// An amount of money in whole cents, always greater than zero.
 ///
-/// Construction rejects zero, so every deposit, withdrawal, and transfer moves
-/// a strictly positive amount of money.
+/// `try_new` rejects zero, so every deposit, withdrawal and transfer moves
+/// money.
 #[nutype(
     validate(greater = 0),
     derive(
@@ -39,10 +38,8 @@ pub struct AccountHolder(String);
 )]
 pub struct MoneyAmount(u32);
 
-/// Cross-type conversion used by read models that accumulate signed balances.
-///
-/// Encapsulating this on the domain type keeps callers from reaching for
-/// `into_inner()` to do arithmetic.
+/// Converts an amount to signed cents, for read models that add and subtract
+/// amounts.
 impl From<MoneyAmount> for i64 {
     fn from(amount: MoneyAmount) -> Self {
         let cents: u32 = amount.into();
@@ -50,38 +47,42 @@ impl From<MoneyAmount> for i64 {
     }
 }
 
-/// Generate a fresh, unique account stream identifier.
+/// Returns the Stream ID for a new account.
 ///
-/// Each bank account is its own event stream; a UUIDv7 keeps ids unique and
-/// roughly time-ordered. A UUID's hyphenated string contains only `[0-9a-f-]`,
-/// none of which are `StreamId` metacharacters, so construction here is
-/// provably infallible — the `expect` documents that invariant and can never
-/// fire at runtime.
+/// Each account is a stream of its own, named by a UUIDv7 in hyphenated form,
+/// which makes the ID unique and roughly ordered by creation time.
 pub fn new_account_id() -> StreamId {
     StreamId::try_new(Uuid::now_v7().to_string()).expect("a uuid string is always a valid StreamId")
 }
 
-/// Domain events for the bank demo.
+/// Every fact the bank records.
 ///
-/// Each variant carries the `StreamId` of the account it belongs to, which the
-/// `Event` trait uses to route the event to the correct stream. The multi-stream
-/// `Transfer` command emits `MoneyWithdrawn` on the source stream and
-/// `MoneyDeposited` on the destination stream in a single atomic append.
+/// Each variant carries the Stream ID of the account it belongs to, and
+/// `Event::stream_id` returns it, which is how an event reaches its stream.
+/// All variants are stored under the type name `BankEvent`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BankEvent {
-    /// An account was opened with a named holder.
+    /// An account was opened for a holder.
     AccountOpened {
+        /// The Stream ID of the opened account.
         account_id: StreamId,
+        /// The name the account was opened under.
         holder: AccountHolder,
     },
-    /// Money was deposited into an account.
+    /// Money was paid into an account, by [`Deposit`](crate::Deposit) or as
+    /// the receiving half of a [`Transfer`](crate::Transfer).
     MoneyDeposited {
+        /// The Stream ID of the account that received the money.
         account_id: StreamId,
+        /// The amount paid in.
         amount: MoneyAmount,
     },
-    /// Money was withdrawn from an account.
+    /// Money was taken out of an account, by [`Withdraw`](crate::Withdraw) or
+    /// as the sending half of a [`Transfer`](crate::Transfer).
     MoneyWithdrawn {
+        /// The Stream ID of the account the money left.
         account_id: StreamId,
+        /// The amount taken out.
         amount: MoneyAmount,
     },
 }

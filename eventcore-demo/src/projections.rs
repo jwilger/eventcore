@@ -1,10 +1,8 @@
-//! Read models (projections) for the bank demo.
+//! The bank's read model and the projector that maintains it.
 //!
-//! This is a SEPARATE code path from the command write models in
-//! `commands.rs`. It folds the same events but for a different purpose:
-//! presenting account balances and a transaction log to consumers. The fold
-//! here is intentionally independent of `AccountState::apply` so the read and
-//! write models can evolve without coupling.
+//! The fold here is separate from the one the commands use for their
+//! decisions in `commands.rs`. Both read the same events, for different
+//! purposes, and can change independently.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -14,27 +12,42 @@ use eventcore::{Projector, StreamId, StreamPosition};
 
 use crate::domain::{AccountHolder, BankEvent, MoneyAmount};
 
-/// A single recorded movement of money, for display in a transaction log.
+/// One line of the transaction log: an account opening or a movement of
+/// money.
+///
+/// A transfer appears as two entries, a withdrawal from the source and a
+/// deposit to the destination.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransactionEntry {
+    /// An account was opened.
     Opened {
+        /// The Stream ID of the opened account.
         account_id: StreamId,
+        /// The name the account was opened under.
         holder: AccountHolder,
     },
+    /// Money was paid into an account.
     Deposited {
+        /// The Stream ID of the account that received the money.
         account_id: StreamId,
+        /// The amount paid in.
         amount: MoneyAmount,
     },
+    /// Money was taken out of an account.
     Withdrawn {
+        /// The Stream ID of the account the money left.
         account_id: StreamId,
+        /// The amount taken out.
         amount: MoneyAmount,
     },
 }
 
-/// Read model: current balances per account plus an ordered transaction log.
+/// The read model: a balance and a holder for each account, and a log of
+/// every event in the order it was delivered.
 ///
-/// Balances are stored as signed cents internally to keep the fold simple;
-/// callers read them back as validated `MoneyAmount` values through methods.
+/// A `TransactionHistory` starts empty and is filled by
+/// [`TransactionHistoryProjector`]. It lives in memory and is rebuilt from
+/// nothing in each process.
 #[derive(Debug, Default, Clone)]
 pub struct TransactionHistory {
     balances: HashMap<StreamId, i64>,
@@ -43,7 +56,7 @@ pub struct TransactionHistory {
 }
 
 impl TransactionHistory {
-    /// Fold a single event into the read model.
+    /// Folds one event into the read model.
     fn record(&mut self, event: BankEvent) {
         match event {
             BankEvent::AccountOpened { account_id, holder } => {
@@ -67,11 +80,12 @@ impl TransactionHistory {
         }
     }
 
-    /// Current balance of an account, if it has been opened.
+    /// Returns the balance of an account, or `None` if there is nothing to
+    /// report.
     ///
-    /// Returns `None` for accounts that were never opened, and a positive
-    /// `MoneyAmount` for accounts with a non-zero balance. A zero balance maps
-    /// to `None` because `MoneyAmount` is strictly positive.
+    /// `None` covers both an account this read model has not seen and an
+    /// account whose balance is zero, because [`MoneyAmount`] cannot be zero.
+    /// Use [`holder_of`](Self::holder_of) to tell the two apart.
     pub fn balance_of(&self, account_id: &StreamId) -> Option<MoneyAmount> {
         let cents = *self.balances.get(account_id)?;
         if cents <= 0 {
@@ -82,37 +96,50 @@ impl TransactionHistory {
             .and_then(|c| MoneyAmount::try_new(c).ok())
     }
 
-    /// The holder of an account, if it has been opened.
+    /// Returns the holder of an account, or `None` if no `AccountOpened` event
+    /// for it has been delivered.
     pub fn holder_of(&self, account_id: &StreamId) -> Option<&AccountHolder> {
         self.holders.get(account_id)
     }
 
-    /// Sum of all account balances in cents — useful for proving that
-    /// transfers conserve money across the system.
+    /// Returns the sum of all balances, in cents.
+    ///
+    /// A transfer leaves this unchanged, which the tests use to show that
+    /// money is neither created nor lost.
     pub fn total_balance(&self) -> i64 {
         self.balances.values().copied().sum()
     }
 
-    /// All known account ids.
+    /// Returns the Stream IDs of all accounts seen so far, in no particular
+    /// order.
     pub fn account_ids(&self) -> impl Iterator<Item = &StreamId> {
         self.balances.keys()
     }
 
-    /// The ordered transaction log.
+    /// Returns the transaction log, in the order the events were delivered.
     pub fn entries(&self) -> &[TransactionEntry] {
         &self.log
     }
 }
 
-/// A `Projector` that maintains a shared `TransactionHistory` read model.
+/// A `Projector` that folds every [`BankEvent`] into a shared
+/// [`TransactionHistory`].
 ///
-/// The history is held behind `Arc<Mutex<_>>` so the caller retains a handle
-/// to inspect the result after `run_projection` returns.
+/// The caller keeps a clone of the `Arc` and reads the history after
+/// `run_projection` returns. The projector's name is
+/// `bank-transaction-history`, and the store keeps its checkpoint under that
+/// name. On a durable store the checkpoint outlives the process while the
+/// history does not, so a later run that starts with an empty history
+/// receives only the events recorded since the checkpoint.
+///
+/// `apply` never fails. If the mutex is poisoned it drops the event and
+/// returns `Ok`.
 pub struct TransactionHistoryProjector {
     history: Arc<Mutex<TransactionHistory>>,
 }
 
 impl TransactionHistoryProjector {
+    /// Creates a projector that records into `history`.
     pub fn new(history: Arc<Mutex<TransactionHistory>>) -> Self {
         Self { history }
     }

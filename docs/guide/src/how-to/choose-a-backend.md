@@ -93,7 +93,10 @@ Choose it for a tool whose data belongs next to the work it describes, such
 as an issue tracker inside a repository or a local-first application that
 synchronizes through `git push` and `git pull`. Within one directory it is a
 single-writer store that reads every transaction file when it opens, so it
-suits histories of thousands of commands better than millions.
+suits histories of thousands of commands better than millions. Its merge
+checks slow sharply as one clone's history grows, and in 3.1.0 take over a
+minute once a clone has written 2,000 commands
+([#140](https://github.com/jwilger/eventcore/issues/140)).
 
 > **Warning:** Merging is the reason to choose this store, and in 3.1.0 it
 > has known defects, one of which leaves a store permanently unable to report

@@ -7,23 +7,65 @@ use eventcore_types::{BatchSize, ProjectionSelection};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
-/// Asynchronous delay used between transactional projection retry attempts.
+/// How the transactional runner waits before it retries an event.
 ///
-/// Applications normally use the default Tokio-backed implementation. The abstraction permits
-/// deterministic observation of requested retry delays without pausing the Tokio runtime that
-/// also drives live database I/O.
+/// The runner calls [`sleep`](Self::sleep) once before each retry, with the
+/// delay the [`ProjectionRetryPolicy`] computed, and awaits the returned future
+/// before it applies the event again. The default,
+/// [`TokioProjectionRetrySleeper`], sleeps on the Tokio timer. Implement the
+/// trait to record the requested delays and return at once in a test; pausing
+/// Tokio's clock instead would also stall the database I/O the runner is
+/// waiting on. Install an implementation with
+/// [`PostgresProjectionConfig::with_retry_sleeper`].
+///
+/// # Examples
+///
+/// ```
+/// use std::future::Future;
+/// use std::pin::Pin;
+/// use std::sync::{Arc, Mutex};
+/// use std::time::Duration;
+///
+/// use eventcore_postgres::projections::ProjectionRetrySleeper;
+///
+/// /// Records each requested delay and does not wait.
+/// #[derive(Debug, Clone, Default)]
+/// struct RecordingSleeper {
+///     delays: Arc<Mutex<Vec<Duration>>>,
+/// }
+///
+/// impl ProjectionRetrySleeper for RecordingSleeper {
+///     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+///         self.delays.lock().expect("not poisoned").push(duration);
+///         Box::pin(std::future::ready(()))
+///     }
+/// }
+/// ```
 pub trait ProjectionRetrySleeper: std::fmt::Debug + Send + Sync {
-    /// Returns a future that completes after the requested retry delay.
+    /// Returns a future that completes when the runner may retry.
+    ///
+    /// `duration` is the delay the retry policy asks for. The runner holds no
+    /// transaction while it awaits the future.
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
-/// Asynchronous delay used while a continuous projection is caught up.
+/// How a continuous transactional run waits between polls once it has caught
+/// up.
+///
+/// The runner calls [`sleep`](Self::sleep) with
+/// [`PostgresProjectionConfig::continuous_poll_interval`] after each catch-up
+/// cycle and races the returned future against the cancellation token. The
+/// default, [`TokioProjectionPollSleeper`], sleeps on the Tokio timer. Install
+/// another implementation with [`PostgresProjectionConfig::with_poll_sleeper`],
+/// for example one that returns when a test signals it.
 pub trait ProjectionPollSleeper: std::fmt::Debug + Send + Sync {
-    /// Returns a future that completes after the requested idle polling delay.
+    /// Returns a future that completes when the runner should poll again.
+    ///
+    /// The future is dropped without completing if the run is cancelled first.
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
-/// Default retry sleeper backed by [`tokio::time::sleep`].
+/// The default [`ProjectionRetrySleeper`]: waits with [`tokio::time::sleep`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TokioProjectionRetrySleeper;
 
@@ -33,7 +75,7 @@ impl ProjectionRetrySleeper for TokioProjectionRetrySleeper {
     }
 }
 
-/// Default continuous polling sleeper backed by [`tokio::time::sleep`].
+/// The default [`ProjectionPollSleeper`]: waits with [`tokio::time::sleep`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TokioProjectionPollSleeper;
 
@@ -43,7 +85,32 @@ impl ProjectionPollSleeper for TokioProjectionPollSleeper {
     }
 }
 
-/// Controls retry behavior after an application requests a retry.
+/// How often and how fast the transactional runner retries an event.
+///
+/// The policy applies only when [`PostgresProjector::on_error`](crate::projections::PostgresProjector::on_error)
+/// answers [`Retry`](crate::projections::ProjectionFailureDecision::Retry); it never causes a
+/// retry by itself. The default policy inside [`PostgresProjectionConfig`]
+/// allows zero retries, so with it the first `Retry` ends the run with
+/// [`RetryExhausted`](crate::projections::TransactionalProjectionError::RetryExhausted).
+///
+/// # Examples
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use eventcore_postgres::projections::ProjectionRetryPolicy;
+///
+/// // Up to three retries, waiting 100 ms, 200 ms and 400 ms, never more than 5 s.
+/// let policy = ProjectionRetryPolicy::new(
+///     3,
+///     Duration::from_millis(100),
+///     2.0,
+///     Duration::from_secs(5),
+/// )?;
+///
+/// assert_eq!(policy.max_retries(), 3);
+/// # Ok::<(), eventcore_postgres::projections::ProjectionConfigurationError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectionRetryPolicy {
     max_retries: u32,
@@ -53,17 +120,22 @@ pub struct ProjectionRetryPolicy {
 }
 
 impl ProjectionRetryPolicy {
-    /// Creates a capped exponential retry policy.
+    /// Creates a retry policy with capped exponential delays.
     ///
-    /// `max_retries` counts retries after the initial application attempt. [`u32::MAX`] is
-    /// rejected with [`ProjectionConfigurationError::TooManyRetries`] because the runner must
-    /// represent that initial attempt as well. `multiplier` must be finite and at least `1.0`;
-    /// non-finite values and values below `1.0` produce
-    /// [`ProjectionConfigurationError::InvalidRetryMultiplier`].
+    /// `max_retries` counts retries after the first attempt, so an event is
+    /// applied at most `max_retries + 1` times. The delay before retry *n*,
+    /// counting from 1, is `initial_delay * multiplier^(n - 1)`, capped at
+    /// `maximum_delay`; a result too large to represent also uses the cap.
+    /// Either duration may be zero, and a zero `initial_delay` means no delay
+    /// before any retry.
     ///
-    /// The delay before retry number *n* is `initial_delay * multiplier^(n - 1)`, capped at
-    /// `maximum_delay`. A calculation that exceeds the representable finite duration also uses
-    /// the cap. Zero is accepted for either delay, including a policy with no delay at all.
+    /// # Errors
+    ///
+    /// Returns [`ProjectionConfigurationError::TooManyRetries`] if
+    /// `max_retries` is [`u32::MAX`], because the runner counts the first
+    /// attempt in the same `u32`, and
+    /// [`ProjectionConfigurationError::InvalidRetryMultiplier`] if `multiplier`
+    /// is not finite or is below `1.0`.
     pub fn new(
         max_retries: u32,
         initial_delay: Duration,
@@ -85,7 +157,7 @@ impl ProjectionRetryPolicy {
         })
     }
 
-    /// Returns the number of retries after the initial attempt.
+    /// Returns the number of retries allowed after the first attempt.
     pub fn max_retries(&self) -> u32 {
         self.max_retries
     }
@@ -95,49 +167,110 @@ impl ProjectionRetryPolicy {
         self.initial_delay
     }
 
-    /// Returns the multiplier used to increase retry delays.
+    /// Returns the factor by which the delay grows from one retry to the next.
     pub fn multiplier(&self) -> f64 {
         self.multiplier
     }
 
-    /// Returns the maximum retry delay.
+    /// Returns the upper bound on every retry delay.
     pub fn maximum_delay(&self) -> Duration {
         self.maximum_delay
     }
 }
 
-/// Selects whether a runner stops at its initial catch-up frontier or keeps polling.
+/// Whether a transactional run returns once it has caught up or keeps polling.
+///
+/// Read it with [`PostgresProjectionConfig::mode`]; select continuous mode with
+/// [`PostgresProjectionConfig::continuous`]. The enum is `#[non_exhaustive]`.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum PostgresProjectionMode {
-    /// Drain the committed source frontier captured at run start, then return.
-    Batch,
-    /// Keep polling after each catch-up frontier until cancellation.
+    /// Apply every selected event up to the source's high-water mark captured
+    /// when the run starts, then return
+    /// [`ProjectionRunOutcome::CaughtUp`](crate::projections::ProjectionRunOutcome::CaughtUp).
     ///
-    /// Cancellation is observed only between completed catch-up cycles. It does not interrupt
-    /// application, a retry delay, commit, or after-commit work already in progress.
+    /// Events committed after that mark are left for the next run. The whole
+    /// backlog is drained, however many pages it takes.
+    Batch,
+    /// After each catch-up, wait for the poll interval, capture a new
+    /// high-water mark and repeat, until the token is cancelled.
+    ///
+    /// The runner looks at the token only while it waits between catch-up
+    /// cycles. Cancelling it does not interrupt an `apply`, a retry delay, a
+    /// commit or an after-commit action, and a runner with a backlog keeps
+    /// working through it first ([#87](https://github.com/jwilger/eventcore/issues/87)).
     Continuous(CancellationToken),
 }
 
-/// Configuration rejected before a runner is started.
+/// A setting that [`ProjectionRetryPolicy::new`] or a `with_` method of
+/// [`PostgresProjectionConfig`] refused.
+///
+/// Invalid settings are rejected when the configuration is built, so they never
+/// reach a run. The enum is `#[non_exhaustive]`.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum ProjectionConfigurationError {
-    /// A transactional projection must read at least one envelope per source page.
+    /// [`PostgresProjectionConfig::with_batch_size`] was given 0. Pass 1 or
+    /// more.
     #[error("transactional projection batch size must be positive")]
     ZeroBatchSize,
-    /// A continuous projection must wait for a positive duration between empty polls.
+    /// [`PostgresProjectionConfig::with_continuous_poll_interval`] was given a
+    /// zero duration. Pass a duration greater than zero.
     #[error("continuous poll interval must be positive")]
     ZeroContinuousPollInterval,
-    /// Retry multipliers must be finite and at least one.
+    /// [`ProjectionRetryPolicy::new`] was given a multiplier that is NaN,
+    /// infinite or below `1.0`. Pass a finite value of `1.0` or more.
     #[error("retry multiplier must be finite and at least one")]
     InvalidRetryMultiplier,
-    /// The retry count must leave room for the one-based initial attempt.
+    /// [`ProjectionRetryPolicy::new`] was given `u32::MAX` retries. Pass a
+    /// smaller number.
     #[error("retry count is too large to represent the initial attempt plus retries")]
     TooManyRetries,
 }
 
-/// Settings for a transactional PostgreSQL projection run.
+/// Settings for one call to
+/// [`run_transactional_projection`](crate::projections::run_transactional_projection) or
+/// [`reset_and_replay_transactional_projection`](crate::projections::reset_and_replay_transactional_projection).
+///
+/// Start from [`new`](Self::new), which needs only the selection of events to
+/// deliver, and adjust it with the builder methods. The two that can reject a
+/// value return a `Result`.
+///
+/// # Examples
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use eventcore_postgres::projections::{
+///     EventTypeName, PostgresProjectionConfig, PostgresProjectionMode, ProjectionRetryPolicy,
+///     ProjectionSelection, ProjectionSelectionId, ProjectionStreamFilter,
+/// };
+/// use eventcore_types::BatchSize;
+/// use tokio_util::sync::CancellationToken;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let selection = ProjectionSelection::try_new(
+///     ProjectionSelectionId::try_new("all-streams-v1")?,
+///     ProjectionStreamFilter::All,
+///     vec![EventTypeName::try_new("LibraryEvent")?],
+/// )?;
+///
+/// let shutdown = CancellationToken::new();
+/// let config = PostgresProjectionConfig::new(selection)
+///     .continuous(shutdown.clone())
+///     .with_batch_size(BatchSize::new(500))?
+///     .with_continuous_poll_interval(Duration::from_millis(250))?
+///     .with_retry_policy(ProjectionRetryPolicy::new(
+///         3,
+///         Duration::from_millis(100),
+///         2.0,
+///         Duration::from_secs(5),
+///     )?);
+///
+/// assert!(matches!(config.mode(), PostgresProjectionMode::Continuous(_)));
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone)]
 pub struct PostgresProjectionConfig {
     selection: ProjectionSelection,
@@ -150,12 +283,18 @@ pub struct PostgresProjectionConfig {
 }
 
 impl PostgresProjectionConfig {
-    /// Creates configuration with the default batch execution policy.
+    /// Creates a configuration that delivers the events `selection` describes,
+    /// with every other setting at its default.
     ///
-    /// The defaults are batch mode, a page size of 100 envelopes, no retries, a 100 millisecond
-    /// initial retry delay, a `2.0` retry multiplier, a 30 second retry-delay cap, and a 1 second
-    /// continuous idle interval. Retry and continuous polling delays both use Tokio-backed
-    /// sleepers.
+    /// The defaults are batch mode, pages of 100 events, no retries, a 1 second
+    /// idle poll interval, and Tokio-backed sleepers. The default retry policy
+    /// also carries a 100 millisecond initial delay, a multiplier of 2.0 and a
+    /// 30 second cap, which have no effect while it allows no retries.
+    ///
+    /// The selection's identifier is stored with the projector's progress. A
+    /// later run whose selection has a different identifier fails instead of
+    /// continuing from a position that meant something else, so give a changed
+    /// filter or type list a new identifier.
     pub fn new(selection: ProjectionSelection) -> Self {
         Self {
             selection,
@@ -173,20 +312,29 @@ impl PostgresProjectionConfig {
         }
     }
 
-    /// Changes this configuration to continuously poll until the token is cancelled.
+    /// Selects continuous mode: the run keeps polling for new events until
+    /// `cancellation` is cancelled.
     ///
-    /// Cancellation is observed only between completed catch-up cycles. It does not interrupt
-    /// application, a retry delay, commit, or after-commit work already in progress.
+    /// Keep a clone of the token and cancel it to stop the run, which then
+    /// returns [`ProjectionRunOutcome::Cancelled`](crate::projections::ProjectionRunOutcome::Cancelled).
+    /// The token is checked only while the runner waits between catch-up
+    /// cycles, so a runner with a backlog finishes it first
+    /// ([#87](https://github.com/jwilger/eventcore/issues/87)). The default is batch mode.
     pub fn continuous(mut self, cancellation: CancellationToken) -> Self {
         self.mode = PostgresProjectionMode::Continuous(cancellation);
         self
     }
 
-    /// Replaces the maximum number of source envelopes read in one page.
+    /// Sets how many events the runner reads from the source per page.
+    /// Default: 100.
     ///
-    /// A zero batch size is rejected with [`ProjectionConfigurationError::ZeroBatchSize`], because
-    /// an empty page would otherwise make the runner report false catch-up while selected
-    /// committed envelopes remain unapplied.
+    /// The page size bounds memory and the length of one source query; it does
+    /// not change how often progress is committed, which is once per event.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProjectionConfigurationError::ZeroBatchSize`] for a size of 0,
+    /// since an always-empty page would look like having caught up.
     pub fn with_batch_size(
         mut self,
         batch_size: BatchSize,
@@ -199,13 +347,16 @@ impl PostgresProjectionConfig {
         Ok(self)
     }
 
-    /// Replaces the retry policy.
+    /// Sets the policy that bounds retries and spaces them out.
+    ///
+    /// The default allows no retries. See [`ProjectionRetryPolicy`].
     pub fn with_retry_policy(mut self, retry_policy: ProjectionRetryPolicy) -> Self {
         self.retry_policy = retry_policy;
         self
     }
 
-    /// Replaces the asynchronous delay implementation used between retry attempts.
+    /// Replaces the implementation that waits before a retry.
+    /// Default: [`TokioProjectionRetrySleeper`].
     pub fn with_retry_sleeper(
         mut self,
         retry_sleeper: impl ProjectionRetrySleeper + 'static,
@@ -214,18 +365,24 @@ impl PostgresProjectionConfig {
         self
     }
 
-    /// Replaces the asynchronous delay implementation used between empty continuous polls.
+    /// Replaces the implementation that waits between polls in continuous mode.
+    /// Default: [`TokioProjectionPollSleeper`].
     pub fn with_poll_sleeper(mut self, poll_sleeper: impl ProjectionPollSleeper + 'static) -> Self {
         self.poll_sleeper = Arc::new(poll_sleeper);
         self
     }
 
-    /// Replaces the continuous runner's idle interval.
+    /// Sets how long a continuous run waits after catching up before it looks
+    /// for new events. Default: 1 second.
     ///
-    /// An idle interval begins after a catch-up cycle reaches its captured committed frontier and
-    /// ends when the next cycle polls for a new frontier. It is not a delay between envelopes or
-    /// pages within a catch-up cycle. A zero interval is rejected with
-    /// [`ProjectionConfigurationError::ZeroContinuousPollInterval`].
+    /// The interval bounds how stale the read model is when the system is
+    /// otherwise idle. It is not a delay between events or between pages of one
+    /// catch-up. Batch mode ignores it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProjectionConfigurationError::ZeroContinuousPollInterval`] for
+    /// a zero duration.
     pub fn with_continuous_poll_interval(
         mut self,
         continuous_poll_interval: Duration,
@@ -238,17 +395,17 @@ impl PostgresProjectionConfig {
         Ok(self)
     }
 
-    /// Returns the selected source contract.
+    /// Returns the selection of events this configuration delivers.
     pub fn selection(&self) -> &ProjectionSelection {
         &self.selection
     }
 
-    /// Returns the page size.
+    /// Returns the number of events read from the source per page.
     pub fn batch_size(&self) -> BatchSize {
         self.batch_size
     }
 
-    /// Returns the execution mode.
+    /// Returns whether the run is batch or continuous.
     pub fn mode(&self) -> &PostgresProjectionMode {
         &self.mode
     }
@@ -258,17 +415,17 @@ impl PostgresProjectionConfig {
         &self.retry_policy
     }
 
-    /// Returns the configured retry delay implementation.
+    /// Returns the implementation that waits before a retry.
     pub fn retry_sleeper(&self) -> &(dyn ProjectionRetrySleeper + 'static) {
         self.retry_sleeper.as_ref()
     }
 
-    /// Returns the configured continuous idle delay implementation.
+    /// Returns the implementation that waits between polls in continuous mode.
     pub fn poll_sleeper(&self) -> &(dyn ProjectionPollSleeper + 'static) {
         self.poll_sleeper.as_ref()
     }
 
-    /// Returns the interval between empty continuous polls.
+    /// Returns how long a continuous run waits after catching up.
     pub fn continuous_poll_interval(&self) -> Duration {
         self.continuous_poll_interval
     }

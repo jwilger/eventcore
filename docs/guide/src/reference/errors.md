@@ -27,9 +27,10 @@ An issue number in a row marks a tracked defect that affects it.
 
 `BusinessRuleMessage` is the boxed error that `require!` and the `String`
 conversions put inside `BusinessRuleViolation`: a public struct in
-`eventcore-types` that displays its message. The source documents it as an
-implementation detail, so match on its text through `to_string()` and do not
-name the type.
+`eventcore-types` that displays its message and has no constructor and no
+accessor. `eventcore` does not re-export it. To tell one refusal from another,
+return a typed error through `CommandError::business_rule_violated` and
+downcast to that type; do not match on the message text.
 
 ### `EventStoreError`
 
@@ -44,8 +45,8 @@ re-exported by `eventcore` ([#64]). It reaches an application inside
 | `ConflictingExpectedVersions { stream_id, first_version, second_version }` | One write batch registers the same stream with two different expected versions | No | Fix the code that builds `StreamWrites`. Applications that use `execute` never build it |
 | `UndeclaredStream { stream_id }` | A write batch holds an event for a stream that was not registered with an expected version. Through `execute`, `handle` emitted an event to a stream the command did not declare | No | Declare the stream with `#[stream]` or discover it through a `StreamResolver` |
 | `SerializationFailed { stream_id, detail }` | An event could not be serialized for storage | No | Fix the event type's `Serialize` implementation |
-| `DeserializationFailed { stream_id, detail }` | `read_stream` on PostgreSQL, SQLite, or the file store could not deserialize a stored payload into the requested event type. The in-memory store never returns it ([#101], [#62]). `EventReader::read_events` never returns it on any backend: it drops the event ([#66], [#57]) | No | Make the event type match the stored data, as [Evolve event schemas](../how-to/schema-evolution.md) describes |
-| `StoreFailure { operation }` | The backend failed: a dropped connection, an I/O error, a failed transaction. The error carries the step and not the cause ([#95]). On SQLite, an append that loses a race between two connections also arrives here and is not retried ([#88]) | No | Look for the cause in the backend's log events. Retry at the application level if the operation is safe to repeat |
+| `DeserializationFailed { stream_id, detail }` | `read_stream` on PostgreSQL, SQLite, or the file store could not deserialize a stored payload into the requested event type. The in-memory store never deserializes ([#101]); it yields this error when the stored event's Rust type differs from the requested one, even where the JSON would fit ([#62]). `EventReader::read_events` never returns it on any backend: it drops the event ([#66], [#57]) | No | Make the event type match the stored data, as [Evolve event schemas](../how-to/schema-evolution.md) describes |
+| `StoreFailure { operation }` | The backend failed: a dropped connection, an I/O error, a failed transaction. The error carries the step and not the cause ([#95]). On SQLite, an append that loses a race between two connections also arrives here and is not retried ([#88]). On the file store, an append whose events were committed and whose ingestion log could not be written returns it too ([#132]) | No | Look for the cause in the backend's log events. Retry at the application level if the operation is safe to repeat |
 
 [`Operation`](https://docs.rs/eventcore-types/3.1.0/eventcore_types/enum.Operation.html) names the step that
 failed in `StoreFailure`.
@@ -298,3 +299,4 @@ covered in
 [#103]: https://github.com/jwilger/eventcore/issues/103
 [#105]: https://github.com/jwilger/eventcore/issues/105
 [#115]: https://github.com/jwilger/eventcore/issues/115
+[#132]: https://github.com/jwilger/eventcore/issues/132

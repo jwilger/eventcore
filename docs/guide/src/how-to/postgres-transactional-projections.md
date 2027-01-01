@@ -17,7 +17,8 @@ repeat an event and, on PostgreSQL,
 [miss one](postgres.md#what-run_projection-can-miss-here). Events arrive in
 the order their transactions committed; the events of one command arrive by
 stream ID and then stream version, which need not be the order `handle`
-emitted them. A payload that fails to decode stops the run with an error.
+emitted them. A command that emits more than 1,000 events is inserted 1,000
+at a time, and that ordering holds within each insert. A payload that fails to decode stops the run with an error.
 [Projections](../concepts/projections.md#the-postgresql-transactional-runner)
 compares the two runners.
 
@@ -73,12 +74,18 @@ The example takes the steps in the order a deployment needs them:
 4. Create your read-model tables with whatever migration tool you use.
 
 Both projection migrations are idempotent and keep a ledger of their own,
-`eventcore_projection_schema_versions`, apart from the SQLx ledger.
+`eventcore_projection_schema_versions`, apart from the SQLx ledger. Each
+one issues `CREATE TABLE IF NOT EXISTS` for that ledger before it checks
+whether anything is left to apply, so it fails for a role that may not create
+tables even when the migration is already applied
+([#143](https://github.com/jwilger/eventcore/issues/143)).
 
 If the application connects with the
-[restricted role](postgres.md#give-the-application-a-restricted-role), grant
-it the following before you run the source migration. The migration installs
-a trigger that runs as the appending role, so every process that appends
+[restricted role](postgres.md#give-the-application-a-restricted-role), run
+both projection migrations from the deploy step under the role that owns the
+schema, then grant the application role the following before any process
+appends again. The tables named here exist only once the source migration
+has run. The migration installs a trigger that runs as the appending role, so every process that appends
 events needs these grants, whether or not it runs a projector. Without them
 every append fails with `StoreFailure`.
 
@@ -93,9 +100,11 @@ read-model tables.
 {{#include ../../../../eventcore-examples/tests/guide_backends/grants.sql:projection_destination}}
 ```
 
-The two sides use separate pools even when they point at the same database:
-a running projector pins one destination connection for its whole life and
-reads events through the source pool. `PostgresProjectionSource` has the
+The constructors that take a URL give each side its own pool, even when both
+point at the same database. A running projector pins one destination
+connection for its whole life and borrows a source connection for each page
+of events, so if you pass one pool to both `from_pool` constructors, give it
+at least two connections for each running projector. `PostgresProjectionSource` has the
 event store's three constructors. `PostgresProjectionStore` has only `new`
 and `from_pool`, so build the pool yourself to change its size.
 
@@ -387,8 +396,11 @@ functions with `ProjectionResetError`, and reset-and-replay wraps either in
 [error reference](../reference/errors.md#transactionalprojectionerror) lists
 every variant.
 
-`CommitIndeterminate` means the connection dropped during `COMMIT`, so the
-client cannot know whether the server committed. Nothing needs repair: the
+`CommitIndeterminate` means `COMMIT` returned an error. If the connection
+dropped, the client cannot know whether the server committed. A commit the
+server refused, such as a serialization failure raised at commit, arrives as
+the same variant without `on_error` being consulted
+([#141](https://github.com/jwilger/eventcore/issues/141)). Nothing needs repair: the
 effect and the progress are either both there or both absent, and the next
 run continues from whichever is true. The after-commit action for that event
 does not run.

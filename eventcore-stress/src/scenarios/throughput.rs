@@ -9,8 +9,11 @@ use crate::domain::{Deposit, new_stream_id, test_amount};
 use crate::metrics::MetricsReport;
 use crate::runner::{OperationResult, run_stress_with_correctness};
 
-/// Run the throughput scenario: each task deposits to its own unique stream
-/// (minimal contention, measures raw store throughput).
+/// Runs the throughput scenario: each task deposits to a stream of its own,
+/// so no two commands conflict.
+///
+/// The result measures the cost of `execute` and an append without
+/// contention. The scenario passes if at least one command succeeded.
 pub async fn run(config: &StressConfig) -> MetricsReport {
     match config.backend {
         BackendChoice::Memory => {

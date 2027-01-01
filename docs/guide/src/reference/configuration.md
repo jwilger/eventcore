@@ -73,7 +73,7 @@ is the third argument to `run_projection`.
 | Consecutive poll failures | `max_consecutive_poll_failures(MaxConsecutiveFailures)` | 5 | 1 or more | The run fails on the failed read that follows this many consecutive failures: with 5, on the sixth. A successful read resets the count |
 | Event retries | `event_retry_max_attempts(MaxRetryAttempts)` | 3 | Any | Retries after the first failed apply when the projector returns `FailureStrategy::Retry`. With 3, an event is applied at most four times |
 | Event retry delay | `event_retry_delay(Duration)` | 100 ms | Any; truncated to whole milliseconds | Delay before the first retry |
-| Event retry multiplier | `event_retry_backoff_multiplier(BackoffMultiplier)` | 2.0 | 1.0 or more | Delay before retry *n* is the event retry delay × multiplier<sup>*n* − 1</sup> |
+| Event retry multiplier | `event_retry_backoff_multiplier(BackoffMultiplier)` | 2.0 | 1.0 or more. NaN is also accepted ([#116](https://github.com/jwilger/eventcore/issues/116)) and removes the wait from every retry after the first | Delay before retry *n* is the event retry delay × multiplier<sup>*n* − 1</sup> |
 | Event retry maximum delay | `event_retry_max_delay(Duration)` | 5 s | Any | Upper bound on every retry delay |
 
 `MaxConsecutiveFailures`, `MaxRetryAttempts` and `BackoffMultiplier` are not
@@ -105,7 +105,7 @@ for an invalid one.
 | `MaxRetries` | `u32` | `new` | Any | No |
 | `MaxRetryAttempts` | `u32` | `new` | Any | No |
 | `MaxConsecutiveFailures` | `NonZeroU32` | `new` | 1 or more | No |
-| `BackoffMultiplier` | `f64` | `try_new` | 1.0 or more | No |
+| `BackoffMultiplier` | `f64` | `try_new` | 1.0 or more, and NaN ([#116](https://github.com/jwilger/eventcore/issues/116)) | No |
 | `RetryCount` | `u32` | `new` | Any | No |
 | `StreamVersion` | `usize` | `new` | Any | No |
 | `DelayMilliseconds` | `u64` | `new` | Any | Yes |

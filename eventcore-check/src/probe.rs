@@ -1,8 +1,20 @@
-//! Single-run diagnostics over fresh in-memory stores, not a test of snapshot reuse.
+//! Runs one typed command or projector against a Given history and reports
+//! what it read.
 //!
-//! Probes compare stream IDs and JSON values across persistence, not Rust values.
-//! Fields invisible to both (such as skipped fields) cannot be checked for equality.
-//! Commands and projections both consume decoded history, including Serde defaults.
+//! These two functions are what [`Application::run`](crate::Application::run)
+//! calls after it has turned an example into Rust values. Call them directly
+//! for a command or projector that cannot be bound, working with your own
+//! event and command types in place of [`Fact`](crate::Fact)s. Nothing here
+//! compares contracts or scopes.
+//!
+//! Each call uses a fresh in-memory store and a single attempt. Before the
+//! code under check sees the Given events, they are written to the store and
+//! read back, so it receives them as they decode from stored JSON, serde
+//! defaults included. A Given event whose JSON changes on that round trip
+//! fails the run. Fields that serde skips are invisible to this comparison.
+//!
+//! Command-state snapshots are not exercised: the store a probe runs against
+//! keeps none.
 
 use std::{collections::HashMap, fmt::Debug, sync::Mutex};
 
@@ -15,22 +27,32 @@ use eventcore_types::{
     StreamPosition, StreamResolver, StreamVersion, StreamWrites,
 };
 
-/// History evidence from one run.
+/// What one run read and applied.
+///
+/// The trace is what makes isolation testable. Put an event the decision must
+/// not see into the Given, and assert that its index is absent from
+/// [`applied`](Trace::applied).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Trace {
-    /// Static command declarations in executor order. Empty for projections.
+    /// The streams the command declared statically, in the order `execute`
+    /// read them. Empty for a projector.
     pub declared: Vec<StreamId>,
-    /// Actual reads, including empty streams. Reads after `declared` are dynamic.
+    /// Every stream the command read, in order, including streams that were
+    /// empty. The entries after the declared streams were discovered by the
+    /// command's stream resolver. Empty for a projector.
     pub reads: Vec<StreamId>,
-    /// Zero-based indices into `given` in observed `apply` order. Each command
-    /// event is identified by its occurrence within its stream.
+    /// Zero-based indices into the Given list, in the order the events reached
+    /// `apply`. A command receives events in the order `execute` folds the
+    /// streams it read, which can differ from the order of the Given list.
     pub applied: Vec<usize>,
 }
 
-/// A run's result and the history that led to it.
+/// The result of a probe together with its [`Trace`].
 #[derive(Debug)]
 pub struct Observation<T> {
+    /// What the run read and applied.
     pub trace: Trace,
+    /// What the run produced: see [`command`] and [`project`].
     pub result: T,
 }
 
@@ -218,11 +240,133 @@ async fn replay<E: Event>(
     log(&store, records).await
 }
 
-/// Execute once and return only newly committed events, or the original business rejection.
+/// Executes a command once against a Given history and returns what it
+/// committed.
+///
+/// The Given events are appended to a fresh in-memory store, each to the
+/// stream its `stream_id` names, in the order given. The command then runs
+/// through `eventcore::execute` with retries disabled.
+///
+/// The inner result is `Ok` with the events the command committed, in order
+/// and without the Given events, or `Err` with the
+/// `CommandError::BusinessRuleViolation` the command returned, which the
+/// caller can downcast to its refusal type. An empty `Ok` means the command
+/// succeeded and committed nothing.
+///
+/// Build the outcome you compare from this result, never from the scenario's
+/// expected result.
 ///
 /// # Errors
-/// Seeding, unreadable or logically changed events, inconsistent traces and non-business
-/// errors fail the run. Diagnostics omit application error text and stream identifiers.
+///
+/// Returns a message when the run produced no usable evidence:
+///
+/// - a Given or committed event does not serialize, or reads back from the
+///   store different from what was written;
+/// - the command fails with an error other than a refusal, including a store
+///   error, a validation error and a version conflict;
+/// - the recorded reads and `apply` calls are inconsistent, for example a
+///   stream was read twice or an event read from the store never reached
+///   `apply`.
+///
+/// The messages leave out application error text and stream IDs.
+///
+/// # Examples
+///
+/// ```
+/// use eventcore_check::probe;
+/// # use eventcore_types::{
+/// #     CommandError, CommandLogic, CommandStreams, Event, NewEvents, StreamDeclarations, StreamId,
+/// # };
+/// # use schemars::JsonSchema;
+/// # use serde::{Deserialize, Serialize};
+/// #
+/// # #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+/// # enum LibraryEvent {
+/// #     CopyAcquired {
+/// #         #[schemars(with = "String")]
+/// #         copy: StreamId,
+/// #         title: String,
+/// #     },
+/// # }
+/// #
+/// # impl Event for LibraryEvent {
+/// #     fn stream_id(&self) -> &StreamId {
+/// #         match self {
+/// #             LibraryEvent::CopyAcquired { copy, .. } => copy,
+/// #         }
+/// #     }
+/// #
+/// #     fn event_type_name() -> &'static str {
+/// #         "LibraryEvent"
+/// #     }
+/// # }
+/// #
+/// # #[derive(Deserialize, JsonSchema)]
+/// # struct AcquireCopy {
+/// #     #[schemars(with = "String")]
+/// #     copy: StreamId,
+/// #     title: String,
+/// # }
+/// #
+/// # impl CommandStreams for AcquireCopy {
+/// #     fn stream_declarations(&self) -> StreamDeclarations {
+/// #         StreamDeclarations::single(self.copy.clone())
+/// #     }
+/// # }
+/// #
+/// # #[derive(Debug, thiserror::Error, Serialize, JsonSchema)]
+/// # enum AcquireCopyError {
+/// #     #[error("this copy is already in the library")]
+/// #     CopyAlreadyAcquired,
+/// # }
+/// #
+/// # impl CommandLogic for AcquireCopy {
+/// #     type Event = LibraryEvent;
+/// #     type State = bool;
+/// #
+/// #     fn apply(&self, _already_acquired: bool, _event: &LibraryEvent) -> bool {
+/// #         true
+/// #     }
+/// #
+/// #     fn handle(&self, already_acquired: bool) -> Result<NewEvents<LibraryEvent>, CommandError> {
+/// #         if already_acquired {
+/// #             return Err(CommandError::business_rule_violated(
+/// #                 AcquireCopyError::CopyAlreadyAcquired,
+/// #             ));
+/// #         }
+/// #         Ok(vec![LibraryEvent::CopyAcquired {
+/// #             copy: self.copy.clone(),
+/// #             title: self.title.clone(),
+/// #         }]
+/// #         .into())
+/// #     }
+/// # }
+///
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), String> {
+/// let copy = StreamId::try_new("copy-7").map_err(|error| error.to_string())?;
+/// let acquired = LibraryEvent::CopyAcquired {
+///     copy: copy.clone(),
+///     title: "Dune".to_string(),
+/// };
+/// let acquire = AcquireCopy {
+///     copy: copy.clone(),
+///     title: "Dune".to_string(),
+/// };
+///
+/// // Given that the copy was acquired, acquiring it again is refused.
+/// let observation = probe::command(acquire, vec![acquired]).await?;
+///
+/// assert!(matches!(
+///     observation.result,
+///     Err(CommandError::BusinessRuleViolation(_))
+/// ));
+/// // The command read its one stream and was shown the Given event.
+/// assert_eq!(observation.trace.reads, [copy]);
+/// assert_eq!(observation.trace.applied, [0]);
+/// # Ok(())
+/// # }
+/// ```
 pub async fn command<C: CommandLogic>(
     command: C,
     given: Vec<C::Event>,
@@ -274,11 +418,23 @@ pub async fn command<C: CommandLogic>(
     Ok(Observation { trace, result })
 }
 
-/// Replay the global log into a fresh context using the reader's positions.
+/// Applies a Given history to a projector and returns the context it built.
+///
+/// The Given events are appended to a fresh in-memory store and read back in
+/// one page, and each is passed to `Projector::apply` in order, with the
+/// position the store assigned and a context that starts as
+/// `P::Context::default()`. The final context is the result, and
+/// [`Trace::applied`] lists every index in order.
+///
+/// The projector is called directly. `run_projection` is not involved, so
+/// checkpoints, leadership, `on_error` and retries play no part, and the
+/// first error from `apply` ends the run.
 ///
 /// # Errors
-/// Stops on storage, logical round-trip, replay or projector failure. Diagnostics omit projector names
-/// and application error text.
+///
+/// Returns a message if a Given event does not serialize or reads back
+/// changed, or if `apply` returns an error, in which case the message gives
+/// the index of the event. The projector's own error is left out.
 pub async fn project<P: Projector>(
     mut projector: P,
     given: Vec<P::Event>,

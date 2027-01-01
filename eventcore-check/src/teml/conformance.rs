@@ -3,27 +3,48 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{Slice, Workflow};
 use crate::{Application, Contract, Fact, Finding, Kind, Outcome};
 
-/// Counts are per scenario, not per assertion. A successful example does not
-/// clear any design or contract finding. Traces index the original Given lists.
+/// The result of running every scenario of a [`Workflow`] against an
+/// [`Application`].
+///
+/// Returned by [`Workflow::run`]. A scenario that passes clears no finding
+/// from the design check or the contract comparison, which are separate.
 #[derive(Debug, Default)]
 pub struct Report {
+    /// The number of scenarios whose result matched.
     pub passed: usize,
+    /// The number of scenarios in the document.
     pub total: usize,
+    /// One finding for each scenario that did not pass, located at the
+    /// scenario, with the reason: a result that differs, a run that failed,
+    /// a step outside the binding's scope, or a missing binding.
     pub findings: Vec<Finding>,
-    /// Indexed by slice name and zero-based scenario position, never by display label.
+    /// The [`Trace`](crate::probe::Trace) of each scenario that executed,
+    /// keyed by slice name and the scenario's zero-based index in that slice.
+    /// The indices in a trace refer to the scenario's own Given list.
     pub traces: BTreeMap<(String, usize), crate::probe::Trace>,
+    /// One row for each event, refusal and no-op that a binding declares.
     pub coverage: Vec<Coverage>,
-    /// (Binding, event) pairs permitted by the implementation but never observed
-    /// reaching `apply` in a passing scenario. A Given alone isn't a read.
+    /// Pairs of slice name and event name where the binding's scope allows
+    /// the event into `apply` and no passing scenario caused it to arrive
+    /// there. An event that merely appears in a Given does not count.
     pub unexercised_history: BTreeSet<(String, String)>,
 }
 
-/// Distinguish exercising one declared output from proving all combinations.
+/// Whether one result that a binding declares was exercised by a scenario.
+///
+/// A covered row means one example of that result passed. It does not mean
+/// every input that leads to the result was tried.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Coverage {
+    /// The slice name the binding is registered under.
     pub binding: String,
+    /// The declared result: `output:Name` for an event a command may commit
+    /// or a command an automation may select, `error:Name` for a refusal, or
+    /// `no-op` for an empty successful result.
     pub variant: String,
+    /// Whether some scenario of the slice expects this result.
     pub specified: bool,
+    /// Whether some scenario that expects this result passed.
     pub passed: bool,
 }
 
@@ -86,9 +107,22 @@ fn assertions(actual: &Outcome, expected: &Outcome) -> Result<(), String> {
 }
 
 impl super::Scenario {
-    /// Check translated results using the same partial property assertions, ordered
-    /// sequences and refusal names as [`Workflow::run`]. Propagate infrastructure
-    /// failures separately: neither an empty result nor a refusal represents one.
+    /// Compares a result with what the scenario's Then asserts.
+    ///
+    /// The comparison is the one [`Workflow::run`] uses. The kind of result
+    /// must match: a refusal for an expected refusal, a success otherwise. A
+    /// refusal is matched by name alone. For a success, the number, names and
+    /// order of the records must match, and within each record every property
+    /// the scenario lists must be present with exactly that value. Properties
+    /// the scenario omits are not checked, and a property the scenario gives
+    /// as `null` is not matched by an absent one.
+    ///
+    /// Report an infrastructure failure from your adapter as its own error.
+    /// Neither an empty success nor a refusal stands for one.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message that names the first difference.
     pub fn check_outcome(&self, actual: &Outcome) -> Result<(), String> {
         assertions(actual, &self.expected)
     }
@@ -225,8 +259,43 @@ fn check_handler(name: &str, c: &Contract, candidates: &[&Slice], issues: &mut V
 }
 
 impl Workflow {
-    /// Compare this exact set of slices against an independently composed
-    /// application. No inferred negative permission from an omitted Given.
+    /// Compares the document with the bindings of an application, without
+    /// running anything.
+    ///
+    /// The result starts with the findings of [`Application::inspect`]. Then
+    /// each slice is compared with the binding registered under the slice's
+    /// name, and the findings report:
+    ///
+    /// - a slice with no binding, and a binding that is not a slice of the
+    ///   document;
+    /// - a binding of a different kind, or whose sources differ from the
+    ///   slice's triggers;
+    /// - for a command: a command name or properties that differ, and events
+    ///   the binding may commit that differ from the slice's events;
+    /// - for a view or an automation: an output record that differs from the
+    ///   declared view or command;
+    /// - an event in the binding's history whose properties differ from the
+    ///   document's, or which appears in no Given of the slice;
+    /// - for a view: an event in the binding's history whose producing slice
+    ///   does not list the view among the views it updates;
+    /// - a refusal a scenario expects that is not a variant of the bound
+    ///   refusal type;
+    /// - an event, a refusal or a no-op the binding declares for which the
+    ///   slice has no scenario. Every variant of the bound refusal type counts
+    ///   ([#111](https://github.com/jwilger/eventcore/issues/111));
+    /// - a scenario that expects an empty success when the binding's scope
+    ///   has `no_op` set to `false`;
+    /// - a command that more than one automation slice issues.
+    ///
+    /// A command binding with no slice of its own is accepted as the handler
+    /// of a command that an automation slice issues. Its command properties,
+    /// events and sources are compared with that slice. No scenario runs a
+    /// handler, so each event in its history and each refusal it declares is
+    /// reported as not covered.
+    ///
+    /// A Given that holds an event outside the binding's history is not a
+    /// finding: it may be there to show that the event is not read, which
+    /// only a run can tell.
     pub fn compare(&self, app: &Application) -> Vec<Finding> {
         let mut issues = app.inspect();
         let mut automated: BTreeMap<_, Vec<&Slice>> = BTreeMap::new();
@@ -273,9 +342,28 @@ impl Workflow {
         issues
     }
 
-    /// Run the examples even when structural findings remain, but never run a
-    /// different revision. Use only trusted, isolated application bindings:
-    /// arbitrary Rust code can still perform effects. No fallback setup values.
+    /// Runs every scenario against the application's bindings.
+    ///
+    /// Each scenario runs as [`Application::run`] describes, and its result
+    /// is compared with the scenario's Then by the rules of
+    /// [`Scenario::check_outcome`](super::Scenario::check_outcome). A scenario
+    /// that fails, cannot run, or has no binding becomes a finding in the
+    /// [`Report`], and the run continues with the next.
+    ///
+    /// This method calls neither [`Workflow::check`] nor
+    /// [`Workflow::compare`], and it runs the scenarios whatever those would
+    /// report.
+    ///
+    /// The bindings execute real application code. Run trusted code with
+    /// synthetic data and without production credentials.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message, without running anything, if `approved_revision`
+    /// differs from [`Workflow::revision`]. The check stops a test from
+    /// passing against a model that changed without review, provided the
+    /// approved value is kept where the code change cannot also change it.
+    /// Passing `workflow.revision()` defeats it.
     pub async fn run(&self, app: &Application, approved_revision: &str) -> Result<Report, String> {
         self.require_revision(approved_revision)?;
         let mut report = Report {

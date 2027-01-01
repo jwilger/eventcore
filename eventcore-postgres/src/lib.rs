@@ -1,35 +1,215 @@
-//! PostgreSQL event store backend for EventCore.
+//! An event store for services that run as more than one process, backed by
+//! PostgreSQL.
 //!
-//! This crate provides a production-grade [`PostgresEventStore`] backed by PostgreSQL,
-//! with ACID transactions, advisory locks, and connection pooling via `sqlx`.
+//! Choose this backend when several application instances execute commands
+//! against the same events, or when your read models already live in
+//! PostgreSQL. Commands on different streams commit concurrently (until the
+//! [transactional projection source](projections::PostgresProjectionSource::migrate)
+//! is installed, after which every append queues briefly on one row), commands
+//! on the same stream queue inside the server, and one projector leader is
+//! enforced across every process connected to the database. It is also the only
+//! backend with [transactional projections](projections), which commit a
+//! read-model change and the projector's progress in one transaction.
+//! Applications usually reach the crate as `eventcore::postgres`, through the
+//! `postgres` feature of `eventcore`.
 //!
-//! Event immutability is enforced by PostgreSQL triggers. Stream pattern matching
-//! follows the conventions described in ADR-0047.
+//! # What it guarantees
 //!
-//! `PostgresEventStore` implements [`EventStore`], [`EventReader`], [`CheckpointStore`],
-//! and [`ProjectorCoordinator`] from `eventcore-types`. Its normal migration
-//! creates the durable command-state snapshot table used by snapshot-enabled
-//! commands.
+//! - **Durability.** An append is one PostgreSQL transaction and returns after
+//!   the server has acknowledged the commit.
+//! - **Many writers.** [`PostgresEventStore`] is `Clone` and shares a connection
+//!   pool. An append takes a transaction-scoped advisory lock on every stream
+//!   in the command's consistency boundary, checks their versions and inserts
+//!   the events, so two commands conflict only when they share a stream.
+//! - **Leadership across processes.** Projector leadership is a session-scoped
+//!   advisory lock, exclusive across all connections to the database. It needs
+//!   a real session: a pooler in transaction mode, such as PgBouncer with
+//!   `pool_mode = transaction`, breaks it.
+//! - **Checkpoints and command-state snapshots** are rows in the same database
+//!   as the events and last as long as it does.
+//! - **Stored events are protected from `UPDATE` and `DELETE`** by triggers
+//!   that raise SQLSTATE `P0002`. `TRUNCATE` is not refused
+//!   ([#79](https://github.com/jwilger/eventcore/issues/79)), so withhold that privilege from the application's role.
 //!
-//! The [`projections`] module adds a transactional read-model runner. It accepts
-//! separate event-source and PostgreSQL destination pools, applies an event and
-//! advances named progress in one destination transaction, and fences one
-//! writer with a session advisory lock. Its exactly-once claim is limited to
-//! acknowledged effect-plus-progress commits in that read-model database; it
-//! does not cover the event store or external side effects. See the crate
-//! README and [`projections::run_transactional_projection`] for setup and
-//! recovery guidance. The pre-existing `eventcore::Projector` API is unchanged.
+//! You pay with a server to operate, a connection pool to size and migrations
+//! to run. The crate is tested against PostgreSQL 17.
 //!
-//! # Getting Started
+//! # Example
+//!
+//! The example connects, applies the schema, appends one event and reads the
+//! stream back. It compiles as a doctest but is not run, because it needs a
+//! server. Most code passes the store to `eventcore::execute` and
+//! `eventcore::run_projection` and never calls the storage traits itself.
 //!
 //! ```no_run
 //! use eventcore_postgres::PostgresEventStore;
+//! use eventcore_types::{
+//!     Event, EventStore, StreamId, StreamVersion, StreamWrites, collect_events,
+//! };
+//! use serde::{Deserialize, Serialize};
+//!
+//! #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+//! enum LibraryEvent {
+//!     MemberJoined { member: StreamId, name: String },
+//! }
+//!
+//! impl Event for LibraryEvent {
+//!     fn stream_id(&self) -> &StreamId {
+//!         match self {
+//!             LibraryEvent::MemberJoined { member, .. } => member,
+//!         }
+//!     }
+//!
+//!     fn event_type_name() -> &'static str {
+//!         "LibraryEvent"
+//!     }
+//! }
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let store = PostgresEventStore::new("postgres://user:pass@localhost/mydb").await?;
+//! let store = PostgresEventStore::new("postgres://library:secret@localhost/library").await?;
+//! store.try_migrate().await?;
+//!
+//! let member = StreamId::try_new("member-ada")?;
+//! let joined = LibraryEvent::MemberJoined {
+//!     member: member.clone(),
+//!     name: "Ada".to_string(),
+//! };
+//! let writes = StreamWrites::new()
+//!     .register_stream(member.clone(), StreamVersion::new(0))?
+//!     .append(joined.clone())?;
+//! store.append_events(writes).await?;
+//!
+//! let events: Vec<LibraryEvent> = collect_events(store.read_stream(member).await?).await?;
+//! assert_eq!(events, vec![joined]);
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! # Configuration
+//!
+//! [`PostgresConfig`] holds the three pool settings the constructors expose.
+//! Its fields are public and it implements `Default`.
+//!
+//! | Field | Type | Default | Valid values |
+//! | --- | --- | --- | --- |
+//! | `max_connections` | [`MaxConnections`] | 10 | 1 or more |
+//! | `acquire_timeout` | `Duration` | 30 seconds | Any |
+//! | `idle_timeout` | `Duration` | 600 seconds | Any |
+//!
+//! Every type in this crate that owns a pool has `new(url)`, which uses the
+//! defaults, and `from_pool(pool)`, which takes an `sqlx` pool you built and
+//! ignores `PostgresConfig`. All but
+//! [`PostgresProjectionStore`] also have `with_config(url, config)`.
+//! [`PostgresProjectionSource`] takes its
+//! [`DeliverySourceId`](projections::DeliverySourceId) as a further argument to
+//! all three. `sqlx`
+//! types appear in these signatures and are not re-exported
+//! ([#85](https://github.com/jwilger/eventcore/issues/85)), so add `sqlx` 0.8 to your own dependencies to build a
+//! pool.
+//!
+//! # Schema and migrations
+//!
+//! No constructor of [`PostgresEventStore`] touches the schema. Call
+//! [`PostgresEventStore::try_migrate`] at startup, or from a deploy step; it
+//! applies seven embedded migrations through SQLx's migrator and skips those
+//! already applied. They create, in the first schema on the connection's
+//! `search_path`:
+//!
+//! | Object | Purpose |
+//! | --- | --- |
+//! | `eventcore_events` | One row per event: `event_id` (a UUIDv7, the primary key), `stream_id`, `stream_version`, `event_type`, `event_data` and `metadata` as `JSONB`, `created_at`. A unique index covers `(stream_id, stream_version)`. |
+//! | `eventcore_version_trigger` | Before each insert, assigns the next gap-free version in the stream. |
+//! | `eventcore_prevent_update_trigger`, `eventcore_prevent_delete_trigger` | Refuse `UPDATE` and `DELETE` of an event row with SQLSTATE `P0002`. |
+//! | `eventcore_subscription_versions` | One checkpoint row per projector name. |
+//! | `eventcore_command_state_snapshots` | Command-state snapshots. |
+//! | `_sqlx_migrations` | SQLx's ledger of applied migrations. |
+//!
+//! The ledger cannot be shared with another SQLx migrator: a row written by
+//! your application's own `sqlx::migrate!` makes `try_migrate` fail, and the
+//! reverse ([#86](https://github.com/jwilger/eventcore/issues/86)). Give EventCore a database or schema of its own.
+//! The transactional projection runner adds tables through
+//! [migrations of its own](projections#setup).
+//!
+//! # Required privileges
+//!
+//! Migrations need a role that may create tables. The application can then
+//! connect as a role that holds only:
+//!
+//! ```sql
+//! GRANT SELECT, INSERT, UPDATE ON eventcore_events TO library_app;
+//! GRANT SELECT, INSERT, UPDATE ON eventcore_subscription_versions TO library_app;
+//! GRANT SELECT, INSERT, UPDATE ON eventcore_command_state_snapshots TO library_app;
+//! ```
+//!
+//! `UPDATE` on `eventcore_events` is required although appends update nothing:
+//! the version trigger locks the newest row of the stream with `SELECT ... FOR
+//! UPDATE`, which PostgreSQL allows only to a role that may update the table
+//! ([#106](https://github.com/jwilger/eventcore/issues/106)). Without it every append fails with
+//! [`EventStoreError::StoreFailure`]. The update trigger still refuses every
+//! actual `UPDATE`.
+//!
+//! # How database errors map
+//!
+//! The [`EventStore`] and [`EventReader`] methods report
+//! [`EventStoreError`]:
+//!
+//! - SQLSTATE `P0001` and `23505` (unique violation) become
+//!   [`EventStoreError::VersionConflict`], which `eventcore::execute` retries.
+//!   The mapping looks only at the code, so a trigger or unique index of your
+//!   own on `eventcore_events` that raises either code is reported as a
+//!   version conflict too, on the stream `unknown-conflict-stream` with both
+//!   versions 0, and `execute` retries it until its policy is exhausted
+//!   ([#105](https://github.com/jwilger/eventcore/issues/105)).
+//! - Every other database error, including a pool timeout, a lost connection,
+//!   a missing table and a missing privilege, becomes
+//!   [`EventStoreError::StoreFailure`] with the operation that failed. The
+//!   database's own error is logged at error level as
+//!   `[postgres.database_error]` and is not carried in the returned value
+//!   ([#95](https://github.com/jwilger/eventcore/issues/95)).
+//!
+//! Constructors, checkpoints and leadership have error types of their own that
+//! keep the `sqlx::Error` as their source: [`PostgresEventStoreError`],
+//! [`PostgresCheckpointError`] and [`CoordinationError`].
+//!
+//! # Projections
+//!
+//! There are two ways to project from this store.
+//!
+//! `eventcore::run_projection` takes a [`PostgresEventStore`] and works as on
+//! every backend, through this crate's [`EventReader`], [`CheckpointStore`] and
+//! [`ProjectorCoordinator`] implementations. On PostgreSQL that reader orders
+//! events by `event_id`, a UUIDv7 generated before the append's transaction
+//! commits. With concurrent writers, a transaction that generates its
+//! identifiers early and commits late can land behind a checkpoint that has
+//! already moved past it, and the projector never sees its events
+//! ([#67](https://github.com/jwilger/eventcore/issues/67)). The reader also drops an event whose payload does not
+//! deserialize ([#66](https://github.com/jwilger/eventcore/issues/66)).
+//!
+//! The [`projections`] module has a second runner that does not share those
+//! weaknesses. It reads from a delivery sequence assigned in commit order,
+//! applies each event and stores the projector's progress in one read-model
+//! transaction, and treats an undecodable payload as an error. Use it for a
+//! read model in PostgreSQL that must not miss or repeat an event.
+//!
+//! # Items
+//!
+//! | Item | Purpose |
+//! | --- | --- |
+//! | [`PostgresEventStore`] | Events, checkpoints, snapshots and leadership over one pool. The type to pass to `execute` and `run_projection`. |
+//! | [`PostgresConfig`], [`MaxConnections`] | Pool settings. |
+//! | [`PostgresCheckpointStore`] | Checkpoints alone. |
+//! | [`PostgresProjectorCoordinator`], [`CoordinationGuard`] | Leadership alone, and the guard that holds it. |
+//! | [`PostgresEventStoreError`], [`PostgresCheckpointError`], [`CoordinationError`] | Errors of construction, checkpoints and leadership. |
+//! | [`projections`] | The transactional projection runner, also re-exported at the crate root. |
+//!
+//! The crate has no feature flags.
+//!
+//! # Further reading
+//!
+//! - [Run on PostgreSQL](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres.md): migrations, the restricted
+//!   role, pool sizing and failure modes.
+//! - [Project transactionally in PostgreSQL](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres-transactional-projections.md).
+//! - [Choose a backend](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/choose-a-backend.md).
 
 // The migration macro expands to absolute `::sqlx::migrate` paths. Point
 // those at the same SQLx core without enabling the facade's cross-driver
@@ -72,43 +252,78 @@ pub use projections::{
     run_transactional_projection,
 };
 
-/// Errors that can occur when creating a [`PostgresEventStore`].
+/// Error returned when a [`PostgresEventStore`] cannot be created.
 #[derive(Debug, Error)]
 pub enum PostgresEventStoreError {
-    /// Failed to create the postgres connection pool.
+    /// The connection pool could not be opened.
+    ///
+    /// The server is unreachable, the URL is malformed, or authentication
+    /// failed; the source error carries SQLx's detail. Fail startup or try
+    /// again after a delay.
     #[error("failed to create postgres connection pool")]
     ConnectionFailed(#[source] sqlx::Error),
 }
 
-/// Maximum number of database connections in the pool.
+/// Upper limit on the connections a pool opens, at least 1.
 ///
-/// MaxConnections represents the connection pool size limit. It must be at least 1,
-/// enforced by using NonZeroU32 as the underlying type.
+/// Used as [`PostgresConfig::max_connections`]. Zero is unrepresentable because
+/// the value wraps a [`NonZeroU32`](std::num::NonZeroU32).
 ///
 /// # Examples
 ///
-/// ```no_run
-/// use eventcore_postgres::MaxConnections;
+/// ```
 /// use std::num::NonZeroU32;
 ///
-/// let small_pool = MaxConnections::new(NonZeroU32::new(5).expect("5 is non-zero"));
-/// let standard = MaxConnections::new(NonZeroU32::new(10).expect("10 is non-zero"));
-/// let large_pool = MaxConnections::new(NonZeroU32::new(50).expect("50 is non-zero"));
+/// use eventcore_postgres::{MaxConnections, PostgresConfig};
 ///
-/// // Zero connections not allowed by type system
-/// // let zero = NonZeroU32::new(0); // Returns None
+/// let config = PostgresConfig {
+///     max_connections: MaxConnections::new(NonZeroU32::new(25).expect("25 is not zero")),
+///     ..PostgresConfig::default()
+/// };
+///
+/// assert_eq!(config.max_connections.to_string(), "25");
 /// ```
 #[nutype(derive(Debug, Clone, Copy, PartialEq, Eq, Display, AsRef, Into))]
 pub struct MaxConnections(std::num::NonZeroU32);
 
-/// Configuration for PostgresEventStore connection pool.
+/// Connection pool settings for the constructors named `with_config`.
+///
+/// `PostgresConfig::default()` gives 10 connections, a 30 second acquire
+/// timeout and a 600 second idle timeout. For any other pool option, build an
+/// `sqlx` pool yourself and use a `from_pool` constructor, which ignores this
+/// type.
+///
+/// # Examples
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use eventcore_postgres::PostgresConfig;
+///
+/// // Fail fast under load instead of queueing for the default 30 seconds.
+/// let config = PostgresConfig {
+///     acquire_timeout: Duration::from_secs(3),
+///     ..PostgresConfig::default()
+/// };
+///
+/// assert_eq!(config.idle_timeout, Duration::from_secs(600));
+/// ```
 #[derive(Debug, Clone)]
 pub struct PostgresConfig {
-    /// Maximum number of connections in the pool (default: 10)
+    /// Most connections the pool opens at once. Default: 10. At least 1.
+    ///
+    /// A running projector keeps one connection out of the pool for its
+    /// leadership lock, so count one per projector the process runs, plus the
+    /// commands you want in flight at once.
     pub max_connections: MaxConnections,
-    /// Timeout for acquiring a connection from the pool (default: 30 seconds)
+    /// How long an operation waits for a free connection before it fails.
+    /// Default: 30 seconds. Any duration is accepted.
+    ///
+    /// When it expires, a store operation fails with
+    /// [`EventStoreError::StoreFailure`].
     pub acquire_timeout: Duration,
-    /// Idle timeout for connections in the pool (default: 10 minutes)
+    /// How long a connection may sit unused before the pool closes it.
+    /// Default: 600 seconds. Any duration is accepted.
     pub idle_timeout: Duration,
 }
 
@@ -127,27 +342,67 @@ impl Default for PostgresConfig {
     }
 }
 
-/// PostgreSQL-backed event store implementing EventCore's storage traits.
+/// Event store, event reader, checkpoint store and projector coordinator over
+/// one PostgreSQL connection pool.
 ///
-/// Provides atomic multi-stream event writes with optimistic concurrency control,
-/// advisory locks for projector coordination, and connection pooling.
-///
-/// Use [`PostgresEventStore::new`] (or [`PostgresEventStore::with_config`]) with a
-/// PostgreSQL connection URL to create an instance.
+/// Create one at startup with [`new`](Self::new),
+/// [`with_config`](Self::with_config) or [`from_pool`](Self::from_pool), apply
+/// the schema with [`try_migrate`](Self::try_migrate), and hand clones or
+/// references to whatever executes commands. A clone shares the pool. The
+/// [crate documentation](crate) has a complete example and describes the
+/// schema, the privileges the application's role needs, and how database
+/// errors map to [`EventStoreError`].
 #[derive(Debug, Clone)]
 pub struct PostgresEventStore {
     pool: Pool<Postgres>,
 }
 
 impl PostgresEventStore {
-    /// Create a new PostgresEventStore with default configuration.
+    /// Connects to the database at `connection_string` with the default
+    /// [`PostgresConfig`].
+    ///
+    /// The pool opens one connection to prove the server is reachable. The
+    /// schema is not touched; call [`try_migrate`](Self::try_migrate).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PostgresEventStoreError::ConnectionFailed`] if the pool cannot
+    /// connect.
     pub async fn new<S: Into<String>>(
         connection_string: S,
     ) -> Result<Self, PostgresEventStoreError> {
         Self::with_config(connection_string, PostgresConfig::default()).await
     }
 
-    /// Create a new PostgresEventStore with custom configuration.
+    /// Connects to the database at `connection_string` with the given pool
+    /// settings.
+    ///
+    /// The schema is not touched; call [`try_migrate`](Self::try_migrate).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PostgresEventStoreError::ConnectionFailed`] if the pool cannot
+    /// connect.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::time::Duration;
+    ///
+    /// use eventcore_postgres::{PostgresConfig, PostgresEventStore};
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let store = PostgresEventStore::with_config(
+    ///     "postgres://library:secret@localhost/library",
+    ///     PostgresConfig {
+    ///         acquire_timeout: Duration::from_secs(3),
+    ///         ..PostgresConfig::default()
+    ///     },
+    /// )
+    /// .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn with_config<S: Into<String>>(
         connection_string: S,
         config: PostgresConfig,
@@ -164,70 +419,114 @@ impl PostgresEventStore {
         Ok(Self { pool })
     }
 
-    /// Create a PostgresEventStore from an existing connection pool.
+    /// Wraps an `sqlx` pool that you built.
     ///
-    /// Use this when you need full control over pool configuration or want to
-    /// share a pool across multiple components.
+    /// Use this for pool options [`PostgresConfig`] does not cover, or to share
+    /// one pool between EventCore and your own queries. The pool is used as it
+    /// is and no connection is made here. `sqlx` is not re-exported
+    /// ([#85](https://github.com/jwilger/eventcore/issues/85)); depend on the same 0.8 line yourself.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use eventcore_postgres::PostgresEventStore;
+    /// use sqlx::postgres::PgPoolOptions;
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let pool = PgPoolOptions::new()
+    ///     .max_connections(20)
+    ///     .connect("postgres://library:secret@localhost/library")
+    ///     .await?;
+    /// let store = PostgresEventStore::from_pool(pool);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn from_pool(pool: Pool<Postgres>) -> Self {
         Self { pool }
     }
 
-    /// Verify connectivity by issuing a trivial `SELECT 1` query.
+    /// Runs `SELECT 1` through the pool to check that the server answers.
     ///
-    /// Success does not establish that migrations have been applied or that the
-    /// database permits writes. Pool and query failures retain their SQLx error types.
+    /// Suitable for a readiness probe. Success does not show that the
+    /// migrations have run or that the role may write.
     ///
     /// # Errors
     ///
-    /// Returns the SQLx error if acquiring a connection or executing the query fails.
+    /// Returns the `sqlx::Error` if no connection can be acquired or the query
+    /// fails.
     pub async fn try_ping(&self) -> Result<(), sqlx::Error> {
         let _ = query("SELECT 1").execute(&self.pool).await?;
         Ok(())
     }
 
-    /// Verify connectivity by issuing a trivial `SELECT 1` query.
-    ///
-    /// Use [`Self::try_ping`] to handle failures without panicking.
+    /// Runs `SELECT 1` through the pool and panics if it fails.
     ///
     /// # Panics
     ///
-    /// Panics if the database is unreachable or the query fails.
+    /// Panics if no connection can be acquired or the query fails. Use
+    /// [`try_ping`](Self::try_ping) to handle the error.
     #[cfg_attr(test, mutants::skip)] // infallible: panics on failure
     pub async fn ping(&self) {
         self.try_ping().await.expect("postgres ping failed");
     }
 
-    /// Apply the bundled schema migrations, preserving SQLx migration errors.
+    /// Applies the embedded schema migrations that have not been applied yet.
     ///
-    /// Already-applied migrations are validated by SQLx and are not applied again.
-    /// This creates the tables EventCore requires, including the
-    /// `eventcore_subscription_versions` table used by [`PostgresCheckpointStore`].
+    /// SQLx takes an advisory lock, compares its `_sqlx_migrations` ledger with
+    /// the seven migrations embedded in this crate, and applies the missing
+    /// ones. Calling it from every instance at startup is therefore safe when
+    /// the application connects as a role that may create tables. A new
+    /// EventCore release may add migrations, so run it after every upgrade
+    /// before the new code serves traffic. The
+    /// [crate documentation](crate#schema-and-migrations) lists what is
+    /// created.
     ///
     /// # Errors
     ///
-    /// Returns the SQLx migration error if acquiring a connection, validating the
-    /// migration history, or applying a migration fails.
+    /// Returns SQLx's `MigrateError` if a connection cannot be acquired, a
+    /// migration fails, or the ledger does not match. The ledger mismatch
+    /// occurs when `_sqlx_migrations` holds a version this crate does not
+    /// know, which happens when it is shared with your application's own SQLx
+    /// migrator ([#86](https://github.com/jwilger/eventcore/issues/86)) or the database was migrated by a newer
+    /// EventCore. A role that may not create tables fails here even when
+    /// nothing is left to apply ([#143](https://github.com/jwilger/eventcore/issues/143)), and after such a failure the pool
+    /// keeps the advisory lock, so every other migration of that database
+    /// waits until the failing pool is closed ([#142](https://github.com/jwilger/eventcore/issues/142)).
     pub async fn try_migrate(&self) -> Result<(), sqlx::migrate::MigrateError> {
         MIGRATOR.run(&self.pool).await
     }
 
-    /// Apply the bundled schema migrations via SQLx.
-    ///
-    /// This creates the tables EventCore requires, including the
-    /// `eventcore_subscription_versions` table used by [`PostgresCheckpointStore`].
-    ///
-    /// Use [`Self::try_migrate`] to handle failures without panicking.
+    /// Applies the embedded schema migrations and panics if that fails.
     ///
     /// # Panics
     ///
-    /// Panics if applying the migrations fails.
+    /// Panics on any error [`try_migrate`](Self::try_migrate) would return.
     #[cfg_attr(test, mutants::skip)] // infallible: panics on failure
     pub async fn migrate(&self) {
         self.try_migrate().await.expect("postgres migration failed");
     }
 }
 
+/// Stores each event as a row of `eventcore_events`, with its payload as
+/// `JSONB`.
+///
+/// A stream's version is the number of events in it; the first event of a
+/// stream has `stream_version` 1. Database errors are mapped as the
+/// [crate documentation](crate#how-database-errors-map) describes.
 impl EventStore for PostgresEventStore {
+    /// Returns the events of one stream, oldest first, deserialized from their
+    /// stored JSON as `E`.
+    ///
+    /// A stream that was never written yields no events. The method returns
+    /// `Ok` without touching the database; the query runs when the stream is
+    /// first polled, and rows are fetched from the server as the stream is
+    /// consumed, on one pooled connection held until the stream ends or is
+    /// dropped. Failures arrive as items, after which the stream ends: a
+    /// database error, including a missing table, as
+    /// [`EventStoreError::StoreFailure`], and a payload that does not
+    /// deserialize as `E` as [`EventStoreError::DeserializationFailed`]. An
+    /// event stored as a different type is returned as `E` whenever its JSON
+    /// happens to fit ([#62](https://github.com/jwilger/eventcore/issues/62)).
     #[instrument(name = "postgres.read_stream", skip(self))]
     async fn read_stream<E: Event>(
         &self,
@@ -288,6 +587,11 @@ impl EventStore for PostgresEventStore {
         Ok(EventStream::new(stream))
     }
 
+    /// Returns the events of one stream whose version is greater than
+    /// `exclusive_version`, oldest first.
+    ///
+    /// The database seeks to that version; earlier events are not read.
+    /// Everything else is as for [`read_stream`](EventStore::read_stream).
     #[instrument(name = "postgres.read_stream_after", skip(self))]
     async fn read_stream_after<E: Event>(
         &self,
@@ -340,6 +644,34 @@ impl EventStore for PostgresEventStore {
         Ok(EventStream::new(stream))
     }
 
+    /// Appends every event in `writes` in one transaction, or none of them.
+    ///
+    /// The transaction first takes a transaction-scoped advisory lock for every
+    /// registered stream, in stream ID order so that concurrent appends cannot
+    /// deadlock, including streams the command only read. Holding those locks,
+    /// it compares each stream's current version with the expected one, then
+    /// inserts the events; a trigger assigns consecutive versions. Each event
+    /// gets a UUIDv7 as its identifier. Appends that share no stream do not
+    /// wait for each other, unless
+    /// [`PostgresProjectionSource::migrate`](crate::projections::PostgresProjectionSource::migrate)
+    /// has been applied: from then on every append also locks one shared row
+    /// from its insert until its commit.
+    ///
+    /// When `writes` contains no events the method returns `Ok` at once without
+    /// opening a transaction, so the expected versions are not checked
+    /// ([#58](https://github.com/jwilger/eventcore/issues/58)).
+    ///
+    /// # Errors
+    ///
+    /// [`EventStoreError::VersionConflict`] names the first stream, in stream
+    /// ID order, whose version differs from the expected one; nothing has been
+    /// written, and `eventcore::execute` retries the command. A database error
+    /// with SQLSTATE `P0001` or `23505` from any other cause is reported the
+    /// same way ([#105](https://github.com/jwilger/eventcore/issues/105)).
+    ///
+    /// [`EventStoreError::StoreFailure`] reports every other database error.
+    /// A role without `UPDATE` on `eventcore_events` fails here on every append
+    /// ([#106](https://github.com/jwilger/eventcore/issues/106)).
     #[instrument(name = "postgres.append_events", skip(self, writes))]
     async fn append_events(
         &self,
@@ -422,6 +754,14 @@ impl EventStore for PostgresEventStore {
         Ok(EventStreamSlice)
     }
 
+    /// Returns the snapshot stored under `snapshot_id`, or `None` if there is
+    /// none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EventStoreError::StoreFailure`] if the query fails or a stored
+    /// column cannot be decoded as a snapshot. `execute` does not fall back to
+    /// a full replay in that case ([#71](https://github.com/jwilger/eventcore/issues/71)).
     async fn load_command_state_snapshot(
         &self,
         snapshot_id: CommandStateSnapshotId,
@@ -453,6 +793,19 @@ impl EventStore for PostgresEventStore {
         .transpose()
     }
 
+    /// Stores a snapshot under `snapshot_id` unless a newer one is already
+    /// there.
+    ///
+    /// A single upsert replaces the existing row only when the new snapshot
+    /// records every stream of the old one at the same or a later version, the
+    /// rule of [`CommandStateSnapshot::covers`]. The condition is evaluated
+    /// under the row's lock, so of two concurrent saves the staler one can
+    /// never win. When the condition fails the call returns `Ok` and leaves the
+    /// row alone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EventStoreError::StoreFailure`] if the statement fails.
     async fn save_command_state_snapshot(
         &self,
         snapshot_id: CommandStateSnapshotId,
@@ -491,9 +844,23 @@ impl EventStore for PostgresEventStore {
     }
 }
 
+/// Keeps one checkpoint per projector name in the
+/// `eventcore_subscription_versions` table, in the same database as the events.
 impl CheckpointStore for PostgresEventStore {
     type Error = PostgresCheckpointError;
 
+    /// Returns the position last saved for `name`, or `None` if the projector
+    /// has no checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PostgresCheckpointError::DatabaseError`] if the query fails,
+    /// which includes a database that was not migrated.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the stored position does not decode as a UUID
+    /// ([#124](https://github.com/jwilger/eventcore/issues/124)).
     async fn load(&self, name: &str) -> Result<Option<StreamPosition>, Self::Error> {
         let row = query("SELECT last_position FROM eventcore_subscription_versions WHERE subscription_name = $1")
             .bind(name)
@@ -510,6 +877,16 @@ impl CheckpointStore for PostgresEventStore {
         }
     }
 
+    /// Stores `position` as the checkpoint for `name`, replacing any earlier
+    /// value and recording the time of the update.
+    ///
+    /// The store does not compare positions, so saving an earlier position
+    /// moves the checkpoint backwards.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PostgresCheckpointError::DatabaseError`] if the statement
+    /// fails.
     async fn save(&self, name: &str, position: StreamPosition) -> Result<(), Self::Error> {
         let position_uuid: Uuid = position.into_inner();
         let _ = query(
@@ -583,9 +960,46 @@ async fn validate_expected_versions(
     Ok(())
 }
 
+/// Reads events across all streams in the order of their event identifiers.
+///
+/// This is the reader `eventcore::run_projection` uses. Each event's
+/// identifier is a UUIDv7 generated by the appending process before its
+/// transaction commits, and the same value is its [`StreamPosition`]. That
+/// order is close to commit order and not equal to it: with concurrent
+/// writers, an append that generated its identifiers early and commits late
+/// becomes visible behind positions a reader has already passed, and a
+/// projector whose checkpoint has moved on never receives those events
+/// ([#67](https://github.com/jwilger/eventcore/issues/67)). The [transactional runner](projections) reads a sequence
+/// assigned in commit order and does not have this gap.
 impl EventReader for PostgresEventStore {
     type Error = EventStoreError;
 
+    /// Returns up to one page of events matching `filter`, in position order,
+    /// each with its position.
+    ///
+    /// The page starts after [`EventPage::after_position`], or at the first
+    /// event when that is `None`. Events are selected in SQL by event type
+    /// name (the one set on the filter, or `E::event_type_name()` when the
+    /// filter sets none) and by stream, and the page limit counts selected
+    /// rows.
+    ///
+    /// A stream prefix is matched with SQL `LIKE`, so `_` and `%` in the prefix
+    /// are wildcards ([#104](https://github.com/jwilger/eventcore/issues/104)). A stream pattern is translated to an
+    /// anchored regular expression, in which `*` also matches `/`.
+    ///
+    /// A selected row whose payload does not deserialize as `E` is dropped
+    /// without an error ([#66](https://github.com/jwilger/eventcore/issues/66)), so a page can hold fewer events than
+    /// the limit while more remain, and an empty page does not prove that the
+    /// end was reached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EventStoreError::StoreFailure`] if the query fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `event_id` or `event_data` column of a returned row does
+    /// not decode as a UUID or as JSON ([#124](https://github.com/jwilger/eventcore/issues/124)).
     async fn read_events<E: Event>(
         &self,
         filter: EventFilter,
@@ -797,45 +1211,77 @@ fn try_parse_conflict_message(message: &str) -> Option<EventStoreError> {
     })
 }
 
-/// Error type for PostgresCheckpointStore operations.
+/// Error returned by the PostgreSQL [`CheckpointStore`] implementations and by
+/// the constructors of [`PostgresCheckpointStore`].
 #[derive(Debug, Error)]
 pub enum PostgresCheckpointError {
-    /// Failed to create connection pool.
+    /// [`PostgresCheckpointStore::new`] or
+    /// [`with_config`](PostgresCheckpointStore::with_config) could not open its
+    /// connection pool.
+    ///
+    /// Check the connection string and that the server is reachable.
     #[error("failed to create postgres connection pool")]
     ConnectionFailed(#[source] sqlx::Error),
 
-    /// Database operation failed.
+    /// A checkpoint query failed, or a constructor of
+    /// [`PostgresCheckpointStore`] failed to apply the migrations.
+    ///
+    /// The source error says which. A missing
+    /// `eventcore_subscription_versions` table means the migrations have not
+    /// run.
     #[error("database operation failed: {0}")]
     DatabaseError(#[source] sqlx::Error),
 }
 
-/// Postgres-backed checkpoint store for tracking projection progress.
+/// Checkpoint storage in PostgreSQL, separate from the event store.
 ///
-/// `PostgresCheckpointStore` stores checkpoint positions in a PostgreSQL table,
-/// providing durability across process restarts. It implements the `CheckpointStore`
-/// trait from eventcore-types.
+/// [`PostgresEventStore`] already implements [`CheckpointStore`] over the same
+/// table; use this type for code that takes a checkpoint store of its own.
+/// Checkpoints are rows of `eventcore_subscription_versions`: the projector's
+/// name, the last position as a UUID, and the time of the last update. The
+/// position is a cursor in the order described on
+/// [`PostgresEventStore`'s `EventReader` implementation](PostgresEventStore#impl-EventReader-for-PostgresEventStore),
+/// not a commit order. A clone shares the pool.
 ///
-/// # Schema
-///
-/// The store uses the `eventcore_subscription_versions` table with:
-/// - `subscription_name`: Unique identifier for each projector/subscription
-/// - `last_position`: UUIDv7-shaped opaque cursor in this adapter's legacy
-///   delivery sequence; it is not a universal cross-stream commit order
-/// - `updated_at`: Timestamp of the last checkpoint update
+/// Prefer [`from_pool`](Self::from_pool): `new` and `with_config` apply every
+/// event-store migration as a side effect ([#90](https://github.com/jwilger/eventcore/issues/90)).
 #[derive(Debug, Clone)]
 pub struct PostgresCheckpointStore {
     pool: Pool<Postgres>,
 }
 
 impl PostgresCheckpointStore {
-    /// Create a new PostgresCheckpointStore with default configuration.
+    /// Connects with the default [`PostgresConfig`] and applies the event
+    /// store's migrations.
+    ///
+    /// See [`with_config`](Self::with_config) for what the migration step
+    /// implies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PostgresCheckpointError::ConnectionFailed`] if the pool cannot
+    /// connect and [`PostgresCheckpointError::DatabaseError`] if the migrations
+    /// fail.
     pub async fn new<S: Into<String>>(
         connection_string: S,
     ) -> Result<Self, PostgresCheckpointError> {
         Self::with_config(connection_string, PostgresConfig::default()).await
     }
 
-    /// Create a new PostgresCheckpointStore with custom configuration.
+    /// Connects with the given pool settings and applies the event store's
+    /// migrations.
+    ///
+    /// The migrations are all seven of [`PostgresEventStore::try_migrate`], not
+    /// only the checkpoint table ([#90](https://github.com/jwilger/eventcore/issues/90)). The role must therefore be
+    /// allowed to create tables, and the database's `_sqlx_migrations` ledger
+    /// must belong to EventCore alone. Use [`from_pool`](Self::from_pool) to
+    /// skip this step.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PostgresCheckpointError::ConnectionFailed`] if the pool cannot
+    /// connect and [`PostgresCheckpointError::DatabaseError`], wrapping
+    /// `sqlx::Error::Migrate`, if the migrations fail.
     pub async fn with_config<S: Into<String>>(
         connection_string: S,
         config: PostgresConfig,
@@ -858,18 +1304,31 @@ impl PostgresCheckpointStore {
         Ok(Self { pool })
     }
 
-    /// Create a PostgresCheckpointStore from an existing connection pool.
+    /// Wraps an `sqlx` pool that you built, without connecting or migrating.
     ///
-    /// Use this when you need full control over pool configuration or want to
-    /// share a pool across multiple components.
+    /// The `eventcore_subscription_versions` table must already exist; it is
+    /// created by [`PostgresEventStore::try_migrate`].
     pub fn from_pool(pool: Pool<Postgres>) -> Self {
         Self { pool }
     }
 }
 
+/// Keeps one checkpoint per projector name in the
+/// `eventcore_subscription_versions` table.
 impl CheckpointStore for PostgresCheckpointStore {
     type Error = PostgresCheckpointError;
 
+    /// Returns the position last saved for `name`, or `None` if the projector
+    /// has no checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PostgresCheckpointError::DatabaseError`] if the query fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the stored position does not decode as a UUID
+    /// ([#124](https://github.com/jwilger/eventcore/issues/124)).
     async fn load(&self, name: &str) -> Result<Option<StreamPosition>, Self::Error> {
         let row = query("SELECT last_position FROM eventcore_subscription_versions WHERE subscription_name = $1")
             .bind(name)
@@ -886,6 +1345,13 @@ impl CheckpointStore for PostgresCheckpointStore {
         }
     }
 
+    /// Stores `position` as the checkpoint for `name`, replacing any earlier
+    /// value without comparing the two.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PostgresCheckpointError::DatabaseError`] if the statement
+    /// fails.
     async fn save(&self, name: &str, position: StreamPosition) -> Result<(), Self::Error> {
         let position_uuid: Uuid = position.into_inner();
         let _ = query(
@@ -907,49 +1373,57 @@ impl CheckpointStore for PostgresCheckpointStore {
 // PostgresProjectorCoordinator - Distributed projector coordination via Postgres
 // ============================================================================
 
-/// Error type for projector coordination operations.
+/// Error returned by the PostgreSQL [`ProjectorCoordinator`] implementations
+/// and by the constructors of [`PostgresProjectorCoordinator`].
+///
+/// `eventcore::run_projection` reports both variants as
+/// `ProjectionError::LeadershipError`, so through it a busy lock and a failed
+/// lock request cannot be told apart ([#94](https://github.com/jwilger/eventcore/issues/94)).
 #[derive(Debug, Error)]
 pub enum CoordinationError {
-    /// Leadership could not be acquired (another instance holds the lock).
+    /// Another database session holds the advisory lock for
+    /// `subscription_name`, so that projector is already running somewhere.
+    ///
+    /// This is the normal result on a standby instance. Try again later; the
+    /// lock frees when the leader's guard is dropped or its session ends.
     #[error(
         "leadership not acquired for subscription '{subscription_name}': another instance holds the lock"
     )]
-    LeadershipNotAcquired { subscription_name: String },
+    LeadershipNotAcquired {
+        /// Projector name whose lock is held by another session.
+        subscription_name: String,
+    },
 
-    /// Database operation failed.
+    /// The lock could not be requested.
+    ///
+    /// [`PostgresProjectorCoordinator::new`] or `with_config` could not open
+    /// its pool, no connection became free within the pool's acquire timeout,
+    /// or the lock query failed. Read the source error; an exhausted pool
+    /// means it is too small for the projectors the process runs.
     #[error("database operation failed: {0}")]
     DatabaseError(#[source] sqlx::Error),
 }
 
-/// Guard type that releases leadership when dropped.
+/// Proof of leadership for one projector name, returned by the PostgreSQL
+/// [`ProjectorCoordinator::try_acquire`] implementations.
 ///
-/// Holds the advisory lock key and the actual database connection that acquired
-/// the lock. This is critical because PostgreSQL advisory locks are session-scoped:
-/// the unlock must happen on the same connection that acquired the lock.
+/// The guard owns the pooled connection on which the session-scoped advisory
+/// lock was taken, because PostgreSQL releases such a lock only on the session
+/// that took it or when that session ends. The connection stays out of the
+/// pool for as long as the guard lives.
 ///
-/// # Lock Release Behavior
+/// Dropping the guard unlocks on that connection and returns it to the pool.
+/// How promptly depends on the Tokio runtime:
 ///
-/// The guard attempts to explicitly release the advisory lock when dropped:
+/// - On a multi-threaded runtime the unlock completes before `drop` returns.
+/// - On a current-thread runtime the unlock is only spawned as a task, so an
+///   immediate `try_acquire` for the same name can still find the lock held,
+///   and a task that never runs leaves it held until the connection closes.
+/// - Outside any Tokio runtime, `drop` panics.
 ///
-/// - **Multi-threaded runtime**: Uses `block_in_place` to synchronously release
-///   the lock before the guard is fully dropped.
-///
-/// - **Single-threaded runtime**: Spawns a task to release the lock asynchronously.
-///   This task may not execute before process shutdown, in which case the lock is
-///   released when the PostgreSQL session ends (connection closes).
-///
-/// # PostgreSQL Session-Scoped Locks
-///
-/// PostgreSQL advisory locks acquired with `pg_try_advisory_lock` are session-scoped
-/// and automatically released when the database connection closes. This provides a
-/// safety net: even if explicit unlock fails or is skipped, the lock will be released
-/// when:
-/// - The connection is returned to the pool and recycled
-/// - The connection pool is shut down
-/// - The database connection times out
-///
-/// For production deployments, configure appropriate connection pool idle timeouts
-/// to ensure timely lock release on ungraceful shutdown.
+/// The last two are tracked as [#91](https://github.com/jwilger/eventcore/issues/91). If the process dies, PostgreSQL
+/// releases the lock when it ends the dead session, which after a network
+/// partition depends on the server's TCP keepalive settings.
 pub struct CoordinationGuard {
     lock_key: i64,
     /// The actual connection that holds the advisory lock.
@@ -1019,23 +1493,45 @@ impl Drop for CoordinationGuard {
     }
 }
 
-/// Postgres-backed projector coordinator for distributed leadership.
+/// Projector leadership through PostgreSQL advisory locks, separate from the
+/// event store.
 ///
-/// `PostgresProjectorCoordinator` uses PostgreSQL advisory locks to ensure
-/// only one projector instance processes events for a given subscription
-/// at a time, preventing duplicate processing in distributed deployments.
+/// [`PostgresEventStore`] already implements [`ProjectorCoordinator`] the same
+/// way; use this type for code that takes a coordinator of its own, or to give
+/// leadership locks a pool apart from command traffic. It needs no tables. A
+/// clone shares the pool.
+///
+/// Leadership is exclusive across every process connected to the same database.
+/// The lock key is a 64-bit FNV-1a hash of the projector name, in the
+/// single-`bigint` advisory lock key space; an application that takes advisory
+/// locks of its own in the same database should use the two-integer form, which
+/// cannot collide with it.
 #[derive(Debug, Clone)]
 pub struct PostgresProjectorCoordinator {
     pool: Pool<Postgres>,
 }
 
 impl PostgresProjectorCoordinator {
-    /// Create a new PostgresProjectorCoordinator with default configuration.
+    /// Connects to the database at `connection_string` with the default
+    /// [`PostgresConfig`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoordinationError::DatabaseError`] if the pool cannot connect.
     pub async fn new<S: Into<String>>(connection_string: S) -> Result<Self, CoordinationError> {
         Self::with_config(connection_string, PostgresConfig::default()).await
     }
 
-    /// Create a new PostgresProjectorCoordinator with custom configuration.
+    /// Connects to the database at `connection_string` with the given pool
+    /// settings.
+    ///
+    /// Each held leadership keeps one connection out of the pool, so
+    /// `max_connections` bounds how many projectors this coordinator can lead
+    /// at once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoordinationError::DatabaseError`] if the pool cannot connect.
     pub async fn with_config<S: Into<String>>(
         connection_string: S,
         config: PostgresConfig,
@@ -1053,7 +1549,11 @@ impl PostgresProjectorCoordinator {
         Ok(Self { pool })
     }
 
-    /// Create a PostgresProjectorCoordinator from an existing connection pool.
+    /// Wraps an `sqlx` pool that you built, without connecting.
+    ///
+    /// The pool must reach PostgreSQL directly or through a pooler in session
+    /// mode; a transaction-mode pooler does not keep the session that holds the
+    /// lock.
     pub fn from_pool(pool: Pool<Postgres>) -> Self {
         Self { pool }
     }
@@ -1113,19 +1613,50 @@ async fn try_acquire_advisory_lock(
     }
 }
 
+/// Grants leadership for a projector name to one database session at a time.
 impl ProjectorCoordinator for PostgresProjectorCoordinator {
     type Error = CoordinationError;
     type Guard = CoordinationGuard;
 
+    /// Takes leadership for `subscription_name` if no session holds it.
+    ///
+    /// The call takes a connection from the pool, waiting up to the pool's
+    /// acquire timeout for one, and runs `pg_try_advisory_lock` on it, which
+    /// never waits for the lock itself. On success the connection stays with
+    /// the returned [`CoordinationGuard`].
+    ///
+    /// # Errors
+    ///
+    /// [`CoordinationError::LeadershipNotAcquired`] if another session, in this
+    /// process or any other, holds the lock, and
+    /// [`CoordinationError::DatabaseError`] if no connection could be acquired
+    /// or the query failed.
     async fn try_acquire(&self, subscription_name: &str) -> Result<Self::Guard, Self::Error> {
         try_acquire_advisory_lock(&self.pool, subscription_name).await
     }
 }
 
+/// Grants leadership for a projector name to one database session at a time,
+/// using connections from the store's pool.
+///
+/// The lock is the same one [`PostgresProjectorCoordinator`] takes, so the two
+/// types exclude each other for the same name. A running projector keeps one
+/// of the store's connections for as long as it leads.
 impl ProjectorCoordinator for PostgresEventStore {
     type Error = CoordinationError;
     type Guard = CoordinationGuard;
 
+    /// Takes leadership for `subscription_name` if no session holds it.
+    ///
+    /// Behaves as
+    /// [`PostgresProjectorCoordinator`'s implementation](PostgresProjectorCoordinator#impl-ProjectorCoordinator-for-PostgresProjectorCoordinator)
+    /// does, on a connection from this store's pool.
+    ///
+    /// # Errors
+    ///
+    /// [`CoordinationError::LeadershipNotAcquired`] if another session holds
+    /// the lock, and [`CoordinationError::DatabaseError`] if no connection
+    /// could be acquired or the query failed.
     async fn try_acquire(&self, subscription_name: &str) -> Result<Self::Guard, Self::Error> {
         try_acquire_advisory_lock(&self.pool, subscription_name).await
     }

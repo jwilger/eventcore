@@ -10,8 +10,18 @@ use crate::domain::{TransferEvent, TransferMoney, new_stream_id, test_amount};
 use crate::metrics::{MetricsReport, RetryCounter};
 use crate::runner::{OperationResult, run_stress_with_correctness};
 
-/// Run the transfers scenario: concurrent multi-stream atomic transfers
-/// between a pool of accounts.
+/// Runs the transfers scenario: each task moves one cent between two
+/// different accounts picked at random from a pool of `num_accounts`, writing
+/// to both streams in one command.
+///
+/// Each command may retry up to 20 times. Afterwards every account's stream
+/// is read back, and the scenario passes if credits and debits sum to zero,
+/// which fails if one half of a transfer was stored without the other.
+///
+/// `num_accounts` must be at least 2, and nothing checks it. With 1 the tasks
+/// loop forever looking for a second account, and with 0 they panic and the
+/// scenario reports a pass over zero operations
+/// ([#126](https://github.com/jwilger/eventcore/issues/126)).
 pub async fn run(config: &StressConfig, num_accounts: u32) -> MetricsReport {
     match config.backend {
         BackendChoice::Memory => {

@@ -1,68 +1,80 @@
-//! Test utility for collecting events during projection for assertions.
-//!
-//! `EventCollector` implements the `Projector` trait and accumulates events
-//! in an `Arc<Mutex<Vec<E>>>` for shared access during testing. This allows
-//! test code to verify that commands produced expected events by running
-//! a projection and inspecting the collected results.
-//!
-//! # Example
-//!
-//! ```ignore
-//! use eventcore::{execute, run_projection, ProjectionConfig, RetryPolicy};
-//! use std::sync::{Arc, Mutex};
-//!
-//! // `store` and `backend` are your `EventStore` (e.g. `InMemoryEventStore`);
-//! // `command` implements `CommandLogic`; `MyEvent` is the event type.
-//! execute(&store, command, RetryPolicy::new()).await?;
-//!
-//! let storage = Arc::new(Mutex::new(Vec::new()));
-//! let collector = EventCollector::<MyEvent>::new(storage.clone());
-//! run_projection(collector, &backend, ProjectionConfig::default()).await?;
-//!
-//! // Events accessible through the original storage handle
-//! assert_eq!(storage.lock().unwrap().len(), expected_count);
-//! ```
+//! A projector that records every event it is given, for assertions in tests.
 
 use eventcore_types::{Projector, StreamPosition};
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
-/// A projector that collects events for testing assertions.
+/// A [`Projector`] that appends each event it receives to a shared `Vec`.
 ///
-/// `EventCollector` stores events in shared, thread-safe storage (`Arc<Mutex<Vec<E>>>`)
-/// so that events can be inspected after projection completes. This is the primary
-/// mechanism for black-box integration testing in EventCore.
+/// Run a collector with `run_projection` to see the events of type `E` from
+/// all streams of a store in the order the store delivers them. The caller
+/// keeps a clone of the `Arc` it passes to [`EventCollector::new`] and reads
+/// the events from it after the run, because `run_projection` takes the
+/// collector by value.
 ///
-/// # Type Parameters
+/// The collector never fails: its error type is [`Infallible`] and it needs no
+/// context.
 ///
-/// - `E`: The event type to collect. Must be `Clone` so that `events()` can return
-///   owned copies without consuming the collector.
+/// Its projector name is always `event-collector`. A store keeps one checkpoint
+/// and grants one leadership lock per projector name, so every collector run
+/// against the same store shares both: a second collector receives only the
+/// events recorded after the first one ran, and two collectors cannot run on
+/// one store at the same time
+/// ([#65](https://github.com/jwilger/eventcore/issues/65)). A batch-mode run
+/// also delivers at most 1,000 events
+/// ([#56](https://github.com/jwilger/eventcore/issues/56)). For more than one
+/// read of a store in a test, write a projector with a name of its own.
 ///
-/// # Thread Safety
+/// # Examples
 ///
-/// The internal storage uses `Arc<Mutex<_>>` to allow the collector to be shared
-/// across threads (e.g., between the projection runner and test assertions).
+/// ```
+/// use std::sync::{Arc, Mutex};
+///
+/// use eventcore::{ProjectionConfig, StreamId, run_projection};
+/// use eventcore_memory::InMemoryEventStore;
+/// use eventcore_testing::{ContractTestEvent, EventCollector};
+/// use eventcore_types::{EventStore, StreamVersion, StreamWrites};
+///
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let store = InMemoryEventStore::new();
+/// let copy = StreamId::try_new("copy-7")?;
+/// let writes = StreamWrites::new()
+///     .register_stream(copy.clone(), StreamVersion::new(0))?
+///     .append(ContractTestEvent::new(copy))?;
+/// store.append_events(writes).await?;
+///
+/// let collected = Arc::new(Mutex::new(Vec::<ContractTestEvent>::new()));
+/// run_projection(
+///     EventCollector::new(collected.clone()),
+///     &store,
+///     ProjectionConfig::default(),
+/// )
+/// .await?;
+///
+/// assert_eq!(collected.lock().expect("no panic while collecting").len(), 1);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug)]
 pub struct EventCollector<E> {
     events: Arc<Mutex<Vec<E>>>,
 }
 
 impl<E> EventCollector<E> {
-    /// Creates a new `EventCollector` with the provided shared storage.
+    /// Creates a collector that pushes events onto `storage`.
     ///
-    /// # Arguments
-    ///
-    /// * `storage` - An `Arc<Mutex<Vec<E>>>` that will hold collected events.
-    ///   The same storage can be cloned before passing to enable access to
-    ///   collected events after the collector is moved.
+    /// Events already in `storage` are kept, and new ones are added after them.
     pub fn new(storage: Arc<Mutex<Vec<E>>>) -> Self {
         Self { events: storage }
     }
 
-    /// Returns a clone of all collected events.
+    /// Returns a copy of the events collected so far, in the order received.
     ///
-    /// This method clones the internal vector, allowing inspection without
-    /// consuming the collector. The `Clone` bound on `E` enables this behavior.
+    /// # Panics
+    ///
+    /// Panics if the storage mutex is poisoned, which happens when another
+    /// thread panicked while holding it.
     pub fn events(&self) -> Vec<E>
     where
         E: Clone,

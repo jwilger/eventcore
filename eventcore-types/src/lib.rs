@@ -1,25 +1,135 @@
-//! Shared vocabulary types and traits for the EventCore event sourcing library.
+//! The shared vocabulary of EventCore: the types and traits that commands,
+//! projectors and storage backends have in common.
 //!
-//! This crate provides the foundational types that are shared between the main
-//! `eventcore` crate and adapter implementations like `eventcore-postgres`.
-//! By extracting these types into a separate crate, we enable feature flag-based
-//! adapter re-exports without circular dependencies.
+//! EventCore is a library for event sourcing in which one command can read
+//! and write several streams atomically. Its pieces live in separate crates,
+//! and this one holds what they all need to agree on. It contains no executor
+//! and no storage.
 //!
-//! # Overview
+//! Application authors normally depend on the `eventcore` crate, which
+//! re-exports the items used to write commands and projectors and adds
+//! `execute`, `run_projection`, `#[derive(Command)]` and `require!`. Depend on
+//! `eventcore-types` directly in two cases:
 //!
-//! This crate contains:
-//! - **Command traits**: `CommandLogic`, `CommandStreams`, `StreamResolver`, `Event`, `NewEvents`
-//! - **Command types**: `StreamDeclarations`, `StreamDeclarationsError`
-//! - **Store trait**: `EventStore`, with `EventStoreError` and `Operation`
-//! - **Command-state snapshots**: `CommandStateSnapshotId`,
-//!   `CommandStateSnapshot`, and `CommandStateReplayCheckpoint`
-//! - **Stream types**: `StreamId`, `StreamVersion`, `StreamWrites`, `StreamWriteEntry`,
-//!   `StreamPattern`, `StreamPrefix`
-//! - **Event streaming**: `EventStream`, `EventStreamSlice`, `collect_events`
-//! - **Projection traits**: `Projector`, `EventReader`, `CheckpointStore`, `ProjectorCoordinator`
-//! - **Projection types**: `EventFilter`, `EventPage`, `StreamPosition`, `FailureContext`,
-//!   `FailureStrategy`, `MaxRetries`, `BatchSize`, `DelayMilliseconds`, `BackoffMultiplier`
-//! - **Errors**: `CommandError`, `BusinessRuleMessage`
+//! - You are writing a backend. The traits a backend implements
+//!   ([`EventStore`], [`EventReader`], [`CheckpointStore`],
+//!   [`ProjectorCoordinator`]) are documented here as its specification, and a
+//!   backend needs nothing from `eventcore`.
+//! - You need an item the facade does not re-export
+//!   ([#64](https://github.com/jwilger/eventcore/issues/64)), such as
+//!   [`EventStoreError`] to match on the cause of a store failure, or
+//!   [`MaxRetryAttempts`] to configure a projection.
+//!
+//! The crate has no Cargo features.
+//!
+//! # Example
+//!
+//! An event type, a command over it, and by hand the steps that `execute`
+//! performs with them: fold the history into state, decide, and build the
+//! write a store would receive.
+//!
+//! ```
+//! use eventcore_types::{
+//!     CommandError, CommandLogic, CommandStreams, Event, NewEvents, StreamDeclarations,
+//!     StreamId, StreamVersion, StreamWrites,
+//! };
+//! use serde::{Deserialize, Serialize};
+//!
+//! #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+//! enum LibraryEvent {
+//!     MemberJoined { member: StreamId, name: String },
+//! }
+//!
+//! impl Event for LibraryEvent {
+//!     fn stream_id(&self) -> &StreamId {
+//!         match self {
+//!             LibraryEvent::MemberJoined { member, .. } => member,
+//!         }
+//!     }
+//!
+//!     fn event_type_name() -> &'static str {
+//!         "LibraryEvent"
+//!     }
+//! }
+//!
+//! struct JoinLibrary {
+//!     member: StreamId,
+//!     name: String,
+//! }
+//!
+//! impl CommandStreams for JoinLibrary {
+//!     fn stream_declarations(&self) -> StreamDeclarations {
+//!         StreamDeclarations::single(self.member.clone())
+//!     }
+//! }
+//!
+//! impl CommandLogic for JoinLibrary {
+//!     type Event = LibraryEvent;
+//!     /// Whether the member has already joined.
+//!     type State = bool;
+//!
+//!     fn apply(&self, joined: Self::State, event: &Self::Event) -> Self::State {
+//!         joined || matches!(event, LibraryEvent::MemberJoined { .. })
+//!     }
+//!
+//!     fn handle(&self, joined: Self::State) -> Result<NewEvents<Self::Event>, CommandError> {
+//!         if joined {
+//!             return Err("already a member".into());
+//!         }
+//!         Ok(vec![LibraryEvent::MemberJoined {
+//!             member: self.member.clone(),
+//!             name: self.name.clone(),
+//!         }]
+//!         .into())
+//!     }
+//! }
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let member = StreamId::try_new("member-1001")?;
+//! let command = JoinLibrary { member: member.clone(), name: "Ada".to_string() };
+//!
+//! // The member's stream is empty, so the state is the default and the
+//! // expected version is 0.
+//! let events: Vec<LibraryEvent> = command.handle(false)?.into();
+//! let writes = events.iter().cloned().try_fold(
+//!     StreamWrites::new().register_stream(member.clone(), StreamVersion::new(0))?,
+//!     StreamWrites::append,
+//! )?;
+//! assert_eq!(writes.into_entries().len(), 1);
+//!
+//! // Once that event is in the stream, the same command is refused.
+//! let joined = events.iter().fold(false, |state, event| command.apply(state, event));
+//! let refused = command.handle(joined);
+//! assert!(matches!(refused, Err(CommandError::BusinessRuleViolation(_))));
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # What is in the crate
+//!
+//! | Area | Items |
+//! | --- | --- |
+//! | Writing commands | [`Event`], [`CommandLogic`], [`CommandStreams`], [`StreamDeclarations`], [`StreamResolver`], [`NewEvents`] |
+//! | Command errors | [`CommandError`], [`BusinessRuleMessage`], [`StreamDeclarationsError`] |
+//! | Streams | [`StreamId`], [`StreamVersion`], [`StreamPrefix`], [`StreamPattern`] |
+//! | Event store contract | [`EventStore`], [`StreamWrites`], [`StreamWriteEntry`], [`EventStream`], [`collect_events`], [`EventStreamSlice`], [`EventStoreError`], [`Operation`] |
+//! | Command-state snapshots | [`CommandStateSnapshotId`], [`CommandStateSnapshot`], [`CommandStateReplayCheckpoint`] |
+//! | Writing projectors | [`Projector`], [`FailureContext`], [`FailureStrategy`], [`StreamPosition`], [`RetryCount`] |
+//! | Projection backend contract | [`EventReader`], [`EventFilter`], [`EventPage`], [`BatchSize`], [`CheckpointStore`], [`ProjectorCoordinator`] |
+//! | Configuration values | [`MaxRetries`], [`MaxRetryAttempts`], [`MaxConsecutiveFailures`], [`BackoffMultiplier`], [`DelayMilliseconds`], [`AttemptNumber`] |
+//! | Transactional projections | [`ProjectionSource`], [`ProjectionSelection`], [`ProjectionStreamFilter`], [`PersistedEventEnvelope`], [`DeliveryPosition`], [`DeliveryUpperBound`], [`DeliverySourceId`], [`ProjectorName`], [`ProjectionSelectionId`], [`EventTypeName`], [`PersistedEventId`], [`DeliveryIdentityError`], [`ProjectionSelectionError`] |
+//!
+//! # Where to read more
+//!
+//! The [EventCore guide](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/SUMMARY.md)
+//! teaches the library from first principles. For the items in this crate,
+//! the most relevant chapters are
+//! [Streams and consistency boundaries](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/streams.md),
+//! [How a command executes](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/command-execution.md),
+//! [Projections](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/projections.md),
+//! [Errors](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/errors.md)
+//! and, for backend authors,
+//! [Write an event store backend](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/custom-backend.md).
 
 mod command;
 mod errors;

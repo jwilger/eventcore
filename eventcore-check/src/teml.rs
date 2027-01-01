@@ -1,5 +1,238 @@
-//! Read-only TEML beta-001 scenario evidence. Run the official validator too:
-//! this checker is deliberately not a second implementation of TEML compliance.
+//! Checks of a written event model in the TEML format, alone and against
+//! bound code.
+//!
+//! TEML is a YAML format for event models, published at
+//! [teml.org](https://teml.org/). A model's slices carry Given/When/Then
+//! scenarios, and a [`Workflow`] is one such document, loaded and held
+//! unchanged. It supports three separate checks, each giving a different kind
+//! of evidence:
+//!
+//! | Check | Method | Needs | Asks whether |
+//! | --- | --- | --- | --- |
+//! | Design check | [`Workflow::check`], [`Workflow::check_exact_givens`], [`Workflow::design_report`] | The document | The examples hang together: each Given event is produced by some example, and each asserted value has a visible source. |
+//! | Contract comparison | [`Workflow::compare`] | The document and an [`Application`](crate::Application) | The document's commands, events, refusals and triggers match what the bound code declares. |
+//! | Scenario run | [`Workflow::run`], or [`Workflow::scenarios`] with your own adapter | The document and bound code | The real command or projector, given this history, produces this result. |
+//!
+//! None of the three runs another. A test that wants all three collects all
+//! three results.
+//!
+//! This module, like the rest of the crate, is experimental and needs the
+//! `experimental-teml` feature.
+//!
+//! # What is read
+//!
+//! The reader accepts TEML version beta-001: the document must declare
+//! `apiVersion: teml.org/v-beta-001`. It reads `systems`, `screens`,
+//! `automations`, `views`, `types`, `slices` and `include`, and ignores the
+//! rest of the root file, including `metadata` and keys that start with `x-`.
+//! It is not a TEML validator, so run the official one as well.
+//!
+//! A slice with a `view` key is a view slice. Any other slice must list
+//! `events`, and is an automation slice if its one trigger is an automation
+//! and a change slice otherwise. Each event name may be produced by one slice
+//! only. The kind fixes the shape of a scenario:
+//!
+//! | Kind | `when` | `then` |
+//! | --- | --- | --- |
+//! | Change | Required: one instance of the slice's command | The events committed, in order, or a single `- error: Name` for a refusal. `[]` means the command succeeded and committed nothing. |
+//! | View | Not allowed | Exactly one instance of the view |
+//! | Automation | Not allowed | The commands the automation selects, in order. `[]` means no work. |
+//!
+//! # Limits
+//!
+//! A document that breaks one of these limits is rejected by
+//! [`Workflow::load`] and [`Workflow::parse`].
+//!
+//! | Limit | Value |
+//! | --- | --- |
+//! | Size of one file | 1 MiB |
+//! | Total size of root and included files | 4 MiB |
+//! | Number of files, including the root | 64 |
+//! | YAML nesting depth | 32 |
+//! | YAML nodes per file | 50,000 |
+//! | YAML documents per file | 1 |
+//! | Length of a name (slice, event, property, scenario) | 256 bytes, no control characters |
+//!
+//! YAML anchors, aliases, merge keys, custom tags and duplicate keys are
+//! rejected.
+//!
+//! The design check reports at most 500 findings, followed by one finding that
+//! says the limit was exceeded, and lists at most 500 sources. When its
+//! comparison budget runs out it adds a finding that says the analysis is
+//! incomplete. Either finding means the check did not finish.
+//!
+//! # Example
+//!
+//! The model below describes one slice of a lending library, bound to a
+//! command as the [crate documentation](crate) shows. The test checks the
+//! design, compares the model with the code, and runs both scenarios.
+//!
+//! ```
+//! use eventcore_check::teml::Workflow;
+//! # use eventcore_types::{
+//! #     CommandError, CommandLogic, CommandStreams, Event, NewEvents, StreamDeclarations, StreamId,
+//! # };
+//! # use schemars::JsonSchema;
+//! # use serde::{Deserialize, Serialize};
+//! #
+//! # #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+//! # enum LibraryEvent {
+//! #     CopyAcquired {
+//! #         #[schemars(with = "String")]
+//! #         copy: StreamId,
+//! #         title: String,
+//! #     },
+//! # }
+//! #
+//! # impl Event for LibraryEvent {
+//! #     fn stream_id(&self) -> &StreamId {
+//! #         match self {
+//! #             LibraryEvent::CopyAcquired { copy, .. } => copy,
+//! #         }
+//! #     }
+//! #
+//! #     fn event_type_name() -> &'static str {
+//! #         "LibraryEvent"
+//! #     }
+//! # }
+//! #
+//! # #[derive(Deserialize, JsonSchema)]
+//! # struct AcquireCopy {
+//! #     #[schemars(with = "String")]
+//! #     copy: StreamId,
+//! #     title: String,
+//! # }
+//! #
+//! # impl CommandStreams for AcquireCopy {
+//! #     fn stream_declarations(&self) -> StreamDeclarations {
+//! #         StreamDeclarations::single(self.copy.clone())
+//! #     }
+//! # }
+//! #
+//! # #[derive(Debug, thiserror::Error, Serialize, JsonSchema)]
+//! # enum AcquireCopyError {
+//! #     #[error("this copy is already in the library")]
+//! #     CopyAlreadyAcquired,
+//! # }
+//! #
+//! # impl CommandLogic for AcquireCopy {
+//! #     type Event = LibraryEvent;
+//! #     type State = bool;
+//! #
+//! #     fn apply(&self, _already_acquired: bool, _event: &LibraryEvent) -> bool {
+//! #         true
+//! #     }
+//! #
+//! #     fn handle(&self, already_acquired: bool) -> Result<NewEvents<LibraryEvent>, CommandError> {
+//! #         if already_acquired {
+//! #             return Err(CommandError::business_rule_violated(
+//! #                 AcquireCopyError::CopyAlreadyAcquired,
+//! #             ));
+//! #         }
+//! #         Ok(vec![LibraryEvent::CopyAcquired {
+//! #             copy: self.copy.clone(),
+//! #             title: self.title.clone(),
+//! #         }]
+//! #         .into())
+//! #     }
+//! # }
+//! #
+//! # fn library() -> Result<eventcore_check::Application, String> {
+//! #     let mut app = eventcore_check::Application::default();
+//! #     app.register(
+//! #         "AcquireCopy",
+//! #         eventcore_check::Binding::command::<AcquireCopy, AcquireCopyError>(
+//! #             "AcquireCopy",
+//! #             eventcore_check::Scope {
+//! #                 history: ["CopyAcquired".into()].into(),
+//! #                 outputs: ["CopyAcquired".into()].into(),
+//! #                 sources: ["system:CirculationDesk".into()].into(),
+//! #                 no_op: false,
+//! #             },
+//! #         )?,
+//! #     )?;
+//! #     Ok(app)
+//! # }
+//!
+//! const MODEL: &str = "\
+//! apiVersion: teml.org/v-beta-001
+//! systems:
+//!   - CirculationDesk
+//! slices:
+//!   - AcquireCopy:
+//!       trigger: {system: CirculationDesk}
+//!       command: {AcquireCopy: {copy: s, title: s}}
+//!       events:
+//!         - CopyAcquired: {copy: s, title: s}
+//!       specs:
+//!         - name: a new copy goes on the shelf
+//!           given: []
+//!           when: {AcquireCopy: {copy: copy-7, title: Dune}}
+//!           then:
+//!             - CopyAcquired: {copy: copy-7, title: Dune}
+//!         - name: a copy cannot be acquired twice
+//!           given:
+//!             - CopyAcquired: {copy: copy-7, title: Dune}
+//!           when: {AcquireCopy: {copy: copy-7, title: Dune}}
+//!           then:
+//!             - error: CopyAlreadyAcquired
+//! ";
+//!
+//! // The revision the model's owners reviewed, as the command-line program
+//! // printed it. Keep it where a change to the code cannot also change it.
+//! const REVIEWED: &str = "9738fcfd6cacdaa0efe011703dec9a3e9e709c8faaeda48a0dd05c5046ed6ab5";
+//!
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), String> {
+//! let app = library()?;
+//! let workflow = Workflow::parse(MODEL)?;
+//!
+//! // Every asserted value has a source in the When, so there is nothing to ask.
+//! assert_eq!(workflow.check(), []);
+//! // The command, its event and its refusal match the document.
+//! assert_eq!(workflow.compare(&app), []);
+//! // Both scenarios pass against the real command.
+//! let report = workflow.run(&app, REVIEWED).await?;
+//! assert_eq!(report.findings, []);
+//! assert_eq!((report.passed, report.total), (2, 2));
+//! assert!(report.coverage.iter().all(|row| row.passed));
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # What the checks establish
+//!
+//! The design check reasons about names, types and example values in the
+//! document. Clean findings mean the examples are shaped consistently. They do
+//! not show that a value comes from where the check found a match, that the
+//! events of a Given can occur together or in that order, or that the rules
+//! are the right rules.
+//!
+//! The contract comparison shows that the bound types and scopes agree with
+//! the document. It trusts the scope you wrote and the schemas your derives
+//! generated, and it sees only the bindings you registered.
+//!
+//! A scenario run shows that for those inputs the real code produced those
+//! results, once, on a fresh in-memory store, with one attempt. An automation
+//! scenario checks which commands were selected and does not run their
+//! handlers. A view scenario replays a projector in memory and does not
+//! exercise the read model's storage.
+//!
+//! # Tracked limits
+//!
+//! A finding cannot be marked as reviewed, so a model with a value the command
+//! computes reports it on every run
+//! ([#110](https://github.com/jwilger/eventcore/issues/110)): assert that the
+//! list of findings stays the same instead of asserting that it is empty. A
+//! command with properties that is triggered by a screen always raises a
+//! design finding ([#98](https://github.com/jwilger/eventcore/issues/98)), and
+//! so does every event that an automation slice lists
+//! ([#134](https://github.com/jwilger/eventcore/issues/134)). The
+//! comparison asks for a scenario of every variant of a bound refusal type
+//! ([#111](https://github.com/jwilger/eventcore/issues/111)).
+//!
+//! [Checking scenarios with eventcore-check](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/experimental/eventcore-check.md)
+//! walks through a larger model and explains how to read the findings.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -16,8 +249,14 @@ pub use design::DesignReport;
 type Names = BTreeSet<String>;
 const PRIMITIVES: &[&str] = &["s", "bool", "int", "date", "dt", "g"];
 
-/// One case from a pinned slice. Supply only [`Self::input`] to the application;
-/// compare its actual logical result afterwards with [`Self::check_outcome`].
+/// One Given/When/Then scenario of a slice, for running through code you
+/// supply.
+///
+/// [`Workflow::scenarios`] returns these for a command that cannot be bound
+/// directly. Pass [`input`](Scenario::input) to your own adapter, which runs
+/// the command and reports an [`Outcome`], and compare that with
+/// [`check_outcome`](Scenario::check_outcome). The expected result is not
+/// exposed, so an adapter cannot build its answer from it.
 pub struct Scenario {
     at: String,
     example: Example,
@@ -25,12 +264,17 @@ pub struct Scenario {
 }
 
 impl Scenario {
-    /// Diagnostic location, including the zero-based scenario index and label.
+    /// Returns where the scenario is in the document, for labelling a
+    /// failure: the file, the slice, the zero-based index among the slice's
+    /// scenarios, and the scenario's name.
     pub fn location(&self) -> &str {
         &self.at
     }
 
-    /// The original Given and optional When, without filling in missing properties.
+    /// Returns the scenario's Given and When exactly as written.
+    ///
+    /// Properties the document omits are absent here too. Nothing is filled
+    /// in from the declared types.
     pub fn input(&self) -> &Example {
         &self.example
     }
@@ -58,7 +302,13 @@ struct Slice {
     scenarios: Vec<Scenario>,
 }
 
-/// Immutable model tied to the exact bytes of the root and all its parts.
+/// A TEML document loaded for checking, fixed to the exact bytes it was read
+/// from.
+///
+/// Create one with [`Workflow::load`] from a file or [`Workflow::parse`] from
+/// a string. A workflow is immutable, and its [`revision`](Workflow::revision)
+/// identifies its content. The [module documentation](self) describes the
+/// checks it supports and the limits on what it reads.
 #[derive(Debug)]
 pub struct Workflow {
     revision: String,
@@ -290,19 +540,54 @@ fn parse_slice(name: &str, at: &str, body: &Value) -> Result<Slice, String> {
 }
 
 impl Workflow {
-    /// Parse a self-contained document without accessing the filesystem.
+    /// Parses a model from one self-contained string, without touching the
+    /// filesystem.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if the text is not valid YAML within the
+    /// [limits](self#limits), has a non-empty `include` list, does not declare
+    /// `apiVersion: teml.org/v-beta-001`, has no slices, or contains a slice,
+    /// scenario, type or name the reader rejects. Structural problems that
+    /// leave the document readable are reported by [`Workflow::check`]
+    /// instead.
     pub fn parse(yaml: &str) -> Result<Self, String> {
         Self::build(Source::parse(yaml)?)
     }
-    /// Read from a stable checkout. Includes are direct relative children of
-    /// the model directory tree; no remote, nested or symlinked includes.
+    /// Reads a model from a root file and the files its `include` list names.
+    ///
+    /// An include path is relative to the root file's directory, uses `/`,
+    /// and stays beneath that directory: `..`, `:` and `\` are rejected, as
+    /// are symbolic links at any level and a file named twice. An included
+    /// file cannot include further files and cannot contain `metadata` or
+    /// `apiVersion`.
+    ///
+    /// The files are read once, one after another. Load from a directory that
+    /// nothing else is changing at the time.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for every reason [`Workflow::parse`] does, and if a
+    /// file cannot be opened, is not a regular UTF-8 file, exceeds a size
+    /// limit, or breaks one of the include rules above.
     pub fn load(path: &Path) -> Result<Self, String> {
         Self::build(Source::load(path)?)
     }
-    /// Content fingerprint, **not** evidence of stakeholder approval.
+    /// Returns the fingerprint of the document's content: a SHA-256 digest in
+    /// lowercase hexadecimal.
+    ///
+    /// The digest covers the exact bytes of the root file and of every
+    /// included file together with its include path, so any change, a comment
+    /// included, gives a different revision. Moving the root file does not.
+    ///
+    /// The revision identifies content. It does not record that anyone
+    /// reviewed it. [`Workflow::run`] and [`Workflow::scenarios`] compare it
+    /// with a value the caller supplies, which is only a safeguard if that
+    /// value comes from the review and not from this method.
     pub fn revision(&self) -> &str {
         &self.revision
     }
+    /// Returns the number of scenarios in all slices.
     pub fn scenario_count(&self) -> usize {
         self.slices.values().map(|s| s.scenarios.len()).sum()
     }
@@ -314,9 +599,20 @@ impl Workflow {
         Ok(())
     }
 
-    /// Select one nonempty slice in document order for a custom test adapter.
-    /// The caller supplies an independently pinned revision. This does not inspect
-    /// bindings, run any code, grant coverage or attest that the revision was approved.
+    /// Returns the scenarios of one slice, in document order, to run through
+    /// an adapter of your own.
+    ///
+    /// Use this for a command that cannot be bound with
+    /// [`Binding`](crate::Binding). No binding is consulted and no code runs.
+    /// The scenarios contribute nothing to a [`Report`], and no contract is
+    /// compared.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if `approved_revision` differs from
+    /// [`Workflow::revision`], if no slice has that name, or if the slice has
+    /// no scenarios. A misspelled slice name therefore cannot produce an
+    /// empty loop that passes.
     pub fn scenarios(&self, slice: &str, approved_revision: &str) -> Result<&[Scenario], String> {
         self.require_revision(approved_revision)?;
         let cases = &self.slices.get(slice).ok_or("unknown slice")?.scenarios;

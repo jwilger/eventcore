@@ -9,7 +9,12 @@ use crate::domain::{Deposit, new_stream_id, test_amount};
 use crate::metrics::{MetricsReport, RetryCounter};
 use crate::runner::{OperationResult, run_stress_with_correctness};
 
-/// Run the contention scenario: N tasks all deposit to a single shared stream.
+/// Runs the contention scenario: every task deposits one cent to the same
+/// stream.
+///
+/// Each command may retry up to 20 times. Afterwards the stream is read back,
+/// and the scenario passes if it holds exactly one event per command that
+/// reported success, which fails on a lost or duplicated write.
 pub async fn run(config: &StressConfig) -> MetricsReport {
     match config.backend {
         BackendChoice::Memory => {

@@ -1,3 +1,5 @@
+//! The task runner that every timed scenario is built on.
+
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Instant;
@@ -7,19 +9,26 @@ use tokio::sync::mpsc;
 use crate::config::StressConfig;
 use crate::metrics::{MetricsReport, TaskMetrics, merge_task_metrics};
 
-/// Result of a single stress test operation.
+/// The outcome of one operation in a scenario: whether the command succeeded
+/// and how many retries to count for it.
 pub struct OperationResult {
     pub success: bool,
     pub retries: u64,
 }
 
-/// Run a stress test scenario with the given configuration.
+/// Runs `operation` repeatedly on `config.concurrency` Tokio tasks and
+/// returns the merged measurements.
 ///
-/// Spawns `concurrency` tokio tasks, each running the `operation` closure in a
-/// loop until the termination condition (duration or iteration count) is met.
+/// Each task calls `operation` with its zero-based task index in a loop and
+/// records the latency of every call. With a duration, a task stops starting
+/// new operations once the duration has passed, so the run lasts slightly
+/// longer than asked. With iterations, the total is divided among the tasks,
+/// the first tasks taking the remainder.
 ///
-/// The `operation` closure receives the task index (0-based) and returns an
-/// `OperationResult`.
+/// # Panics
+///
+/// Panics if `config.concurrency` is zero. The command line accepts that
+/// value ([#126](https://github.com/jwilger/eventcore/issues/126)).
 pub async fn run_stress<F, Fut>(
     config: &StressConfig,
     scenario_name: &str,
@@ -106,8 +115,10 @@ where
     }
 }
 
-/// Like `run_stress`, but allows a post-run correctness check that can set
-/// the correctness_passed field on the report.
+/// Runs a scenario as [`run_stress`] does, then evaluates `correctness_check`
+/// and records its verdict in the report.
+///
+/// The check receives the number of operations that reported success.
 pub async fn run_stress_with_correctness<F, Fut, C, CFut>(
     config: &StressConfig,
     scenario_name: &str,
@@ -126,8 +137,7 @@ where
     report
 }
 
-/// Helper to run a stress test with duration-based termination using a
-/// pre-constructed `Instant` deadline. Returns the elapsed Duration.
+/// Returns whether `deadline` has been reached.
 pub fn is_past_deadline(deadline: Instant) -> bool {
     Instant::now() >= deadline
 }

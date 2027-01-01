@@ -1,7 +1,5 @@
-//! Shared validation predicates for domain types.
-//!
-//! This module contains validation functions used by nutype-based domain types
-//! across the eventcore crate.
+//! Validation predicates shared by the `nutype`-based string types in this
+//! crate.
 
 /// Validation predicate: reject glob metacharacters.
 ///

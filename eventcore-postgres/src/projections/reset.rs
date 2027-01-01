@@ -7,7 +7,72 @@ use super::{
     runner::run_transactional_projection_with_leader,
 };
 
-/// Reinitializes a projection and deletes matching progress under named leadership.
+/// Empties a read model and deletes its projector's progress in one
+/// transaction, so that the next run starts from the first event.
+///
+/// The function takes the projector's leadership lock, which fails at once if
+/// a runner is active, and then, in a single transaction on the leader
+/// connection: checks that any stored progress was recorded under `source_id`
+/// and `selection_id`, calls [`reset.reset`](PostgresProjectionReset::reset),
+/// deletes the progress row, and commits. Leadership is released before the
+/// function returns. When no progress row exists the identifier check is
+/// skipped and the reset still runs.
+///
+/// Pass the identifiers the progress was recorded under, not the ones you
+/// intend to use next. That makes this function the way to move a projector to
+/// a new selection or source: reset under the old identifiers, then run with
+/// the new ones. Between the two calls nothing holds leadership, so make sure
+/// no instance with the old configuration can start in that gap.
+///
+/// To reset and replay under one leadership grant, use
+/// [`reset_and_replay_transactional_projection`].
+///
+/// # Errors
+///
+/// Returns a [`ProjectionResetError`]: `Busy` while another runner or reset
+/// holds the name, a mismatch variant when an identifier differs from the
+/// stored one, `Callback` when `reset` fails, and `LeadershipLost`, `Progress`
+/// or `CommitIndeterminate` for database failures. Only the last and a
+/// `LeadershipLost` raised while releasing the lock can leave the reset
+/// committed.
+///
+/// # Examples
+///
+/// ```no_run
+/// use eventcore_postgres::projections::{
+///     DeliverySourceId, Postgres, PostgresProjectionReset, PostgresProjectionStore,
+///     ProjectionSelectionId, ProjectorName, Transaction, reset_transactional_projection,
+/// };
+///
+/// struct EmptyCatalog;
+///
+/// impl PostgresProjectionReset for EmptyCatalog {
+///     type Error = sqlx::Error;
+///
+///     async fn reset<'a, 'c>(
+///         &'a mut self,
+///         tx: &'a mut Transaction<'c, Postgres>,
+///     ) -> Result<(), Self::Error>
+///     where
+///         'c: 'a,
+///     {
+///         sqlx::query("DELETE FROM catalog").execute(&mut **tx).await?;
+///         Ok(())
+///     }
+/// }
+///
+/// # async fn example(destination: PostgresProjectionStore) -> Result<(), Box<dyn std::error::Error>> {
+/// reset_transactional_projection(
+///     &mut EmptyCatalog,
+///     &ProjectorName::try_new("catalog-v1")?,
+///     &DeliverySourceId::try_new("library-events")?,
+///     &ProjectionSelectionId::try_new("copy-streams-v1")?,
+///     &destination,
+/// )
+/// .await?;
+/// # Ok(())
+/// # }
+/// ```
 #[expect(
     clippy::manual_async_fn,
     reason = "public future must be Send for backend-neutral fixture traits"
@@ -37,7 +102,65 @@ where
     }
 }
 
-/// Reinitializes a projection and replays it while retaining named leadership.
+/// Empties a read model and rebuilds it from the first event without giving up
+/// leadership in between.
+///
+/// The reset phase is that of [`reset_transactional_projection`], with the
+/// projector's name, the source's identifier and the selection identifier from
+/// `config`. The replay phase is a
+/// [`run_transactional_projection`](crate::projections::run_transactional_projection) that
+/// reuses the same leadership lock, so no other runner can project into the
+/// half-empty tables. `config` decides how the replay ends: in batch mode the
+/// call returns when it has caught up, and in continuous mode it keeps running
+/// as the live projector until cancelled.
+///
+/// Stop the live projector first; while it holds the name the call fails with
+/// `Reset(Busy)`. Readers see the read model fill up during the replay, and
+/// after-commit actions run again for every replayed event.
+///
+/// The identifiers in `config` and `source` must match the stored progress, so
+/// this function cannot move a projector to a new selection; use
+/// [`reset_transactional_projection`] for that.
+///
+/// # Errors
+///
+/// Returns [`ProjectionResetAndReplayError::Reset`] if the reset phase fails,
+/// in which case the replay did not start, and
+/// [`ProjectionResetAndReplayError::Replay`] if the reset was committed and the
+/// replay then failed.
+///
+/// # Examples
+///
+/// ```no_run
+/// use eventcore_postgres::projections::{
+///     PostgresProjectionConfig, PostgresProjectionReset, PostgresProjectionSource,
+///     PostgresProjectionStore, PostgresProjector, ProjectionSelection,
+///     reset_and_replay_transactional_projection,
+/// };
+///
+/// # async fn example<P, R>(
+/// #     projector: P,
+/// #     mut empty_catalog: R,
+/// #     source: PostgresProjectionSource,
+/// #     destination: PostgresProjectionStore,
+/// #     selection: ProjectionSelection,
+/// # ) -> Result<(), Box<dyn std::error::Error>>
+/// # where
+/// #     P: PostgresProjector,
+/// #     R: PostgresProjectionReset,
+/// # {
+/// let outcome = reset_and_replay_transactional_projection(
+///     projector,
+///     &mut empty_catalog,
+///     &source,
+///     &destination,
+///     PostgresProjectionConfig::new(selection),
+/// )
+/// .await?;
+/// println!("rebuilt: {outcome:?}");
+/// # Ok(())
+/// # }
+/// ```
 #[expect(
     clippy::manual_async_fn,
     reason = "public future must be Send for backend-neutral fixture traits and spawned recovery"

@@ -23,38 +23,138 @@ enum DrainCycleOutcome {
     Stopped(DeliveryPosition),
 }
 
-/// Observable result of a transactional projection run.
+/// How a transactional projection run ended when it did not fail.
+///
+/// In every variant `processed` counts events whose effect was committed
+/// during this run and `skipped` counts events passed over because
+/// [`on_error`](crate::projections::PostgresProjector::on_error) answered
+/// [`Skip`](crate::projections::ProjectionFailureDecision::Skip). The enum is
+/// `#[non_exhaustive]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProjectionRunOutcome {
-    /// Batch mode reached its captured source frontier.
+    /// A batch run applied every selected event up to the high-water mark it
+    /// captured when it started.
+    ///
+    /// Events committed after that mark are left for the next run.
     CaughtUp {
-        /// Number of committed event effects.
+        /// Events whose effect was committed.
         processed: u64,
-        /// Number of explicitly skipped events.
+        /// Events skipped by an `on_error` decision.
         skipped: u64,
-        /// Captured high-water mark, absent when the source was empty.
+        /// The captured high-water mark of the whole source, or `None` when
+        /// the source held no events.
+        ///
+        /// It can be greater than the projector's stored progress, which
+        /// moves only when a selected event is committed or skipped.
         through: Option<DeliveryPosition>,
     },
-    /// The runner ended without committing the pending position.
+    /// `on_error` answered [`Stop`](crate::projections::ProjectionFailureDecision::Stop), in
+    /// either mode.
+    ///
+    /// Progress stays before the event at `position`, and the next run begins
+    /// with it.
     Stopped {
-        /// Position left pending.
+        /// The event whose failure stopped the run; it remains unapplied.
         position: DeliveryPosition,
-        /// Number of committed event effects before stopping.
+        /// Events whose effect was committed before the stop.
         processed: u64,
-        /// Number of explicitly skipped events before stopping.
+        /// Events skipped before the stop.
         skipped: u64,
     },
-    /// Continuous execution observed cancellation.
+    /// A continuous run saw its cancellation token cancelled while it was
+    /// waiting between catch-up cycles.
     Cancelled {
-        /// Number of committed event effects before cancellation.
+        /// Events whose effect was committed before cancellation.
         processed: u64,
-        /// Number of explicitly skipped events before cancellation.
+        /// Events skipped before cancellation.
         skipped: u64,
     },
 }
 
-/// Starts a PostgreSQL transactional projection.
+/// Runs a projector so that each event's read-model change and the projector's
+/// progress commit in one transaction.
+///
+/// The run proceeds as follows.
+///
+/// 1. It takes the leadership lock for the projector's name on one connection
+///    from `store`'s pool and keeps that connection for the whole run. Every
+///    read-model transaction runs on it, so losing the connection loses the
+///    lock and the ability to write together.
+/// 2. It loads the stored progress and checks that it was recorded under the
+///    same source and selection identifiers as this run.
+/// 3. It captures the source's high-water mark and reads the selected events
+///    after the stored progress up to that mark, a page at a time.
+/// 4. For each event it begins a transaction, locks the progress row, decodes
+///    the event, calls [`apply`](crate::projections::PostgresProjector::apply), writes the
+///    event's position as the new progress, commits, and then executes the
+///    returned [`AfterCommit`] action. A failed `apply` is rolled back and
+///    handled as [`on_error`](crate::projections::PostgresProjector::on_error) decides.
+/// 5. In batch mode, the default, it releases the lock and returns
+///    [`ProjectionRunOutcome::CaughtUp`]. Unlike `eventcore::run_projection`,
+///    a batch run drains the whole backlog. In continuous mode it waits for
+///    the poll interval, captures a new mark and repeats from step 3 until the
+///    token is cancelled.
+///
+/// `source` and `store` may use the same database and even the same pool. The
+/// run pins one `store` connection for its whole life and borrows a `source`
+/// connection for each page, so a shared pool needs at least two connections
+/// for each running projector. Progress is committed once per event, never per
+/// page.
+///
+/// In continuous mode the cancellation token is checked only during the wait
+/// of step 5, so a run with a backlog finishes it before it returns
+/// ([#87](https://github.com/jwilger/eventcore/issues/87)). Dropping or aborting the future is safe at any point: the
+/// transaction in flight rolls back and the next run resumes from the last
+/// committed position.
+///
+/// Do not run one projector name under both this function and
+/// `eventcore::run_projection`. They take different locks and keep progress in
+/// different tables, so they neither exclude each other nor share a position.
+///
+/// # Errors
+///
+/// Returns a [`TransactionalProjectionError`]; each variant documents its cause
+/// and what state it leaves. The ones a supervisor sees most are
+/// `LeadershipBusy` on a standby instance, `Application` and `RetryExhausted`
+/// for a failing `apply`, and `Decode` for a payload the projector cannot read.
+///
+/// # Examples
+///
+/// The [module documentation](crate::projections) shows a batch run from start to finish. A
+/// continuous run differs only in its configuration and in how it ends:
+///
+/// ```no_run
+/// use eventcore_postgres::projections::{
+///     PostgresProjectionConfig, PostgresProjectionSource, PostgresProjectionStore,
+///     PostgresProjector, ProjectionRunOutcome, ProjectionSelection,
+///     run_transactional_projection,
+/// };
+/// use tokio_util::sync::CancellationToken;
+///
+/// # async fn example<P>(
+/// #     projector: P,
+/// #     source: PostgresProjectionSource,
+/// #     destination: PostgresProjectionStore,
+/// #     selection: ProjectionSelection,
+/// # ) -> Result<(), Box<dyn std::error::Error>>
+/// # where
+/// #     P: PostgresProjector + 'static,
+/// # {
+/// let shutdown = CancellationToken::new();
+/// let config = PostgresProjectionConfig::new(selection).continuous(shutdown.clone());
+///
+/// let runner = tokio::spawn(async move {
+///     run_transactional_projection(projector, &source, &destination, config).await
+/// });
+///
+/// // Later, at shutdown:
+/// shutdown.cancel();
+/// let outcome = runner.await??;
+/// assert!(matches!(outcome, ProjectionRunOutcome::Cancelled { .. }));
+/// # Ok(())
+/// # }
+/// ```
 #[expect(
     clippy::manual_async_fn,
     reason = "public future must be Send for backend-neutral fixture traits"

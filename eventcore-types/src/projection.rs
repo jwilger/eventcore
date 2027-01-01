@@ -1,127 +1,210 @@
-//! Projection types and traits for building read models from event streams.
-//!
-//! This module provides the core abstractions for event projection:
-//! - `Projector`: Trait for transforming events into read model updates
-//! - `EventReader`: Trait for reading events across streams for projections
-//! - `StreamPosition`: Cursor in an event-reader delivery sequence
+//! The projection side of the vocabulary: the [`Projector`] an application
+//! writes, the three traits a backend implements so that a runner can feed it
+//! ([`EventReader`], [`CheckpointStore`], [`ProjectorCoordinator`]), and the
+//! small value types their signatures and configuration use.
 
 use crate::store::{StreamPattern, StreamPrefix};
 use nutype::nutype;
 use std::future::Future;
 use uuid::Uuid;
 
-/// Context provided to error handler when event processing fails.
+/// What a projector is told about a failed [`Projector::apply`] call.
 ///
-/// This struct bundles together all the information needed to make
-/// informed decisions about how to handle a projection failure.
-///
-/// # Type Parameters
-///
-/// - `E`: The error type returned by the projector's `apply()` method
-///
-/// # Fields
-///
-/// - `error`: Reference to the error that occurred
-/// - `position`: Projection cursor where the failure occurred
-/// - `retry_count`: Number of times this event has been retried (0 on first failure)
+/// The runner builds one and passes it to [`Projector::on_error`], which
+/// answers with a [`FailureStrategy`]. The error `run_projection` returns
+/// for [`FailureStrategy::Fatal`] and for exhausted retries omits the
+/// projector's error and the position
+/// ([#59](https://github.com/jwilger/eventcore/issues/59)), so log them in
+/// `on_error`.
 #[derive(Debug)]
 pub struct FailureContext<'a, E> {
-    /// Reference to the error that occurred during event processing.
+    /// The error `apply` returned.
     pub error: &'a E,
-    /// Projection cursor of the event that failed to process.
+    /// The position of the event that `apply` failed on.
     pub position: StreamPosition,
-    /// Number of retry attempts so far (0 on initial failure).
+    /// How many times this event has already been retried: 0 on its first
+    /// failure, 1 after the first retry failed, and so on.
     pub retry_count: RetryCount,
 }
 
-/// Strategy for handling event processing failures.
+/// A projector's answer to a failed [`Projector::apply`] call: stop, skip the
+/// event, or try it again.
 ///
-/// When a projector's `apply()` method returns an error, the `on_error()`
-/// callback determines how the projection runner should respond. This enum
-/// represents the available failure strategies.
+/// [`Projector::on_error`] returns one of these each time `apply` fails. The
+/// descriptions below are what `run_projection` in the `eventcore` crate does
+/// with each answer. The guide section
+/// [When `apply` fails](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/projections.md#when-apply-fails)
+/// discusses how to choose.
 ///
-/// # Variants
+/// # Examples
 ///
-/// - `Fatal`: Stop processing immediately and return the error
-/// - `Skip`: Log the error and continue processing the next event
-/// - `Retry`: Attempt to reprocess the event according to retry configuration
+/// A projector that retries a busy database twice and skips events it can
+/// never apply:
 ///
-/// # Example
+/// ```
+/// use eventcore_types::{FailureContext, FailureStrategy, RetryCount, StreamPosition};
 ///
-/// ```ignore
-/// fn on_error(
-///     &mut self,
-///     ctx: FailureContext<Self::Error>,
-/// ) -> FailureStrategy {
+/// #[derive(Debug)]
+/// enum CatalogError {
+///     DatabaseBusy,
+///     UnknownCopy,
+///     SchemaMismatch,
+/// }
+///
+/// fn on_error(ctx: FailureContext<'_, CatalogError>) -> FailureStrategy {
 ///     match ctx.error {
-///         MyError::Transient(_) if ctx.retry_count < RetryCount::new(3) => FailureStrategy::Retry,
-///         MyError::PoisonEvent(_) => FailureStrategy::Skip,
-///         _ => FailureStrategy::Fatal,
+///         CatalogError::DatabaseBusy if ctx.retry_count < RetryCount::new(2) => {
+///             FailureStrategy::Retry
+///         }
+///         CatalogError::UnknownCopy => FailureStrategy::Skip,
+///         CatalogError::DatabaseBusy | CatalogError::SchemaMismatch => FailureStrategy::Fatal,
 ///     }
 /// }
+///
+/// let position = StreamPosition::new(uuid::Uuid::now_v7());
+/// let context = |error, retries| FailureContext {
+///     error,
+///     position,
+///     retry_count: RetryCount::new(retries),
+/// };
+///
+/// assert_eq!(on_error(context(&CatalogError::DatabaseBusy, 0)), FailureStrategy::Retry);
+/// assert_eq!(on_error(context(&CatalogError::DatabaseBusy, 2)), FailureStrategy::Fatal);
+/// assert_eq!(on_error(context(&CatalogError::UnknownCopy, 0)), FailureStrategy::Skip);
+/// assert_eq!(on_error(context(&CatalogError::SchemaMismatch, 0)), FailureStrategy::Fatal);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureStrategy {
-    /// Stop processing immediately and return the error to the caller.
+    /// End the run with an error.
     ///
-    /// Use this when:
-    /// - The error is unrecoverable (e.g., database schema mismatch)
-    /// - The projector requires manual intervention
-    /// - Continuing would corrupt the read model
+    /// The checkpoint stays before the failed event, so the next run meets
+    /// the same event first. Choose this when continuing would leave the read
+    /// model wrong: it is then stale and visibly stuck, which someone can
+    /// notice and fix. The error the runner returns does not include the
+    /// projector's error value
+    /// ([#59](https://github.com/jwilger/eventcore/issues/59)), so log it in
+    /// `on_error`.
     Fatal,
 
-    /// Skip this event and continue processing the next one.
+    /// Give up on this event and continue with the next.
     ///
-    /// Use this when:
-    /// - The event is malformed or invalid (poison event)
-    /// - Processing this event is not critical
-    /// - Continuing without this event is acceptable
+    /// The runner logs a warning and saves the failed event's position as
+    /// the checkpoint, so the event is never applied. Choose this only when
+    /// the read model is still correct without the event.
     Skip,
 
-    /// Retry processing this event according to retry configuration.
+    /// Wait, then call `apply` again with the same event.
     ///
-    /// Use this when:
-    /// - The error is likely transient (e.g., network timeout)
-    /// - Retrying might succeed
-    /// - The event is important and should not be skipped
+    /// The runner waits according to its retry settings and consults
+    /// `on_error` again after every failure, with
+    /// [`FailureContext::retry_count`] one higher, so the projector can change
+    /// its answer. Once the configured maximum number of retries has been
+    /// made, another `Retry` ends the run with an error. No later event is
+    /// processed while one is being retried, which suits faults that pass on
+    /// their own and only postpones the decision for an event that can never
+    /// be applied.
     Retry,
 }
 
-/// Opaque cursor representing a location in an [`EventReader`] delivery sequence.
+/// The place of an event in the order an [`EventReader`] delivers events
+/// across all streams.
 ///
-/// Projectors store this value to resume reading from the same event-reader
-/// sequence. Its ordering is defined by the specific store or replica that
-/// produced it; it is not a distributed causality or universal commit-order
-/// guarantee across streams or replicas.
+/// A position wraps a UUID and compares as one. A projector receives the
+/// position of each event with the event, and a checkpoint is the position of
+/// the last event a projector finished with. Treat the value as opaque: it is
+/// meaningful only to the store that issued it, and it says nothing about
+/// when the event happened or about order across different stores.
+///
+/// Backend authors create positions with `StreamPosition::new` and read the
+/// UUID back with `into_inner`. The in-memory, SQLite and PostgreSQL backends
+/// use the UUIDv7 they generate for each event at append time, and the
+/// filesystem backend assigns positions as a clone reads transaction files
+/// in. [`EventReader`] states what the order must guarantee.
+///
+/// A [`StreamVersion`](crate::StreamVersion), by contrast, places an event
+/// within its own stream.
+///
+/// # Examples
+///
+/// ```
+/// use eventcore_types::StreamPosition;
+/// use uuid::Uuid;
+///
+/// let earlier = StreamPosition::new(Uuid::from_u128(1));
+/// let later = StreamPosition::new(Uuid::from_u128(2));
+/// assert!(earlier < later);
+/// assert_eq!(later.into_inner(), Uuid::from_u128(2));
+/// ```
 #[nutype(derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Display, Into))]
 pub struct StreamPosition(Uuid);
 
-/// Trait for transforming events into read model updates.
+/// Turns events into updates of a read model, one event at a time.
 ///
-/// Projectors consume events from the event store and update read models.
-/// They implement the "Q" (Query) side of CQRS by building denormalized
-/// views optimized for reading.
+/// An application implements `Projector` and hands the value to a runner,
+/// normally `run_projection` in the `eventcore` crate. The runner takes the
+/// leadership lock for the projector's [`name`](Self::name), loads the
+/// checkpoint stored under that name, reads the events of type
+/// [`Event`](Self::Event) after the checkpoint from every stream, and calls
+/// [`apply`](Self::apply) for each in position order, saving the checkpoint
+/// after every event.
 ///
-/// # Type Parameters
+/// Delivery is at least once. The checkpoint is saved separately from
+/// whatever `apply` does, so an event can be applied again after a crash, and
+/// `apply` should leave the read model unchanged when it sees an event a
+/// second time.
 ///
-/// - `Event`: The domain event type this projector handles
-/// - `Error`: The error type returned when projection fails
-/// - `Context`: Shared context for database connections, caches, etc.
+/// `run_projection` requires more than the trait does: `Event` must implement
+/// [`Event`](crate::Event) and `Clone`, `Context` must implement `Default`,
+/// and `Error` must implement `Debug`. The runner takes the projector by
+/// value, which is why the trait requires `Send + 'static` and why a read
+/// model that the rest of the application queries is usually held behind a
+/// shared handle, as below.
 ///
-/// # Required Methods
+/// The guide chapter
+/// [Projections](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/projections.md)
+/// describes a run step by step, including the known defects that can leave a
+/// read model incomplete.
 ///
-/// - `apply`: Process a single event and update the read model
-/// - `name`: Return a unique identifier for this projector
+/// # Examples
 ///
-/// # Example
+/// ```
+/// use std::collections::HashMap;
+/// use std::convert::Infallible;
+/// use std::sync::{Arc, Mutex};
 ///
-/// ```ignore
-/// struct AccountBalanceProjector {
-///     balances: HashMap<AccountId, Money>,
+/// use eventcore_types::{Event, Projector, StreamId, StreamPosition};
+/// # use serde::{Deserialize, Serialize};
+///
+/// # #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// # enum LibraryEvent {
+/// #     CopyAcquired { copy: StreamId, title: String },
+/// #     CopyLent { copy: StreamId, member: StreamId },
+/// #     CopyReturned { copy: StreamId },
+/// # }
+/// #
+/// # impl Event for LibraryEvent {
+/// #     fn stream_id(&self) -> &StreamId {
+/// #         match self {
+/// #             LibraryEvent::CopyAcquired { copy, .. }
+/// #             | LibraryEvent::CopyLent { copy, .. }
+/// #             | LibraryEvent::CopyReturned { copy } => copy,
+/// #         }
+/// #     }
+/// #
+/// #     fn event_type_name() -> &'static str {
+/// #         "LibraryEvent"
+/// #     }
+/// # }
+/// #
+/// /// Which copies are on the shelf, by stream.
+/// type Shelf = Arc<Mutex<HashMap<StreamId, bool>>>;
+///
+/// struct ShelfProjector {
+///     shelf: Shelf,
 /// }
 ///
-/// impl Projector for AccountBalanceProjector {
-///     type Event = AccountEvent;
+/// impl Projector for ShelfProjector {
+///     type Event = LibraryEvent;
 ///     type Error = Infallible;
 ///     type Context = ();
 ///
@@ -131,48 +214,81 @@ pub struct StreamPosition(Uuid);
 ///         _position: StreamPosition,
 ///         _ctx: &mut Self::Context,
 ///     ) -> Result<(), Self::Error> {
+///         let mut shelf = self.shelf.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+///         // Setting a value, unlike counting, gives the same result when an
+///         // event is applied twice.
 ///         match event {
-///             AccountEvent::Deposited { account_id, amount } => {
-///                 *self.balances.entry(account_id).or_default() += amount;
+///             LibraryEvent::CopyAcquired { copy, .. } | LibraryEvent::CopyReturned { copy } => {
+///                 shelf.insert(copy, true);
 ///             }
-///             AccountEvent::Withdrawn { account_id, amount } => {
-///                 *self.balances.entry(account_id).or_default() -= amount;
+///             LibraryEvent::CopyLent { copy, .. } => {
+///                 shelf.insert(copy, false);
 ///             }
 ///         }
 ///         Ok(())
 ///     }
 ///
 ///     fn name(&self) -> &str {
-///         "account-balance"
+///         "shelf"
 ///     }
 /// }
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let shelf = Shelf::default();
+/// let mut projector = ShelfProjector { shelf: Arc::clone(&shelf) };
+/// let copy = StreamId::try_new("copy-0042")?;
+///
+/// // A runner makes these calls, with positions issued by the store.
+/// let position = StreamPosition::new(uuid::Uuid::now_v7());
+/// let acquired = LibraryEvent::CopyAcquired { copy: copy.clone(), title: "Middlemarch".into() };
+/// let lent = LibraryEvent::CopyLent {
+///     copy: copy.clone(),
+///     member: StreamId::try_new("member-1001")?,
+/// };
+/// projector.apply(acquired, position, &mut ())?;
+/// projector.apply(lent, position, &mut ())?;
+///
+/// assert_eq!(shelf.lock().unwrap().get(&copy), Some(&false));
+/// # Ok(())
+/// # }
 /// ```
 pub trait Projector: Send + 'static {
-    /// The domain event type this projector handles.
+    /// The event type this projector consumes.
+    ///
+    /// The runner selects events by this type's
+    /// [`event_type_name`](crate::Event::event_type_name), from every stream,
+    /// and delivers every variant. A projector ignores the ones it has no use
+    /// for.
     type Event;
 
-    /// The error type returned when projection fails.
+    /// The error [`apply`](Self::apply) returns. Use
+    /// [`Infallible`](std::convert::Infallible) when it cannot fail.
     type Error;
 
-    /// Shared context for database connections, caches, etc.
+    /// Scratch space for one run.
+    ///
+    /// The runner creates a value with `Default::default()` when a run starts
+    /// and passes it to every `apply` call. The caller neither supplies it nor
+    /// gets it back, so most projectors use `()`.
     type Context;
 
-    /// Process a single event and update the read model.
+    /// Updates the read model for one event.
     ///
-    /// This method is called for each event in the reader's delivery sequence.
-    /// Implementations should update their read model state based on the event
-    /// content.
+    /// `position` is the event's place in the store's delivery order. It is
+    /// the only identifier `apply` receives for the event, which makes it the
+    /// value to use as a deduplication key when an effect must not be
+    /// repeated. Events arrive in increasing position, one at a time.
     ///
-    /// # Parameters
+    /// The method is synchronous and cannot await. A projector that must
+    /// await, for example to write to a database through an async client,
+    /// needs to hand the event to a task that owns the connection.
     ///
-    /// - `event`: The domain event to process
-    /// - `position`: The projection cursor of this event
-    /// - `ctx`: Mutable reference to shared context
+    /// # Errors
     ///
-    /// # Returns
-    ///
-    /// - `Ok(())`: Event was successfully processed
-    /// - `Err(Self::Error)`: Projection failed (triggers error handling)
+    /// Return an error when the event could not be applied. The runner then
+    /// calls [`on_error`](Self::on_error) to learn what to do, and does not
+    /// move the checkpoint past the event unless the answer is
+    /// [`FailureStrategy::Skip`].
     fn apply(
         &mut self,
         event: Self::Event,
@@ -180,118 +296,90 @@ pub trait Projector: Send + 'static {
         ctx: &mut Self::Context,
     ) -> Result<(), Self::Error>;
 
-    /// Return a unique identifier for this projector.
+    /// Returns the projector's identity.
     ///
-    /// The name is used for:
-    /// - Logging and tracing
-    /// - Checkpoint storage (to resume from last position)
-    /// - Coordination (leader election key)
-    ///
-    /// Names should be stable across deployments. Changing a projector's
-    /// name will cause it to reprocess all events from the beginning.
+    /// The runner stores the checkpoint under this name and takes the
+    /// leadership lock under it. Two projectors with the same name on the
+    /// same store share one checkpoint and exclude each other, whatever their
+    /// types. A projector whose name changes finds no checkpoint and starts
+    /// again from the first event. That is the only way to rebuild a read
+    /// model today ([#74](https://github.com/jwilger/eventcore/issues/74)), and
+    /// the checkpoint stored under the old name stays behind.
     fn name(&self) -> &str;
 
-    /// Handle event processing errors and determine failure strategy.
+    /// Decides what the runner does after [`apply`](Self::apply) failed.
     ///
-    /// Called when `apply()` returns an error. The projector can inspect
-    /// the error context and decide how the runner should respond.
-    ///
-    /// # Parameters
-    ///
-    /// - `ctx`: Context containing the error, position, and retry count
-    ///
-    /// # Returns
-    ///
-    /// The failure strategy the runner should use:
-    /// - `FailureStrategy::Fatal`: Stop processing and return error
-    /// - `FailureStrategy::Skip`: Skip this event and continue
-    /// - `FailureStrategy::Retry`: Retry processing this event
-    ///
-    /// # Default Implementation
-    ///
-    /// Returns `FailureStrategy::Fatal` for all errors. This is the safest
-    /// default - projectors that need different behavior should override
-    /// this method.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// fn on_error(
-    ///     &mut self,
-    ///     ctx: FailureContext<Self::Error>,
-    /// ) -> FailureStrategy {
-    ///     match ctx.error {
-    ///         MyError::Transient(_) if ctx.retry_count < RetryCount::new(3) => FailureStrategy::Retry,
-    ///         MyError::PoisonEvent(_) => FailureStrategy::Skip,
-    ///         _ => FailureStrategy::Fatal,
-    ///     }
-    /// }
-    /// ```
+    /// The default returns [`FailureStrategy::Fatal`] for every error, which
+    /// stops the run and never leaves a read model silently wrong. Override
+    /// it to skip events that can be done without or to retry temporary
+    /// faults. [`FailureStrategy`] describes each answer and shows an
+    /// implementation.
     fn on_error(&mut self, _ctx: FailureContext<'_, Self::Error>) -> FailureStrategy {
         FailureStrategy::Fatal
     }
 }
 
-/// Batch size domain type for limiting query results.
+/// The maximum number of events in one page of an [`EventReader`] read.
 ///
-/// BatchSize represents the maximum number of events to return in a single
-/// query. Callers are responsible for choosing appropriate batch sizes based
-/// on their memory constraints and use case requirements.
-///
-/// A batch size of zero is valid and will return an empty result set.
+/// Any `usize` is accepted. Zero is valid and asks for an empty page.
+/// `run_projection` always asks for pages of 1,000.
 ///
 /// # Examples
 ///
-/// ```no_run
+/// ```
 /// use eventcore_types::BatchSize;
 ///
-/// let small = BatchSize::new(100);
-/// let large = BatchSize::new(1_000_000);
-/// let empty = BatchSize::new(0);  // Valid - returns no events
+/// let page_size = BatchSize::new(100);
+/// assert_eq!(page_size.into_inner(), 100);
 /// ```
 #[nutype(derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Display, Into))]
 pub struct BatchSize(usize);
 
-/// Maximum number of retry attempts for event processing.
+/// How many times a projection runner retries one event before it gives up.
 ///
-/// MaxRetryAttempts represents the maximum number of times to retry processing
-/// a failed event before escalating to a fatal error. A value of 0 means no
-/// retries are attempted.
+/// This is the argument of `ProjectionConfig::event_retry_max_attempts` in
+/// the `eventcore` crate, whose default is 3. The count is of retries, not of
+/// calls to `apply`: with a value of 3 an event is applied at most four
+/// times, and a projector that still answers [`FailureStrategy::Retry`] after
+/// the fourth failure ends the run. With 0 the first `Retry` answer ends the
+/// run. Any `u32` is accepted.
 ///
 /// # Examples
 ///
-/// ```no_run
+/// ```
 /// use eventcore_types::MaxRetryAttempts;
 ///
 /// let no_retries = MaxRetryAttempts::new(0);
-/// let standard = MaxRetryAttempts::new(3);
-/// let aggressive = MaxRetryAttempts::new(10);
-/// let very_aggressive = MaxRetryAttempts::new(1000); // Library doesn't impose limits
+/// let patient = MaxRetryAttempts::new(10);
+/// assert!(no_retries < patient);
 /// ```
 #[nutype(derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Display, Into))]
 pub struct MaxRetryAttempts(u32);
 
-/// Backoff multiplier for exponential retry delays.
+/// The factor by which the wait between retries of one event grows.
 ///
-/// BackoffMultiplier represents the factor by which retry delays grow on each
-/// attempt. A value of 1.0 means constant delay (no backoff), while values
-/// greater than 1.0 implement exponential backoff.
+/// This is the argument of `ProjectionConfig::event_retry_backoff_multiplier`
+/// in the `eventcore` crate, whose default is 2.0. Each further retry of an
+/// event waits this many times as long as the one before, up to the
+/// configured maximum delay; `ProjectionConfig::event_retry_delay` gives the
+/// formula. A multiplier of 1.0 keeps the wait constant.
 ///
-/// The minimum value of 1.0 prevents decreasing delays, which would not make
-/// sense for retry backoff. Common values are 2.0 (double each time) or 1.5
-/// (50% increase).
+/// `BackoffMultiplier::try_new` rejects values below 1.0, which would make
+/// the wait shrink. It accepts NaN
+/// ([#116](https://github.com/jwilger/eventcore/issues/116)), with which
+/// every retry after the first happens without a wait.
 ///
 /// # Examples
 ///
-/// ```no_run
+/// ```
 /// use eventcore_types::BackoffMultiplier;
 ///
-/// let constant = BackoffMultiplier::try_new(1.0).expect("1.0 is valid");  // No backoff
-/// let standard = BackoffMultiplier::try_new(2.0).expect("2.0 is valid");  // Double each time
-/// let gentle = BackoffMultiplier::try_new(1.5).expect("1.5 is valid");    // 50% increase
+/// let doubling = BackoffMultiplier::try_new(2.0)?;
+/// assert_eq!(doubling.into_inner(), 2.0);
 ///
-/// // Values below 1.0 are rejected
+/// assert!(BackoffMultiplier::try_new(1.0).is_ok());
 /// assert!(BackoffMultiplier::try_new(0.5).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[nutype(
     validate(greater_or_equal = 1.0),
@@ -299,122 +387,132 @@ pub struct MaxRetryAttempts(u32);
 )]
 pub struct BackoffMultiplier(f64);
 
-/// Maximum number of consecutive poll failures before stopping.
+/// How many failed reads in a row a projection runner tolerates.
 ///
-/// MaxConsecutiveFailures represents the threshold for consecutive errors
-/// during event polling. Must be at least 1, enforced by using NonZeroU32
-/// as the underlying type.
+/// This is the argument of `ProjectionConfig::max_consecutive_poll_failures`
+/// in the `eventcore` crate, whose default is 5. The runner retries a failed
+/// read of a page after a pause, and ends the run on the failure after this
+/// many consecutive ones: with 5, the sixth. A successful read resets the
+/// count. The value wraps a `NonZeroU32`, so zero cannot be expressed.
 ///
 /// # Examples
 ///
-/// ```no_run
+/// ```
 /// use eventcore_types::MaxConsecutiveFailures;
 /// use std::num::NonZeroU32;
 ///
-/// let lenient = MaxConsecutiveFailures::new(NonZeroU32::new(10).expect("10 is non-zero"));
-/// let strict = MaxConsecutiveFailures::new(NonZeroU32::new(3).expect("3 is non-zero"));
-///
-/// // Zero failures not allowed by type system
-/// // let zero = NonZeroU32::new(0); // Returns None
+/// let strict = MaxConsecutiveFailures::new(NonZeroU32::MIN);
+/// let lenient = MaxConsecutiveFailures::new(NonZeroU32::new(10).expect("10 is not zero"));
+/// assert!(strict < lenient);
+/// assert_eq!(lenient.into_inner().get(), 10);
 /// ```
 #[nutype(derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Display, AsRef, Into
 ))]
 pub struct MaxConsecutiveFailures(std::num::NonZeroU32);
 
-/// Maximum number of retry attempts.
+/// How many times a command is retried after a version conflict.
 ///
-/// MaxRetries represents the maximum number of times to retry an operation
-/// before giving up. A value of 0 means no retries (fail immediately).
+/// The `eventcore` crate keeps the limit of its `RetryPolicy` in this type.
+/// `RetryPolicy::max_retries` takes a plain `u32`, so application code has no
+/// need to construct one. Zero means a command is attempted once and the
+/// first conflict is reported.
 ///
 /// # Examples
 ///
-/// ```no_run
+/// ```
 /// use eventcore_types::MaxRetries;
 ///
-/// let no_retry = MaxRetries::new(0);
-/// let standard = MaxRetries::new(3);
-/// let aggressive = MaxRetries::new(10);
-/// let very_aggressive = MaxRetries::new(1000); // Library doesn't impose limits
+/// assert_eq!(MaxRetries::new(4).into_inner(), 4);
 /// ```
 #[nutype(derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Display, Into))]
 pub struct MaxRetries(u32);
 
-/// Delay in milliseconds for retry or backoff operations.
+/// A length of time in whole milliseconds.
 ///
-/// DelayMilliseconds represents a time delay expressed in milliseconds.
-/// Used for retry delays, backoff intervals, and polling intervals.
+/// The `eventcore` crate uses it for the delays of `BackoffStrategy` and
+/// reports the delay before each retry in `RetryContext::delay_ms`. Any `u64`
+/// is accepted.
 ///
 /// # Examples
 ///
-/// ```no_run
+/// ```
 /// use eventcore_types::DelayMilliseconds;
+/// use std::time::Duration;
 ///
-/// let short = DelayMilliseconds::new(100);
-/// let medium = DelayMilliseconds::new(1000);
-/// let long = DelayMilliseconds::new(5000);
+/// let delay = DelayMilliseconds::new(250);
+/// assert_eq!(Duration::from_millis(delay.into_inner()), Duration::from_millis(250));
 /// ```
 #[nutype(derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Display, Into))]
 pub struct DelayMilliseconds(u64);
 
-/// Attempt number for retry operations (1-based).
+/// The number of an attempt at executing a command, counted from one.
 ///
-/// AttemptNumber represents which attempt is currently being made, starting
-/// from 1 for the first attempt. Must be at least 1, enforced by using NonZeroU32
-/// as the underlying type.
+/// The `eventcore` crate reports it in `RetryContext::attempt`, where it is
+/// the number of the attempt that has just ended in a version conflict: 1
+/// before the first retry. The value wraps a `NonZeroU32`, so zero cannot be
+/// expressed.
 ///
 /// # Examples
 ///
-/// ```no_run
+/// ```
 /// use eventcore_types::AttemptNumber;
 /// use std::num::NonZeroU32;
 ///
-/// let first_attempt = AttemptNumber::new(NonZeroU32::new(1).expect("1 is non-zero"));
-/// let retry_attempt = AttemptNumber::new(NonZeroU32::new(3).expect("3 is non-zero"));
-///
-/// // Zero attempts not allowed by type system
-/// // let zero = NonZeroU32::new(0); // Returns None
+/// let first = AttemptNumber::new(NonZeroU32::MIN);
+/// assert_eq!(first.into_inner().get(), 1);
 /// ```
 #[nutype(derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Display, AsRef, Into
 ))]
 pub struct AttemptNumber(std::num::NonZeroU32);
 
-/// Count of retry attempts that have been made (0-based).
+/// How many times a projection runner has already retried an event.
 ///
-/// RetryCount represents how many retry attempts have been made so far.
-/// Starts at 0 on the initial failure (before any retries).
+/// A runner reports it in [`FailureContext::retry_count`]. It is 0 when an
+/// event fails for the first time and rises by one with each retry, so a
+/// projector can compare it with a limit of its own.
 ///
 /// # Examples
 ///
-/// ```no_run
+/// ```
 /// use eventcore_types::RetryCount;
 ///
-/// let initial_failure = RetryCount::new(0);
-/// let after_first_retry = RetryCount::new(1);
-/// let after_three_retries = RetryCount::new(3);
+/// let first_failure = RetryCount::new(0);
+/// assert!(first_failure < RetryCount::new(3));
 /// ```
 #[nutype(derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Display, Into))]
 pub struct RetryCount(u32);
 
-/// Pagination parameters for reading events.
+/// Which part of the delivery order an [`EventReader`] read returns: the
+/// position to start after, and the maximum number of events.
 ///
-/// EventPage bundles together the cursor position and page size for paginating
-/// through events. This separates pagination concerns from filtering concerns.
+/// Reading in pages keeps a reader from loading a whole store into memory.
+/// Start with [`first`](Self::first), and continue with
+/// [`next_from_results`](Self::next_from_results) until a page comes back
+/// empty. A runner that resumes from a checkpoint starts with
+/// [`after`](Self::after).
 ///
 /// # Examples
 ///
-/// ```ignore
-/// use eventcore_types::{EventPage, BatchSize};
+/// ```
+/// use eventcore_types::{BatchSize, EventPage, StreamPosition};
+/// use uuid::Uuid;
 ///
-/// // First page
 /// let page = EventPage::first(BatchSize::new(100));
-/// let events = reader.read_events(filter, page).await?;
+/// assert_eq!(page.after_position(), None);
 ///
-/// // Next page using the last event's position
-/// if let Some(next_page) = page.next_from_results(&events) {
-///     let more = reader.read_events(filter, next_page).await?;
-/// }
+/// // Pretend a reader returned two events for that page.
+/// let last = StreamPosition::new(Uuid::from_u128(2));
+/// let results = vec![("first event", StreamPosition::new(Uuid::from_u128(1))), ("second", last)];
+///
+/// let next = page.next_from_results(&results).expect("the page was not empty");
+/// assert_eq!(next.after_position(), Some(last));
+/// assert_eq!(next.limit(), BatchSize::new(100));
+///
+/// // An empty page yields no successor: the reader has caught up.
+/// let nothing: Vec<(&str, StreamPosition)> = Vec::new();
+/// assert_eq!(next.next_from_results(&nothing), None);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EventPage {
@@ -423,9 +521,7 @@ pub struct EventPage {
 }
 
 impl EventPage {
-    /// Create the first page with the given limit.
-    ///
-    /// Starts reading from the beginning of the event stream.
+    /// Creates a page that starts at the first event in the delivery order.
     pub fn first(limit: BatchSize) -> Self {
         Self {
             after_position: None,
@@ -433,9 +529,10 @@ impl EventPage {
         }
     }
 
-    /// Create a page starting after the given position.
+    /// Creates a page of the events positioned strictly after `position`.
     ///
-    /// Only events with position > `after_position` will be returned.
+    /// The event at `position` itself is excluded, which is what resuming
+    /// from a checkpoint needs.
     pub fn after(position: StreamPosition, limit: BatchSize) -> Self {
         Self {
             after_position: Some(position),
@@ -443,29 +540,15 @@ impl EventPage {
         }
     }
 
-    /// Create the next page using the last position from previous results.
+    /// Returns the page that follows `events`, or `None` when `events` is
+    /// empty.
     ///
-    /// This is a convenience method for the common pagination pattern.
-    /// Returns `Some(next_page)` if events were returned, `None` if empty.
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// let mut page = EventPage::first(BatchSize::new(100));
-    /// loop {
-    ///     let events = reader.read_events(filter, page).await?;
-    ///     if events.is_empty() {
-    ///         break;
-    ///     }
-    ///     // Process events...
-    ///
-    ///     // Get next page
-    ///     page = match page.next_from_results(&events) {
-    ///         Some(next) => next,
-    ///         None => break,
-    ///     };
-    /// }
-    /// ```
+    /// The new page starts after the position of the last element and keeps
+    /// this page's limit. `events` is expected to be the result of reading
+    /// this page, in the order the reader returned it. An empty result means
+    /// nothing more was available, although a reader that drops events it
+    /// cannot decode may return an empty page before the end
+    /// ([#57](https://github.com/jwilger/eventcore/issues/57)).
     pub fn next_from_results<E>(&self, events: &[(E, StreamPosition)]) -> Option<Self> {
         events.last().map(|(_, pos)| Self {
             after_position: Some(*pos),
@@ -473,9 +556,8 @@ impl EventPage {
         })
     }
 
-    /// Create the next page using an explicit position.
-    ///
-    /// Returns a new page that starts after the given position with the same limit.
+    /// Returns a page that starts after `last_position` and keeps this page's
+    /// limit.
     pub fn next(&self, last_position: StreamPosition) -> Self {
         Self {
             after_position: Some(last_position),
@@ -483,40 +565,50 @@ impl EventPage {
         }
     }
 
-    /// Get the cursor position for this page.
+    /// Returns the exclusive lower bound of this page, or `None` for a page
+    /// that starts at the first event.
     pub fn after_position(&self) -> Option<StreamPosition> {
         self.after_position
     }
 
-    /// Get the page size limit.
+    /// Returns the maximum number of events in this page.
     pub fn limit(&self) -> BatchSize {
         self.limit
     }
 }
 
-/// Filter criteria for selecting which events to read from the event store.
+/// Which events an [`EventReader`] read selects: from which streams, and
+/// stored under which event type name.
 ///
-/// EventFilter specifies filtering criteria (e.g., stream prefix or glob
-/// pattern) separate from pagination concerns (position and limit). Use
-/// `::all()` to match all events, `::prefix()` to filter by literal stream ID
-/// prefix, or `::pattern()` to filter by POSIX glob pattern.
+/// A filter has a stream criterion and an event type criterion. The stream
+/// criterion is one of three, fixed by the constructor: every stream
+/// ([`all`](Self::all)), streams whose ID starts with a literal prefix
+/// ([`prefix`](Self::prefix)), or streams whose ID matches a glob pattern
+/// ([`pattern`](Self::pattern)).
 ///
-/// A filter selects streams by EITHER a literal prefix OR a glob pattern; the
-/// two are mutually exclusive (each constructor sets only one). Both can be
-/// further narrowed to a single event type via [`EventFilter::with_event_type`].
+/// The event type criterion is always present. A read returns only events
+/// stored under one type name: the one set with
+/// [`with_event_type`](Self::with_event_type), or, when none was set, the
+/// [`event_type_name`](crate::Event::event_type_name) of the type the read
+/// deserializes into. No filter therefore selects events of every type.
 ///
 /// # Examples
 ///
-/// ```no_run
-/// # use eventcore_types::{EventFilter, StreamPrefix, StreamPattern};
-/// // Match all events
-/// let filter = EventFilter::all();
+/// ```
+/// use eventcore_types::{EventFilter, StreamPattern, StreamPrefix};
 ///
-/// // Filter by literal stream prefix
-/// let filter = EventFilter::prefix(StreamPrefix::try_new("account-").unwrap());
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let everything = EventFilter::all();
+/// assert!(everything.stream_prefix().is_none() && everything.stream_pattern().is_none());
 ///
-/// // Filter by glob pattern
-/// let filter = EventFilter::pattern(StreamPattern::try_new("account-*").unwrap());
+/// let members = EventFilter::prefix(StreamPrefix::try_new("member-")?);
+/// assert_eq!(members.stream_prefix().map(AsRef::as_ref), Some("member-"));
+///
+/// let copies = EventFilter::pattern(StreamPattern::try_new("copy-00[0-9][0-9]")?)
+///     .with_event_type("LibraryEvent".to_string());
+/// assert_eq!(copies.event_type(), Some("LibraryEvent"));
+/// # Ok(())
+/// # }
 /// ```
 #[derive(Debug, Clone)]
 pub struct EventFilter {
@@ -526,10 +618,10 @@ pub struct EventFilter {
 }
 
 impl EventFilter {
-    /// Create a filter that matches all events from all streams.
+    /// Creates a filter that selects events from every stream.
     ///
-    /// This is the most permissive filter - it matches every event
-    /// in the store.
+    /// The read still returns only events stored under one event type name,
+    /// as the type-level documentation explains.
     pub fn all() -> Self {
         Self {
             stream_prefix: None,
@@ -538,18 +630,10 @@ impl EventFilter {
         }
     }
 
-    /// Create a filter that matches events from streams with the given prefix.
+    /// Creates a filter that selects events from streams whose ID starts with
+    /// `prefix`.
     ///
-    /// Only events whose stream ID starts with the specified prefix will match.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use eventcore_types::{EventFilter, StreamPrefix};
-    ///
-    /// let prefix = StreamPrefix::try_new("account-").unwrap();
-    /// let filter = EventFilter::prefix(prefix);
-    /// ```
+    /// [`StreamPrefix`] describes how the shipped backends compare.
     pub fn prefix(prefix: StreamPrefix) -> Self {
         Self {
             stream_prefix: Some(prefix),
@@ -558,20 +642,10 @@ impl EventFilter {
         }
     }
 
-    /// Create a filter that matches events from streams matching the given
-    /// POSIX glob pattern.
+    /// Creates a filter that selects events from streams whose whole ID
+    /// matches `pattern`.
     ///
-    /// Only events whose entire stream ID matches the pattern will match. See
-    /// [`StreamPattern`] for the supported glob syntax (`*`, `?`, `[...]`).
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use eventcore_types::{EventFilter, StreamPattern};
-    ///
-    /// let pattern = StreamPattern::try_new("account-*").unwrap();
-    /// let filter = EventFilter::pattern(pattern);
-    /// ```
+    /// [`StreamPattern`] describes the glob syntax.
     pub fn pattern(pattern: StreamPattern) -> Self {
         Self {
             stream_prefix: None,
@@ -580,86 +654,146 @@ impl EventFilter {
         }
     }
 
-    /// Restrict this filter to events of the given type.
+    /// Selects events stored under `event_type` instead of the name of the
+    /// type being read.
     ///
-    /// When set, only events whose stored `event_type` matches the given
-    /// name will be returned by `read_events`. This filtering happens at
-    /// the query level (before pagination limits), so non-matching events
-    /// do not consume batch slots.
+    /// The name is compared exactly with the value
+    /// [`Event::event_type_name`](crate::Event::event_type_name) returned when
+    /// each event was appended. Backends apply it before the page limit, so
+    /// events of other types do not use up a page. A later call replaces the
+    /// name set by an earlier one.
     pub fn with_event_type(mut self, event_type: String) -> Self {
         self.event_type = Some(event_type);
         self
     }
 
-    /// Get the stream prefix filter, if any.
-    ///
-    /// Returns `Some(&StreamPrefix)` if a prefix filter is set, or `None`
-    /// if this filter matches all streams.
+    /// Returns the prefix set by [`prefix`](Self::prefix), if this filter was
+    /// built that way.
     pub fn stream_prefix(&self) -> Option<&StreamPrefix> {
         self.stream_prefix.as_ref()
     }
 
-    /// Get the stream pattern filter, if any.
-    ///
-    /// Returns `Some(&StreamPattern)` if a glob pattern filter is set, or
-    /// `None` if this filter does not filter by pattern.
+    /// Returns the pattern set by [`pattern`](Self::pattern), if this filter
+    /// was built that way.
     pub fn stream_pattern(&self) -> Option<&StreamPattern> {
         self.stream_pattern.as_ref()
     }
 
-    /// Get the event type filter, if any.
+    /// Returns the event type name set by
+    /// [`with_event_type`](Self::with_event_type).
     ///
-    /// Returns `Some(&str)` if an event type filter is set, or `None`
-    /// if this filter matches all event types.
+    /// `None` does not mean "every type": a backend then selects the events
+    /// stored under the `event_type_name` of the type it is asked to read.
     pub fn event_type(&self) -> Option<&str> {
         self.event_type.as_deref()
     }
 }
 
-/// Trait for reading events across streams for projections.
+/// Reads events of one type from all streams, in one order, a page at a time.
 ///
-/// EventReader provides an implementation-defined, resumable delivery sequence
-/// for building read models that aggregate events across streams.
+/// A projection runner uses this trait to feed a projector: `run_projection`
+/// in the `eventcore` crate repeatedly asks for the page after the
+/// projector's checkpoint. A backend implements it next to
+/// [`EventStore`](crate::EventStore), and all four shipped event stores do.
 ///
-/// # Pagination and Filtering
+/// # What an implementation must guarantee
 ///
-/// The `read_events` method requires explicit pagination via `EventPage`
-/// to prevent accidental memory exhaustion. Filtering is specified via `EventFilter`.
+/// 1. **One total order.** Every stored event has a [`StreamPosition`], and
+///    positions never change. [`read_events`](Self::read_events) returns
+///    events in ascending position.
+/// 2. **Nothing appears behind a reader.** An event that becomes readable
+///    later must have a greater position than every event that a read could
+///    already have returned. A runner resumes strictly after its checkpoint
+///    and never sees an event that turns up below it. The PostgreSQL backend
+///    assigns positions before commit and breaks this rule when appends
+///    overlap ([#67](https://github.com/jwilger/eventcore/issues/67)).
+/// 3. **Append order within a store.** Events appended through one store
+///    value are returned in the order they were appended, which keeps the
+///    events of a stream in version order and the events of one command in
+///    the order it emitted them. The filesystem backend orders events by
+///    when a clone first read them in, so after a git merge its order can
+///    differ from the order within a stream.
+/// 4. **Selection before the limit.** The stream criterion, the event type
+///    criterion and the lower bound of the page are applied first, and the
+///    limit counts only events that passed them.
 ///
-/// # Type Safety
+/// # Events that cannot be decoded
 ///
-/// The method is generic over the event type, allowing the caller to specify
-/// which event type to deserialize. Events that cannot be deserialized to the
-/// requested type are skipped.
+/// A selected event whose stored JSON does not deserialize into the
+/// requested type is left out of the page by every shipped backend, with no
+/// error ([#66](https://github.com/jwilger/eventcore/issues/66)). They apply
+/// the page limit before decoding, so a page can hold fewer events than the
+/// limit while more remain, and a page made up entirely of such events comes
+/// back empty ([#57](https://github.com/jwilger/eventcore/issues/57)). The
+/// signature cannot report one bad event and still return the rest, so an
+/// implementation should at least log what it drops.
+///
+/// # Testing an implementation
+///
+/// The `backend_contract_tests!` macro in `eventcore-testing` checks ordering
+/// across streams, resumption after a position, prefix and pattern filtering,
+/// and the page limit. The guide chapter
+/// [Write an event store backend](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/custom-backend.md)
+/// walks through an implementation.
+///
+/// `&T` implements the trait whenever `T` does.
 pub trait EventReader {
-    /// Error type returned by read operations.
+    /// The error a failed read returns.
+    ///
+    /// `run_projection` requires it to implement `Display`. The shipped
+    /// backends use [`EventStoreError`](crate::EventStoreError).
     type Error;
 
-    /// Read events matching filter criteria with pagination.
+    /// Returns one page of events of type `E`, each with its position, in
+    /// ascending position order.
     ///
-    /// Returns a vector of tuples containing the event and its projection cursor.
-    /// Events are ordered by this reader's delivery sequence. That sequence is
-    /// not necessarily a shared distributed commit order.
+    /// The page holds the events that satisfy all of the following, up to
+    /// [`page.limit()`](EventPage::limit) of them, taken from the start of the
+    /// order:
     ///
-    /// # Type Parameters
+    /// - the position is greater than
+    ///   [`page.after_position()`](EventPage::after_position), when that is
+    ///   set;
+    /// - the stream ID starts with
+    ///   [`filter.stream_prefix()`](EventFilter::stream_prefix) or matches
+    ///   [`filter.stream_pattern()`](EventFilter::stream_pattern), when one of
+    ///   them is set;
+    /// - the stored event type name equals
+    ///   [`filter.event_type()`](EventFilter::event_type), or
+    ///   `E::event_type_name()` when that is `None`.
     ///
-    /// - `E`: The event type to deserialize events as
+    /// An empty vector means no selected event lies after the lower bound,
+    /// subject to the exception described under
+    /// [events that cannot be decoded](Self#events-that-cannot-be-decoded). A
+    /// limit of zero returns an empty vector.
     ///
-    /// # Parameters
+    /// # Errors
     ///
-    /// - `filter`: Filtering criteria (stream prefix, etc.)
-    /// - `page`: Pagination parameters (cursor position and limit)
-    ///
-    /// # Returns
-    ///
-    /// - `Ok(Vec<(E, StreamPosition)>)`: Events with their positions
-    /// - `Err(Self::Error)`: If the read operation fails
+    /// Returns `Self::Error` when the storage cannot be read. A runner treats
+    /// that as a failed poll and tries again after a pause. The PostgreSQL
+    /// backend panics when a column does not decode, here and in
+    /// [`CheckpointStore::load`]
+    /// ([#124](https://github.com/jwilger/eventcore/issues/124)).
     ///
     /// # Examples
     ///
-    /// ```ignore
-    /// let page = EventPage::first(BatchSize::new(100));
-    /// let events = reader.read_events(EventFilter::all(), page).await?;
+    /// Reading every event of a type, page by page:
+    ///
+    /// ```
+    /// use eventcore_types::{BatchSize, Event, EventFilter, EventPage, EventReader};
+    ///
+    /// async fn read_all<E: Event, R: EventReader>(reader: &R) -> Result<Vec<E>, R::Error> {
+    ///     let mut all = Vec::new();
+    ///     let mut page = EventPage::first(BatchSize::new(500));
+    ///     loop {
+    ///         let events = reader.read_events::<E>(EventFilter::all(), page).await?;
+    ///         let Some(next) = page.next_from_results(&events) else {
+    ///             return Ok(all);
+    ///         };
+    ///         all.extend(events.into_iter().map(|(event, _position)| event));
+    ///         page = next;
+    ///     }
+    /// }
     /// ```
     fn read_events<E: crate::Event>(
         &self,
@@ -668,10 +802,8 @@ pub trait EventReader {
     ) -> impl Future<Output = Result<Vec<(E, StreamPosition)>, Self::Error>> + Send;
 }
 
-/// Blanket implementation allowing EventReader trait to work with references.
-///
-/// This is a trivial forwarding implementation that cannot be meaningfully tested
-/// in isolation - mutations here would break all EventReader usage through references.
+/// Forwards to the referenced reader, so that `&reader` can be passed
+/// wherever an [`EventReader`] is expected.
 // cargo-mutants: skip (trivial forwarding impl)
 impl<T: EventReader + Sync> EventReader for &T {
     type Error = T::Error;
@@ -685,68 +817,104 @@ impl<T: EventReader + Sync> EventReader for &T {
     }
 }
 
-/// Trait for persisting and retrieving projection checkpoints.
+/// Remembers, for each projector name, the position of the last event that
+/// projector finished with.
 ///
-/// CheckpointStore provides durable storage for projection progress, enabling
-/// projections to resume from their last known position after restarts or failures.
+/// A projection runner loads the checkpoint when a run starts and resumes
+/// strictly after it, and saves a new one after every event it has applied or
+/// skipped. A backend usually implements the trait on its event store, so
+/// that checkpoints live with the events. The filesystem backend provides a
+/// separate `FileCheckpointStore`.
 ///
-/// # Type Parameters
+/// # What an implementation must guarantee
 ///
-/// - `Error`: The error type returned by checkpoint operations
+/// - [`load`](Self::load) returns the position most recently saved under the
+///   name, or `None` when nothing has been saved under it.
+/// - [`save`](Self::save) replaces whatever was stored under the name,
+///   whether the new position is greater or not.
+/// - Names are independent: saving under one never changes another.
+/// - A saved checkpoint is as durable as the store's events, since a
+///   checkpoint that is lost makes a projector apply every event again. The
+///   filesystem backend's `FileCheckpointStore` does not flush a saved
+///   checkpoint to disk, so a power failure can set a projector back
+///   ([#136](https://github.com/jwilger/eventcore/issues/136)).
 ///
-/// # Required Methods
+/// The trait has no way to delete a checkpoint
+/// ([#74](https://github.com/jwilger/eventcore/issues/74)). `run_projection`
+/// calls `save` once per event and carries on when it fails, logging a
+/// warning ([#60](https://github.com/jwilger/eventcore/issues/60)), so `save`
+/// should be cheap. The `backend_contract_tests!` macro in `eventcore-testing`
+/// checks the first three guarantees, the second only for a save of a later
+/// position.
 ///
-/// - `load`: Retrieve the last saved position for a subscription
-/// - `save`: Persist the current position for a subscription
+/// # Examples
 ///
-/// # Example
+/// A checkpoint store that lives in process memory:
 ///
-/// ```ignore
-/// impl CheckpointStore for MyCheckpointStore {
-///     type Error = MyError;
+/// ```
+/// use std::collections::HashMap;
+/// use std::convert::Infallible;
+/// use std::sync::Mutex;
+///
+/// use eventcore_types::{CheckpointStore, StreamPosition};
+///
+/// #[derive(Default)]
+/// struct MemoryCheckpoints {
+///     positions: Mutex<HashMap<String, StreamPosition>>,
+/// }
+///
+/// impl CheckpointStore for MemoryCheckpoints {
+///     type Error = Infallible;
 ///
 ///     async fn load(&self, name: &str) -> Result<Option<StreamPosition>, Self::Error> {
-///         // Load from database, file, etc.
+///         let positions = self.positions.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+///         Ok(positions.get(name).copied())
 ///     }
 ///
 ///     async fn save(&self, name: &str, position: StreamPosition) -> Result<(), Self::Error> {
-///         // Persist to database, file, etc.
+///         let mut positions = self.positions.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+///         positions.insert(name.to_string(), position);
+///         Ok(())
 ///     }
 /// }
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), Infallible> {
+/// let checkpoints = MemoryCheckpoints::default();
+/// assert_eq!(checkpoints.load("catalog").await?, None);
+///
+/// let position = StreamPosition::new(uuid::Uuid::now_v7());
+/// checkpoints.save("catalog", position).await?;
+/// assert_eq!(checkpoints.load("catalog").await?, Some(position));
+/// assert_eq!(checkpoints.load("overdue-report").await?, None);
+/// # Ok(())
+/// # }
 /// ```
 pub trait CheckpointStore: Send + Sync {
-    /// Error type returned by checkpoint operations.
+    /// The error a failed load or save returns.
     type Error: std::error::Error + Send + Sync + 'static;
 
-    /// Load the last saved checkpoint position for a subscription.
+    /// Returns the position last saved under `name`, or `None` when there is
+    /// none.
     ///
-    /// # Parameters
+    /// `name` is a [`Projector::name`]. A runner that receives `None` starts
+    /// before the first event.
     ///
-    /// - `name`: The unique name identifying the subscription/projector
+    /// # Errors
     ///
-    /// # Returns
-    ///
-    /// - `Ok(Some(position))`: The last saved position
-    /// - `Ok(None)`: No checkpoint exists for this subscription
-    /// - `Err(Self::Error)`: If the load operation fails
+    /// Returns `Self::Error` when the checkpoint cannot be read.
+    /// `run_projection` ends the run in that case.
     fn load(
         &self,
         name: &str,
     ) -> impl Future<Output = Result<Option<StreamPosition>, Self::Error>> + Send;
 
-    /// Save a checkpoint position for a subscription.
+    /// Stores `position` under `name`, replacing any position stored there.
     ///
-    /// This overwrites any previously saved position for the same subscription.
+    /// # Errors
     ///
-    /// # Parameters
-    ///
-    /// - `name`: The unique name identifying the subscription/projector
-    /// - `position`: The stream position to save
-    ///
-    /// # Returns
-    ///
-    /// - `Ok(())`: The checkpoint was saved successfully
-    /// - `Err(Self::Error)`: If the save operation fails
+    /// Returns `Self::Error` when the checkpoint cannot be written. The
+    /// previously stored position should then still be in place.
     fn save(
         &self,
         name: &str,
@@ -754,10 +922,8 @@ pub trait CheckpointStore: Send + Sync {
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
-/// Blanket implementation allowing CheckpointStore trait to work with references.
-///
-/// This is a trivial forwarding implementation that cannot be meaningfully tested
-/// in isolation - mutations here would break all CheckpointStore usage through references.
+/// Forwards to the referenced store, so that `&store` can be passed wherever
+/// a [`CheckpointStore`] is expected.
 // cargo-mutants: skip (trivial forwarding impl)
 impl<T: CheckpointStore + Sync> CheckpointStore for &T {
     type Error = T::Error;
@@ -771,73 +937,132 @@ impl<T: CheckpointStore + Sync> CheckpointStore for &T {
     }
 }
 
-/// Trait for coordinating projector leadership across multiple instances.
+/// Grants leadership of a projector name to one runner at a time.
 ///
-/// ProjectorCoordinator enables single-leader projector execution in distributed
-/// deployments. Only one instance at a time should process events for a given
-/// subscription to prevent duplicate processing and ensure ordering guarantees.
+/// Events have to be applied in order by a single runner. Two runners working
+/// under one name would interleave their updates and overwrite each other's
+/// checkpoints. A runner therefore asks the coordinator for leadership of its
+/// projector's name before it reads anything, and holds the returned guard
+/// for as long as it runs.
 ///
-/// # Design
+/// # What an implementation must guarantee
 ///
-/// This trait uses a non-blocking, try-acquire pattern (per ADR-028):
-/// - `try_acquire` returns immediately, never blocks
-/// - Returns a guard on success; dropping the guard releases leadership
-/// - Returns an error if another instance holds leadership
+/// - **Mutual exclusion.** While a guard for a name exists,
+///   [`try_acquire`](Self::try_acquire) for that name fails. Different names
+///   do not affect each other.
+/// - **No waiting.** `try_acquire` answers at once whether or not the name is
+///   free. `run_projection` calls it once and returns an error if it fails,
+///   and the caller decides whether to exit, or to sleep and try again as a
+///   standby.
+/// - **Release on drop.** Dropping the guard ends leadership, after which the
+///   name can be acquired again.
+/// - **Release on death.** If the holder's process dies without running
+///   `Drop`, the storage must release the lock itself, as a database session
+///   lock or an operating-system file lock does. A row that says "taken"
+///   stays taken after a crash.
 ///
-/// Callers decide how to handle acquisition failure:
-/// - Exit the process (recommended for Kubernetes/systemd deployments)
-/// - Sleep and retry (for environments without restart orchestration)
-/// - Continue without this projector (for degraded-mode operation)
+/// The exclusion should reach every runner that can see the same events. The
+/// in-memory coordinators cover the runners sharing one value, which is all
+/// that can share an in-memory store. The SQLite backend covers only runners
+/// sharing one store value, so two processes on one database file are not
+/// excluded ([#68](https://github.com/jwilger/eventcore/issues/68)). The
+/// PostgreSQL backend uses a session advisory lock that reaches every process
+/// connected to the database, and the filesystem backend an operating-system
+/// file lock that reaches every process on the same machine using the
+/// directory, and no process on another machine. On a current-thread Tokio
+/// runtime the PostgreSQL guard may still hold the lock for a moment after
+/// it is dropped, and dropping it outside a Tokio runtime can panic
+/// ([#91](https://github.com/jwilger/eventcore/issues/91)).
 ///
-/// # Type Parameters
+/// The `backend_contract_tests!` macro in `eventcore-testing` checks the
+/// first three guarantees through a single coordinator value in one process.
 ///
-/// - `Error`: Error type returned when acquisition fails
-/// - `Guard`: Guard type that releases leadership when dropped (must be Send)
+/// # Examples
 ///
-/// # Example
+/// A coordinator for runners that share one value in one process:
 ///
-/// ```ignore
-/// let result = coordinator.try_acquire("my-projector").await;
-/// match result {
-///     Ok(guard) => {
-///         // We have leadership - run the projector
-///         run_projector().await;
-///         // Guard is dropped when we're done, releasing leadership
-///     }
-///     Err(_) => {
-///         // Another instance has leadership - exit or retry
-///         std::process::exit(0);
+/// ```
+/// use std::collections::HashSet;
+/// use std::sync::{Arc, Mutex};
+///
+/// use eventcore_types::ProjectorCoordinator;
+///
+/// #[derive(Debug, thiserror::Error)]
+/// #[error("another runner leads projector {0:?}")]
+/// struct AlreadyLed(String);
+///
+/// #[derive(Clone, Default)]
+/// struct LocalCoordinator {
+///     leaders: Arc<Mutex<HashSet<String>>>,
+/// }
+///
+/// struct Leadership {
+///     name: String,
+///     leaders: Arc<Mutex<HashSet<String>>>,
+/// }
+///
+/// impl Drop for Leadership {
+///     fn drop(&mut self) {
+///         let mut leaders = self.leaders.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+///         leaders.remove(&self.name);
 ///     }
 /// }
+///
+/// impl ProjectorCoordinator for LocalCoordinator {
+///     type Error = AlreadyLed;
+///     type Guard = Leadership;
+///
+///     async fn try_acquire(&self, subscription_name: &str) -> Result<Self::Guard, Self::Error> {
+///         let mut leaders = self.leaders.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+///         if !leaders.insert(subscription_name.to_string()) {
+///             return Err(AlreadyLed(subscription_name.to_string()));
+///         }
+///         Ok(Leadership {
+///             name: subscription_name.to_string(),
+///             leaders: Arc::clone(&self.leaders),
+///         })
+///     }
+/// }
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), AlreadyLed> {
+/// let coordinator = LocalCoordinator::default();
+///
+/// let guard = coordinator.try_acquire("catalog").await?;
+/// assert!(coordinator.try_acquire("catalog").await.is_err());
+/// assert!(coordinator.try_acquire("overdue-report").await.is_ok());
+///
+/// drop(guard);
+/// assert!(coordinator.try_acquire("catalog").await.is_ok());
+/// # Ok(())
+/// # }
 /// ```
 pub trait ProjectorCoordinator {
-    /// Error type returned when leadership acquisition fails.
+    /// The error [`try_acquire`](Self::try_acquire) returns.
     ///
-    /// Should distinguish between:
-    /// - Lock not acquired (another instance has leadership)
-    /// - Infrastructure errors (database connectivity, etc.)
+    /// An implementation should let a caller tell "another runner holds the
+    /// lock" from "the lock could not be requested", for example with two
+    /// variants, since only the first is a normal outcome for a standby.
+    /// `run_projection` reports both as one variant that carries this error's
+    /// message ([#94](https://github.com/jwilger/eventcore/issues/94)).
     type Error: std::error::Error + Send + Sync + 'static;
 
-    /// Guard type that releases leadership when dropped.
+    /// The proof of leadership, which ends leadership when it is dropped.
     ///
-    /// The guard must be Send to support async workflows where the guard
-    /// may be held across await points.
+    /// It must be `Send` because a runner holds it across await points.
     type Guard: Send;
 
-    /// Attempt to acquire leadership for a subscription.
+    /// Takes leadership of `subscription_name` if no other guard for that
+    /// name exists.
     ///
-    /// This method is non-blocking per ADR-028. It returns immediately with
-    /// either a guard (success) or an error (failure).
+    /// `subscription_name` is a [`Projector::name`]. The call must not wait
+    /// for a current holder to finish.
     ///
-    /// # Parameters
+    /// # Errors
     ///
-    /// - `subscription_name`: Unique identifier for the projector/subscription
-    ///
-    /// # Returns
-    ///
-    /// - `Ok(Guard)`: Leadership acquired; dropping the guard releases it
-    /// - `Err(Self::Error)`: Leadership not acquired (held by another instance)
-    ///   or infrastructure error
+    /// Returns `Self::Error` when another holder has the name, and also when
+    /// the request itself failed, for example because the database could not
+    /// be reached. Nothing is held after an error.
     fn try_acquire(
         &self,
         subscription_name: &str,

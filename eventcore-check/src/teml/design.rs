@@ -59,13 +59,21 @@ type Readers<'a> = BTreeMap<&'a str, BTreeSet<&'a str>>;
 // a view (or its underlying raw events) as access to every property.
 type Observations<'a> = HashMap<&'a Example, BTreeMap<&'a str, Vec<Input<'a>>>>;
 
-/// Structural questions and a bounded sample of local input witnesses.
-/// Witnesses do not establish actual use, identity, or correct business rules.
+/// The findings of the design check together with the sources it found.
+///
+/// Returned by [`Workflow::design_report`].
 #[derive(Debug)]
 pub struct DesignReport {
+    /// The questions the check raises, as [`Workflow::check`] returns them, or
+    /// as [`Workflow::check_exact_givens`] does if that pass was requested.
     pub findings: Vec<Finding>,
-    /// Up to 500 direct candidates or explicit initial observations.
+    /// Up to 500 direct sources: for a value a Then asserts, a property with
+    /// the same name, declared type and example value in the scenario's When
+    /// or in one of its Given events. Each entry gives the location and a
+    /// description. A source is a coincidence within one example. It does not
+    /// show that the implementation copies the value from there.
     pub sources: Vec<Finding>,
+    /// Whether more than 500 sources were found and the rest left out.
     pub sources_truncated: bool,
 }
 
@@ -654,22 +662,68 @@ impl Workflow {
         self.slices.get(self.producers.get(name)?)?.events.get(name)
     }
 
-    /// Check event-type grounding and example coverage. Empty findings do NOT
-    /// imply reachable combinations, correct identities or sufficient business rules.
+    /// Runs the design check and returns its findings.
+    ///
+    /// The check reads the document alone. It asks about
+    ///
+    /// - boundaries: a command with no trigger or no declared properties, a
+    ///   trigger or reader that is not declared;
+    /// - grounding: a Given event that no slice produces, a view that no
+    ///   slice updates or specifies;
+    /// - shape: a value that does not fit its declared type, an unexpected or
+    ///   missing property, a type outside the checking profile;
+    /// - coverage: a slice with no scenarios, a declared property that no
+    ///   Then asserts;
+    /// - sources: a value asserted in a Then for which the When and the Given
+    ///   events hold no property of the same name, type and value;
+    /// - contradiction: the same Given and When with conflicting Thens.
+    ///
+    /// An event is *grounded*, and may appear in a Given, once some
+    /// successful scenario whose own Given events are grounded produces an
+    /// event of that name. Only the scenarios of a command slice with a
+    /// declared trigger count. An event that an automation slice lists is
+    /// therefore never grounded, and each one raises a finding on every run
+    /// ([#134](https://github.com/jwilger/eventcore/issues/134)).
+    ///
+    /// Many findings are questions with a legitimate answer. A value the
+    /// command computes, such as a due date, has no direct source, and is
+    /// reported on every run because a finding cannot be acknowledged
+    /// ([#110](https://github.com/jwilger/eventcore/issues/110)). A command
+    /// with properties that is triggered by a screen always raises a finding
+    /// ([#98](https://github.com/jwilger/eventcore/issues/98)).
+    ///
+    /// At most 500 findings are returned, followed by one that says the limit
+    /// was exceeded.
+    ///
+    /// An empty result means the examples are shaped consistently. It does
+    /// not establish that the Given events of a scenario can occur together,
+    /// that two properties with the same value refer to the same thing, or
+    /// that the business rules are right.
     pub fn check(&self) -> Vec<Finding> {
         self.audit().report.findings
     }
 
-    /// Also ask for an example chain witnessing each individual Given, comparing
-    /// whole parsed records (no wildcards or invented joins). Useful when examples
-    /// deliberately reuse identifiers. A gap can just mean different sample data.
-    /// This does not establish that facts coexist, occur in order or are unique.
+    /// Runs the design check with a stricter pass over Given events.
+    ///
+    /// In addition to the findings of [`Workflow::check`], each Given event
+    /// must match, property for property and value for value, an event
+    /// asserted in the Then of a successful scenario whose own Given events
+    /// are matched in the same way. Use it when the examples are meant to
+    /// chain, so that one scenario's Then is another's Given. When scenarios
+    /// use independent sample data, the extra findings are noise.
+    ///
+    /// A match does not show that the events of a Given occur together, in
+    /// that order, or only once.
     pub fn check_exact_givens(&self) -> Vec<Finding> {
         self.design_report(true).findings
     }
 
-    /// Include direct witnesses without turning them into findings. With
-    /// `exact_givens`, also run the whole-record grounding pass.
+    /// Runs the design check and returns its findings together with the
+    /// direct sources it found.
+    ///
+    /// With `exact_givens` set, the findings are those of
+    /// [`Workflow::check_exact_givens`], and otherwise those of
+    /// [`Workflow::check`]. The sources are the same either way.
     pub fn design_report(&self, exact_givens: bool) -> DesignReport {
         let mut audit = self.audit();
         if !exact_givens {

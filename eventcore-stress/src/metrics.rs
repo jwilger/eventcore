@@ -1,12 +1,15 @@
+//! Latency histograms, counters and the printed report.
+
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use hdrhistogram::Histogram;
 
-/// Per-task metrics collector. Each spawned task owns one of these to avoid
-/// contention on the histogram. After the task finishes, its metrics are sent
-/// back via a channel for merging.
+/// The measurements of one task.
+///
+/// Each task owns its collector, so recording takes no lock, and sends it to
+/// the runner for merging when it finishes.
 pub struct TaskMetrics {
     histogram: Histogram<u64>,
     successes: u64,
@@ -15,6 +18,8 @@ pub struct TaskMetrics {
 }
 
 impl TaskMetrics {
+    /// Creates an empty collector whose histogram holds latencies up to 60
+    /// seconds at three significant figures.
     pub fn new() -> Self {
         Self {
             // 3 significant figures, max value 60 seconds in microseconds
@@ -25,6 +30,8 @@ impl TaskMetrics {
         }
     }
 
+    /// Records one operation. A latency above 60 seconds is left out of the
+    /// histogram and still counted as a success or an error.
     pub fn record(&mut self, latency: Duration, success: bool, retries: u64) {
         let micros = latency.as_micros() as u64;
         let _ = self.histogram.record(micros);
@@ -37,7 +44,7 @@ impl TaskMetrics {
     }
 }
 
-/// Merged metrics from all tasks in a scenario run.
+/// The measurements of all tasks in one scenario run, merged.
 pub struct StressMetrics {
     histogram: Histogram<u64>,
     pub successes: u64,
@@ -46,28 +53,33 @@ pub struct StressMetrics {
 }
 
 impl StressMetrics {
+    /// Returns the number of operations, successful or not.
     pub fn total(&self) -> u64 {
         self.successes + self.errors
     }
 
+    /// Returns the median latency in microseconds.
     pub fn p50(&self) -> u64 {
         self.histogram.value_at_quantile(0.50)
     }
 
+    /// Returns the 95th percentile latency in microseconds.
     pub fn p95(&self) -> u64 {
         self.histogram.value_at_quantile(0.95)
     }
 
+    /// Returns the 99th percentile latency in microseconds.
     pub fn p99(&self) -> u64 {
         self.histogram.value_at_quantile(0.99)
     }
 
+    /// Returns the highest recorded latency in microseconds.
     pub fn max(&self) -> u64 {
         self.histogram.max()
     }
 }
 
-/// Merge multiple per-task metrics into a single StressMetrics.
+/// Merges the collectors of all tasks into one set of measurements.
 pub fn merge_task_metrics(tasks: Vec<TaskMetrics>) -> StressMetrics {
     let mut merged = Histogram::<u64>::new_with_max(60_000_000, 3).expect("valid histogram config");
     let mut successes = 0u64;
@@ -91,7 +103,10 @@ pub fn merge_task_metrics(tasks: Vec<TaskMetrics>) -> StressMetrics {
     }
 }
 
-/// Final report for a stress test scenario.
+/// The result of one scenario, printed through its `Display` implementation.
+///
+/// `correctness_passed` is `None` for a scenario that checks no invariant, in
+/// which case the report has no `Correctness` line.
 pub struct MetricsReport {
     pub scenario_name: String,
     pub backend: String,
@@ -142,16 +157,19 @@ impl fmt::Display for MetricsReport {
     }
 }
 
-/// Shared retry counter using atomics. Clone-friendly because the inner
-/// AtomicU64 is behind an Arc.
+/// A `MetricsHook` that counts retries made by `execute`.
+///
+/// Clones share one counter.
 #[derive(Clone)]
 pub struct RetryCounter(pub std::sync::Arc<AtomicU64>);
 
 impl RetryCounter {
+    /// Creates a counter at zero.
     pub fn new() -> Self {
         Self(std::sync::Arc::new(AtomicU64::new(0)))
     }
 
+    /// Returns the number of retries counted so far.
     pub fn count(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
     }

@@ -1,37 +1,66 @@
-//! Procedural macros for the EventCore event sourcing library.
+//! Procedural macros for [EventCore], the event sourcing library in the
+//! `eventcore` crate.
 //!
-//! This crate provides the `#[derive(Command)]` macro, which generates a
-//! `CommandStreams` trait implementation for a command struct. The generated
-//! implementation's `stream_declarations()` method returns every `StreamId`
-//! field annotated with `#[stream]`, declaring the event streams that the
-//! command reads and writes within a single atomic consistency boundary.
+//! Applications do not depend on this crate. The `macros` feature of
+//! `eventcore`, which is on by default, re-exports
+//! [`#[derive(Command)]`](derive@Command) as `eventcore::Command`, and the
+//! code every macro here generates names its traits and types through
+//! `::eventcore::` paths. A crate that uses these macros must therefore depend
+//! on `eventcore` under that name; depending on `eventcore-macros` and
+//! `eventcore-types` alone does not compile.
 //!
-//! # Usage
+//! ```
+//! use eventcore::{Command, CommandStreams, StreamId};
 //!
-//! Annotate a command struct with `#[derive(Command)]` and mark each
-//! `StreamId` field that participates in the consistency boundary with
-//! `#[stream]`:
-//!
-//! ```no_run
-//! use eventcore::{Command, StreamId};
-//!
+//! // A loan reads and writes two streams: the copy's and the member's.
 //! #[derive(Command)]
-//! pub struct TransferFunds {
+//! struct LendCopy {
 //!     #[stream]
-//!     pub source_account: StreamId,
+//!     copy: StreamId,
 //!     #[stream]
-//!     pub destination_account: StreamId,
-//!     pub amount: u64,
+//!     member: StreamId,
 //! }
+//!
+//! let command = LendCopy {
+//!     copy: StreamId::try_new("copy-7").expect("valid stream id"),
+//!     member: StreamId::try_new("member-12").expect("valid stream id"),
+//! };
+//! assert_eq!(command.stream_declarations().len(), 2);
 //! ```
 //!
-//! # Requirements
+//! # Macros
 //!
-//! - The derive target must be a struct with named fields (tuple structs are not
-//!   supported).
-//! - At least one field must carry the `#[stream]` attribute.
-//! - Every `#[stream]`-annotated field must have type `StreamId` (or
-//!   `eventcore::StreamId`).
+//! | Macro | Feature | Purpose |
+//! | --- | --- | --- |
+//! | [`#[derive(Command)]`](derive@Command) with `#[stream]` | none | Implements `CommandStreams` from the fields that name a command's streams |
+//! | [`#[derive(StreamIdentity)]`](derive@StreamIdentity) | `experimental-modeling` | Lets a newtype around a `StreamId` name a stream in a modeled command |
+//! | [`#[derive(ModelInput)]`](derive@ModelInput), [`ModelCommand`](derive@ModelCommand), [`ModelEvent`](derive@ModelEvent), [`ModelState`](derive@ModelState), [`ModelReadModel`](derive@ModelReadModel), [`ModelEffect`](derive@ModelEffect), [`ModelOutput`](derive@ModelOutput) with `#[model(...)]` | `experimental-modeling` | Declare the fields of a modeled component and generate its builder |
+//! | [`mapping!`] | `experimental-modeling` | Declares how one modeled field is computed from others |
+//!
+//! `require!`, the macro that turns a failed condition into a refusal inside a
+//! command, is a declarative macro defined in `eventcore` itself and is
+//! documented there.
+//!
+//! # Feature flags
+//!
+//! | Feature | Default | Effect |
+//! | --- | --- | --- |
+//! | `experimental-modeling` | Off | Compiles the modeling derives and [`mapping!`]. Turn it on through the `experimental-modeling` feature of `eventcore`, which also provides the `eventcore::model` module the generated code needs |
+//!
+//! Everything behind `experimental-modeling` is outside EventCore's
+//! compatibility guarantee and may change or disappear in any release. The
+//! guide chapter [What experimental means] states the policy.
+//!
+//! # Further reading
+//!
+//! [Streams and consistency boundaries] explains what declaring a stream
+//! commits a command to, and [The modeling layer and model check] is the guide
+//! to the experimental macros.
+//!
+//! [EventCore]: https://docs.rs/eventcore
+//! [What experimental means]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/experimental/overview.md
+//! [Streams and consistency boundaries]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/streams.md
+//! [The modeling layer and model check]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/experimental/modeling.md
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -48,15 +77,121 @@ use syn::{
     parse::{Parse, ParseStream},
 };
 
-/// Entry point for `#[derive(Command)]`.
+/// Derives [`CommandStreams`] for a command struct from its `#[stream]` fields.
 ///
-/// Generates a `CommandStreams` implementation for the annotated struct. Every
-/// `StreamId` field marked with `#[stream]` is
-/// included in the generated `stream_declarations()` return value, establishing
-/// the command's atomic consistency boundary.
+/// A command declares the streams that form its consistency boundary:
+/// [`execute`] reads every declared stream before the command decides, and
+/// the append succeeds only if none of them has changed since. Mark each
+/// [`StreamId`] field that names such a stream with `#[stream]` and the derive
+/// writes the `CommandStreams` implementation that reports them. The decision
+/// itself is a [`CommandLogic`] implementation you write by hand.
 ///
-/// See the [crate-level documentation](self) for requirements and a usage
-/// example.
+/// Applications use this derive as `eventcore::Command`.
+///
+/// # Examples
+///
+/// ```
+/// use eventcore::{Command, CommandStreams, StreamId};
+///
+/// #[derive(Command)]
+/// struct LendCopy {
+///     #[stream]
+///     copy: StreamId,
+///     #[stream]
+///     member: StreamId,
+///     loan_days: u64,
+/// }
+///
+/// let copy = StreamId::try_new("copy-7").expect("valid stream id");
+/// let member = StreamId::try_new("member-12").expect("valid stream id");
+/// let command = LendCopy {
+///     copy: copy.clone(),
+///     member: member.clone(),
+///     loan_days: 21,
+/// };
+///
+/// let declared: Vec<StreamId> = command.stream_declarations().iter().cloned().collect();
+/// assert_eq!(declared, [copy, member]);
+/// # assert_eq!(command.loan_days, 21);
+/// ```
+///
+/// # The `#[stream]` attribute
+///
+/// `#[stream]` is written bare, on a named field, and takes no arguments.
+/// The field's type must be spelled `StreamId`, alone or behind a path made
+/// only of the segments `eventcore`, `crate`, `self` and `super`, such as
+/// `eventcore::StreamId`. The derive compares the tokens of the type and does
+/// not resolve them, so a type alias, `eventcore_types::StreamId`,
+/// `Option<StreamId>`, `Vec<StreamId>` and `&StreamId` are all rejected.
+/// Fields without the attribute are ignored, and at least one field must
+/// carry it.
+///
+/// # What is generated
+///
+/// The derive generates one `impl ::eventcore::CommandStreams` block for the
+/// struct. Its `stream_declarations` method clones the marked fields in the order the
+/// struct declares them and returns them as [`StreamDeclarations`]. Two
+/// marked fields that hold the same stream ID at run time declare that stream
+/// once, at the position of the first. Nothing else is generated: the struct
+/// gets no constructor and no `CommandLogic` implementation.
+///
+/// The set of streams is fixed by the command's field values. A command that
+/// learns of further streams from the events it reads adds them with a
+/// [`StreamResolver`], and a command whose streams are held in a collection
+/// implements `CommandStreams` by hand.
+///
+/// # Restrictions
+///
+/// The struct cannot have type, lifetime or const parameters. The
+/// implementation is written for the bare type name, so a generic struct
+/// fails with rustc's own error E0107 (missing generics) at the derive and
+/// with no EventCore message
+/// ([#119](https://github.com/jwilger/eventcore/issues/119)):
+///
+/// ```compile_fail,E0107
+/// use eventcore::{Command, StreamId};
+///
+/// #[derive(Command)]
+/// struct Tagged<T> {
+///     #[stream]
+///     copy: StreamId,
+///     tag: T,
+/// }
+/// ```
+///
+/// The [crate-level requirement](crate) to depend on `eventcore` under that
+/// name applies here. With the dependency renamed or missing, the derive
+/// fails with an unresolved path error (E0433).
+///
+/// # Compile errors
+///
+/// Each message is reported at the struct's name unless the table says
+/// otherwise.
+///
+/// | Message | Cause |
+/// | --- | --- |
+/// | `EventCore: #[derive(Command)] can only be applied to structs, not enums or unions` | The derive is on an enum or a union |
+/// | `EventCore: #[derive(Command)] requires named fields; tuple structs are not supported` | The struct is a tuple struct or a unit struct |
+/// | `EventCore: #[derive(Command)] requires at least one #[stream] StreamId field; add #[stream] to your StreamId member` | No field carries `#[stream]` |
+/// | `EventCore: #[stream] fields must have type eventcore::StreamId` | Reported at the field: its type is not spelled as described above |
+/// | `EventCore: #[stream] does not accept parameters` | Reported at the attribute: it was written as `#[stream(...)]` or `#[stream = ...]` |
+///
+/// ```compile_fail
+/// use eventcore::{Command, StreamId};
+///
+/// #[derive(Command)]
+/// struct AcquireCopy {
+///     copy: StreamId, // no #[stream] field
+///     title: String,
+/// }
+/// ```
+///
+/// [`CommandStreams`]: https://docs.rs/eventcore/latest/eventcore/trait.CommandStreams.html
+/// [`CommandLogic`]: https://docs.rs/eventcore/latest/eventcore/trait.CommandLogic.html
+/// [`StreamDeclarations`]: https://docs.rs/eventcore/latest/eventcore/struct.StreamDeclarations.html
+/// [`StreamResolver`]: https://docs.rs/eventcore/latest/eventcore/trait.StreamResolver.html
+/// [`StreamId`]: https://docs.rs/eventcore/latest/eventcore/struct.StreamId.html
+/// [`execute`]: https://docs.rs/eventcore/latest/eventcore/fn.execute.html
 #[proc_macro_derive(Command, attributes(stream))]
 pub fn command(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -196,6 +331,43 @@ fn is_eventcore_stream_id(path: &Path) -> bool {
         })
 }
 
+/// Derives `eventcore::model::StreamIdentity` for a newtype that wraps a
+/// stream identifier.
+///
+/// **Experimental.** Requires the `experimental-modeling` feature and is
+/// outside EventCore's compatibility guarantee.
+///
+/// A `#[stream]` field of a [modeled command](derive@ModelCommand) may have
+/// any type that implements `StreamIdentity`. Wrapping `StreamId` in one
+/// newtype per kind of stream makes a copy's stream and a member's stream
+/// different Rust types, so a mapping cannot route one into the other.
+///
+/// The derive accepts a struct with exactly one field, named or unnamed,
+/// whose type implements `StreamIdentity` (`StreamId` does, and so does
+/// another derived newtype). The generated `as_stream_id` returns the inner
+/// value's stream ID.
+///
+/// ```
+/// use eventcore::model::StreamIdentity as _;
+/// use eventcore::{StreamId, StreamIdentity};
+///
+/// #[derive(StreamIdentity)]
+/// struct CopyStream(StreamId);
+///
+/// let copy = CopyStream(StreamId::try_new("copy-7").expect("valid stream id"));
+/// assert_eq!(copy.as_stream_id().as_ref(), "copy-7");
+/// ```
+///
+/// # Compile errors
+///
+/// | Message | Cause |
+/// | --- | --- |
+/// | `EventCore: #[derive(StreamIdentity)] does not support generic owners` | The struct has generic parameters |
+/// | `EventCore: #[derive(StreamIdentity)] requires a single-field newtype` | The struct has no field or more than one |
+/// | `EventCore: #[derive(StreamIdentity)] can only be applied to structs` | The derive is on an enum or a union |
+///
+/// A field whose type does not implement `StreamIdentity` fails with rustc's
+/// trait-bound error E0277 at the derive.
 #[cfg(feature = "experimental-modeling")]
 #[proc_macro_derive(StreamIdentity)]
 pub fn stream_identity(input: TokenStream) -> TokenStream {
@@ -257,7 +429,26 @@ fn expand_stream_identity(input: &DeriveInput) -> syn::Result<TokenStream2> {
     })
 }
 
-/// Derives a modeled input. A raw value needs an explicit origin:
+/// Derives a modeled input: a struct whose fields enter the model from
+/// outside it.
+///
+/// **Experimental.** Requires the `experimental-modeling` feature and is
+/// outside EventCore's compatibility guarantee.
+///
+/// An input is where a form submission, a session or a generated identifier
+/// first becomes modeled data. The derive implements the marker trait
+/// `eventcore::model::ModelInput` and generates the builder described under
+/// [What every modeling derive generates](#what-every-modeling-derive-generates).
+///
+/// # Field markers
+///
+/// `#[model(origin)]` declares that a field's value comes from outside the
+/// model. It makes the field a root, which the model check accepts without a
+/// mapping, and gives its builder setter a parameter of the field's own type.
+/// The marker may carry one of four labels, `origin = external`, `actor`,
+/// `session` or `generated`. A label documents the source for the reader: the
+/// derive checks its spelling and otherwise ignores it. `origin` is accepted
+/// only by this derive.
 ///
 /// ```
 /// #[derive(eventcore::ModelInput)]
@@ -268,7 +459,9 @@ fn expand_stream_identity(input: &DeriveInput) -> syn::Result<TokenStream2> {
 /// let _ = Payload::model_builder().amount(42);
 /// ```
 ///
-/// Without one the setter requires `IntoFieldValue` for that field:
+/// A field without `origin` is not a root. Its setter accepts only a value
+/// produced for that exact field, which a [`mapping!`] returns, so passing a
+/// plain value fails with E0277 (`IntoFieldValue` is not implemented):
 ///
 /// ```compile_fail,E0277
 /// #[derive(eventcore::ModelInput)]
@@ -277,42 +470,346 @@ fn expand_stream_identity(input: &DeriveInput) -> syn::Result<TokenStream2> {
 /// }
 /// let _ = Payload::model_builder().amount(42);
 /// ```
+///
+/// `#[model(assumption = "name")]` is accepted by every modeling derive
+/// except [`ModelState`](derive@ModelState). It
+/// records that the field's value is produced where the modeling layer cannot
+/// follow, under a name that the model check must be told to allow
+/// (`CheckOptions::allow_assumption`). The name must be a non-blank string
+/// literal, and one name can mark only one field
+/// ([#114](https://github.com/jwilger/eventcore/issues/114)). The setter of
+/// an assumed field still takes only a value made for that field, and the
+/// only way to make one is the hidden `FieldValue::from_value`
+/// ([#113](https://github.com/jwilger/eventcore/issues/113)).
+///
+/// A field carries at most one `#[model(...)]` marker.
+///
+/// # What every modeling derive generates
+///
+/// Applied to a struct with named fields, each of `ModelInput`,
+/// [`ModelCommand`](derive@ModelCommand), [`ModelEvent`](derive@ModelEvent),
+/// [`ModelState`](derive@ModelState),
+/// [`ModelReadModel`](derive@ModelReadModel),
+/// [`ModelEffect`](derive@ModelEffect) and
+/// [`ModelOutput`](derive@ModelOutput) generates:
+///
+/// - An implementation of the trait of the same name in `eventcore::model`.
+/// - `Type::model_builder()`, which returns a builder with one setter per
+///   field, named after the field. Each setter can be called once, and
+///   `build()` exists only when every field has been set, so a forgotten
+///   field is the compile error E0599 (no method named `build`). `build()`
+///   returns `eventcore::model::Modeled<Type>`, or `ModeledCommand<Type>` for
+///   a `ModelCommand`. The builder is a hidden struct named `<Type>Builder`,
+///   declared beside the type, so that name must be free.
+/// - Hidden items that [`mapping!`] uses: a module named
+///   `__eventcore_model_<type name in lowercase>` holding one marker type per
+///   field, and associated functions whose names start with
+///   `__eventcore_model_`. Two modeled types in one module whose names
+///   differ only in case, such as `FooBar` and `Foobar`, collide on that
+///   module name.
+/// - With the `experimental-model-check` feature of `eventcore`, one
+///   registered descriptor per field for `eventcore::model::check` to read.
+///   Without that feature nothing is registered. A descriptor identifies its
+///   field as `Type.field` by the type's bare name, so two modeled types
+///   with the same name in different modules fail the check with `ECM002`.
+///
+/// # Restrictions shared by the modeling derives
+///
+/// The type cannot be generic. Declare it at module level: the generated
+/// marker module reaches the field types through `use super::*`, which does
+/// not see types local to a function body, so a modeled struct declared there
+/// with such a field type fails with `cannot find type`
+/// ([#118](https://github.com/jwilger/eventcore/issues/118)).
+///
+/// `#[model(...)]` belongs on named struct fields only, and every modeling
+/// derive rejects it on the type itself, on enum variants and on variant
+/// payloads. `#[stream]` is registered only by
+/// [`ModelCommand`](derive@ModelCommand), which rejects it in the same
+/// places. Under any other modeling derive rustc rejects it first, with
+/// `cannot find attribute `stream` in this scope`.
+///
+/// # Compile errors
+///
+/// | Message | Cause |
+/// | --- | --- |
+/// | `EventCore: modeled component owners cannot be generic in the experimental API` | The type has generic parameters |
+/// | `EventCore: this modeled component derive requires a named struct` | The derive is on an enum (other than `ModelEvent` or `ModelEffect`) or a union |
+/// | `EventCore: modeled component builders require named fields; use a named payload struct for enum variants` | The struct is a tuple struct or a unit struct |
+/// | `EventCore: model and stream markers require a named struct field` | `#[model(...)]`, or under `ModelCommand` `#[stream]`, is on the type, an enum variant or a variant payload |
+/// | `expected attribute arguments in parentheses: #[model(...)]` | The attribute is the bare `#[model]` |
+/// | `expected string literal` | The assumption name is not quoted, as in `assumption = name` |
+/// | `EventCore: only one model marker is allowed per field` | A field has two markers, in one attribute or in two |
+/// | `EventCore: expected a model marker` | The attribute is the empty `#[model()]` |
+/// | `EventCore: unknown model marker` | The marker is none of `origin`, `assumption`, `default`, `constant`, `absence` |
+/// | `EventCore: origin requires ModelInput` | `origin` is used with another derive |
+/// | `EventCore: expected external, actor, session, or generated origin` | `origin = ...` names another label |
+/// | `EventCore: assumption name cannot be blank` | `assumption = ""` or only whitespace |
+/// | `EventCore: initialization recipes require ModelState` | `default`, `constant` or `absence` is used with another derive |
 #[cfg(feature = "experimental-modeling")]
 #[proc_macro_derive(ModelInput, attributes(model))]
 pub fn model_input(input: TokenStream) -> TokenStream {
     model_component(input, ModelComponentKind::Input)
 }
 
+/// Derives a modeled command: a command whose fields each have a declared
+/// source and whose streams are declared with `#[stream]`.
+///
+/// **Experimental.** Requires the `experimental-modeling` feature and is
+/// outside EventCore's compatibility guarantee.
+///
+/// The derive generates what [`ModelInput`](derive@ModelInput#what-every-modeling-derive-generates)
+/// describes, with two differences. The builder's `build()` returns
+/// `eventcore::model::ModeledCommand<Type>`, the value to pass to `execute`
+/// once the type implements `ModelCommandLogic`. And the derive implements
+/// `CommandStreams` from the `#[stream]` fields, as
+/// [`#[derive(Command)]`](derive@Command) does, so do not derive both on one
+/// type.
+///
+/// A `#[stream]` field here may have any type that implements
+/// `eventcore::model::StreamIdentity`: `StreamId` itself or a newtype that
+/// [derives it](derive@StreamIdentity). At least one field must carry the
+/// attribute, each field may carry it once, and it takes no arguments. Two
+/// stream fields that hold the same stream ID at run time declare it once.
+///
+/// No field of a command is a root, so every field needs a [`mapping!`] that
+/// targets it, or a `#[model(assumption = "...")]` marker.
+///
+/// ```
+/// use eventcore::{CommandStreams, ModelCommand, ModelInput, StreamId, mapping};
+///
+/// #[derive(ModelInput)]
+/// struct AcquisitionForm {
+///     #[model(origin = external)]
+///     copy: StreamId,
+///     #[model(origin = external)]
+///     title: String,
+/// }
+///
+/// #[derive(ModelCommand)]
+/// struct AcquireCopy {
+///     #[stream]
+///     copy: StreamId,
+///     title: String,
+/// }
+///
+/// mapping! { FormCopy: AcquisitionForm.copy => AcquireCopy.copy using clone; }
+/// mapping! { FormTitle: AcquisitionForm.title => AcquireCopy.title using clone; }
+///
+/// fn main() {
+///     let form = AcquisitionForm::model_builder()
+///         .copy(StreamId::try_new("copy-7").expect("valid stream id"))
+///         .title("Dune".to_owned())
+///         .build();
+///
+///     // Each setter takes only the value a mapping produced for that field.
+///     let command = AcquireCopy::model_builder()
+///         .copy(FormCopy::apply(form.as_ref()))
+///         .title(FormTitle::apply(form.as_ref()))
+///         .build();
+///
+///     assert_eq!(command.stream_declarations().len(), 1);
+///     assert_eq!(command.as_ref().title, "Dune");
+/// }
+/// ```
+///
+/// # Compile errors
+///
+/// In addition to the [shared errors](derive@ModelInput#compile-errors):
+///
+/// | Message | Cause |
+/// | --- | --- |
+/// | `EventCore: #[derive(ModelCommand)] requires at least one #[stream] semantic stream field` | No field carries `#[stream]` |
+/// | `EventCore: duplicate #[stream] marker` | One field carries `#[stream]` twice |
+/// | `EventCore: #[stream] does not accept parameters` | The attribute was written with arguments |
+///
+/// A `#[stream]` field whose type does not implement `StreamIdentity` fails
+/// with rustc's trait-bound error E0277.
 #[cfg(feature = "experimental-modeling")]
 #[proc_macro_derive(ModelCommand, attributes(model, stream))]
 pub fn model_command(input: TokenStream) -> TokenStream {
     model_component(input, ModelComponentKind::Command)
 }
 
+/// Derives a modeled event: an event type whose fields each have a declared
+/// source.
+///
+/// **Experimental.** Requires the `experimental-modeling` feature and is
+/// outside EventCore's compatibility guarantee.
+///
+/// The derive implements the marker trait `eventcore::model::ModelEvent`. It
+/// does not implement `Event`, which the type still needs to be stored: write
+/// that implementation, and the `serde` derives it requires, as for any other
+/// event.
+///
+/// On a struct with named fields the derive generates what
+/// [`ModelInput`](derive@ModelInput#what-every-modeling-derive-generates)
+/// describes. No event field is a root, so each needs a [`mapping!`] that
+/// targets it or a `#[model(assumption = "...")]` marker.
+///
+/// On an enum, every variant must be a unit variant or carry exactly one
+/// unnamed payload. The derive generates no builder. It generates one
+/// constructor per variant, `Type::model_variant_<variant name in lowercase>`,
+/// which returns `Modeled<Type>`. The constructor of a payload variant takes
+/// the value a mapping produced for that variant, and the variant counts as
+/// one modeled field named `Type.Variant` that can be the target of a mapping
+/// and never a source. Unit variants take no argument and register no field.
+///
+/// ```
+/// use eventcore::{ModelEvent, ModelInput, mapping};
+///
+/// #[derive(ModelInput)]
+/// struct ReturnDesk {
+///     #[model(origin = external)]
+///     barcode: String,
+/// }
+///
+/// #[derive(Debug, PartialEq, ModelEvent)]
+/// enum CopyEvent {
+///     Returned(String),
+///     Withdrawn,
+/// }
+///
+/// mapping! { ReturnedBarcode: ReturnDesk.barcode => CopyEvent.Returned using clone; }
+///
+/// fn main() {
+///     let desk = ReturnDesk::model_builder().barcode("copy-7".to_owned()).build();
+///
+///     let returned = CopyEvent::model_variant_returned(ReturnedBarcode::apply(desk.as_ref()));
+///     assert_eq!(returned.into_inner(), CopyEvent::Returned("copy-7".to_owned()));
+///
+///     let withdrawn = CopyEvent::model_variant_withdrawn();
+///     assert_eq!(withdrawn.into_inner(), CopyEvent::Withdrawn);
+/// }
+/// ```
+///
+/// # Compile errors
+///
+/// In addition to the [shared errors](derive@ModelInput#compile-errors):
+///
+/// | Message | Cause |
+/// | --- | --- |
+/// | `EventCore: modeled enum variants must be unit variants or have one typed payload; use a named payload struct for multiple fields` | A variant has named fields or more than one unnamed field |
 #[cfg(feature = "experimental-modeling")]
 #[proc_macro_derive(ModelEvent, attributes(model))]
 pub fn model_event(input: TokenStream) -> TokenStream {
     model_component(input, ModelComponentKind::Event)
 }
 
+/// Derives a modeled command state: the state a modeled command folds its
+/// events into, with a declared starting value for every field.
+///
+/// **Experimental.** Requires the `experimental-modeling` feature and is
+/// outside EventCore's compatibility guarantee.
+///
+/// The derive implements `eventcore::model::ModelState`, whose `initial()`
+/// builds the state a command has before it has seen any event, and generates
+/// the builder that
+/// [`ModelInput`](derive@ModelInput#what-every-modeling-derive-generates)
+/// describes for the states that follow.
+///
+/// Every field must carry exactly one of three markers, which only this
+/// derive accepts:
+///
+/// | Marker | Initial value | Field type |
+/// | --- | --- | --- |
+/// | `#[model(default)]` | `Default::default()` | Must implement `Default` |
+/// | `#[model(constant)]` | `Default::default()`; it behaves exactly as `default` and takes no value | Must implement `Default` |
+/// | `#[model(absence)]` | `None` | Must be an `Option` |
+///
+/// State fields are roots: the model check accepts them without a mapping. A
+/// [`mapping!`] that targets one declares how an event changes it.
+///
+/// ```
+/// use eventcore::ModelState;
+/// use eventcore::model::ModelState as _;
+///
+/// #[derive(ModelState)]
+/// struct ShelfState {
+///     #[model(absence)]
+///     title: Option<String>,
+///     #[model(default)]
+///     times_lent: u32,
+/// }
+///
+/// fn main() {
+///     let state = ShelfState::initial();
+///     assert_eq!(state.as_ref().title, None);
+///     assert_eq!(state.as_ref().times_lent, 0);
+/// }
+/// ```
+///
+/// # Compile errors
+///
+/// In addition to the [shared errors](derive@ModelInput#compile-errors):
+///
+/// | Message | Cause |
+/// | --- | --- |
+/// | `EventCore: #[derive(ModelState)] requires #[model(default)], #[model(absence)], or #[model(constant)] on every field` | A field has no marker, or has `assumption`, which a state field cannot use |
+///
+/// `#[model(absence)]` on a field that is not an `Option` fails with rustc's
+/// mismatched-types error E0308 at the field, and `default` on a type without
+/// `Default` fails with E0277.
 #[cfg(feature = "experimental-modeling")]
 #[proc_macro_derive(ModelState, attributes(model))]
 pub fn model_state(input: TokenStream) -> TokenStream {
     model_component(input, ModelComponentKind::State)
 }
 
+/// Derives a modeled read model: the data a modeled projection maintains.
+///
+/// **Experimental.** Requires the `experimental-modeling` feature and is
+/// outside EventCore's compatibility guarantee.
+///
+/// The derive implements the marker trait `eventcore::model::ModelReadModel`
+/// and generates what
+/// [`ModelInput`](derive@ModelInput#what-every-modeling-derive-generates)
+/// describes. It accepts a struct with named fields and the
+/// `#[model(assumption = "...")]` marker only.
+///
+/// No read-model field is a root. A field that an effect updates from its own
+/// earlier value needs two mappings: one that uses `previous(Type.field)` as
+/// a source, and one without any `previous` source that supplies the starting
+/// value. [`mapping!`] shows the pair.
 #[cfg(feature = "experimental-modeling")]
 #[proc_macro_derive(ModelReadModel, attributes(model))]
 pub fn model_read_model(input: TokenStream) -> TokenStream {
     model_component(input, ModelComponentKind::ReadModel)
 }
 
+/// Derives a modeled effect: the change one event makes to a read model.
+///
+/// **Experimental.** Requires the `experimental-modeling` feature and is
+/// outside EventCore's compatibility guarantee.
+///
+/// The derive implements the marker trait `eventcore::model::ModelEffect`. On
+/// a struct with named fields it generates what
+/// [`ModelInput`](derive@ModelInput#what-every-modeling-derive-generates)
+/// describes; on an enum it follows the rules and generates the
+/// `model_variant_*` constructors that [`ModelEvent`](derive@ModelEvent)
+/// documents. It accepts the `#[model(assumption = "...")]` marker only, and
+/// no effect field is a root.
+///
+/// To apply an effect through `InMemoryProjectionSink`, also implement
+/// `eventcore::model::ModelEffectApplication` for it by hand.
 #[cfg(feature = "experimental-modeling")]
 #[proc_macro_derive(ModelEffect, attributes(model))]
 pub fn model_effect(input: TokenStream) -> TokenStream {
     model_component(input, ModelComponentKind::Effect)
 }
 
+/// Derives a modeled output: what a screen or an API response shows, rendered
+/// from a read model.
+///
+/// **Experimental.** Requires the `experimental-modeling` feature and is
+/// outside EventCore's compatibility guarantee.
+///
+/// The derive implements the marker trait `eventcore::model::ModelOutput` and
+/// generates what
+/// [`ModelInput`](derive@ModelInput#what-every-modeling-derive-generates)
+/// describes. It accepts a struct with named fields and the
+/// `#[model(assumption = "...")]` marker only, and no output field is a root.
+/// A model with no output field at all draws the warning `ECM101` from the
+/// model check.
 #[cfg(feature = "experimental-modeling")]
 #[proc_macro_derive(ModelOutput, attributes(model))]
 pub fn model_output(input: TokenStream) -> TokenStream {
@@ -861,9 +1358,150 @@ fn marker_visibility(visibility: &syn::Visibility) -> TokenStream2 {
     }
 }
 
-/// Defines one executable field-to-field mapping for the experimental modeled
-/// lane. The mapping implementation is used both by runtime builders and, when
-/// enabled, the information-completeness checker.
+/// Declares how one modeled field is computed from other modeled fields.
+///
+/// **Experimental.** Requires the `experimental-modeling` feature and is
+/// outside EventCore's compatibility guarantee.
+///
+/// A mapping is both the function that produces the field's value at run time
+/// and, with the `experimental-model-check` feature of `eventcore`, a
+/// registered edge of the graph that `eventcore::model::check` validates.
+///
+/// # Syntax
+///
+/// Each invocation declares exactly one mapping and ends with a semicolon:
+///
+/// ```text
+/// mapping! { Name: SOURCES => Owner.field using TRANSFORM; }
+/// ```
+///
+/// `Name` becomes a `pub(crate)` unit struct with one associated function,
+/// `Name::apply`. Mapping names are also identifiers in the model check, so
+/// each must be unique in the program.
+///
+/// `SOURCES` is one `Owner.field`, or a parenthesised, comma-separated list
+/// of them. `Owner` is a path to a type with a modeling derive and `field` is
+/// one of its named fields. A source may be wrapped as
+/// `previous(Owner.field)` to say that the mapping reads the value the field
+/// had before this step. That is how a field is computed from its own earlier
+/// value without forming a cycle. The model check then requires that the field
+/// can also be produced by mappings that use no `previous` source.
+///
+/// The target, `Owner.field`, is a named field of a modeled struct or a
+/// payload variant of a modeled enum. It cannot be wrapped in `previous`.
+///
+/// `TRANSFORM` is one of:
+///
+/// | Transform | Computes | `Name::apply` returns |
+/// | --- | --- | --- |
+/// | `clone` | A clone of the single source field | `FieldValue<Target>` |
+/// | `copy` | A copy of the single source field | `FieldValue<Target>` |
+/// | a function path | The function called with a reference to each source field, in order | `FieldValue<Target>` |
+/// | `try path, error = E` | The same, for a function that returns `Result<T, E>` | `Result<FieldValue<Target>, E>` |
+///
+/// The bare words `clone` and `copy` always select the built-in transforms.
+/// To call a function of your own with one of those names, write a qualified
+/// path such as `domain::clone`.
+///
+/// # What is generated
+///
+/// `Name::apply` takes a reference to the source's owner, or for several
+/// sources one tuple of references to their owners in the order listed. It
+/// returns an `eventcore::model::FieldValue` tagged with the target field,
+/// which the target's builder setter (or `model_variant_*` constructor)
+/// accepts and no other setter does. The struct and the function are
+/// `pub(crate)`, so a modeled value can be assembled only inside the crate
+/// that declares its mappings.
+///
+/// ```
+/// use eventcore::{ModelEffect, ModelInput, ModelReadModel, mapping};
+///
+/// #[derive(ModelInput)]
+/// struct EmptyCatalog {
+///     #[model(origin = generated)]
+///     titles: Vec<String>,
+/// }
+///
+/// #[derive(ModelInput)]
+/// struct Shelving {
+///     #[model(origin = external)]
+///     title: String,
+/// }
+///
+/// #[derive(ModelEffect)]
+/// struct TitleShelved {
+///     title: String,
+/// }
+///
+/// #[derive(ModelReadModel)]
+/// struct Catalog {
+///     titles: Vec<String>,
+/// }
+///
+/// #[derive(Debug, PartialEq)]
+/// struct BlankTitle;
+///
+/// fn non_blank(title: &String) -> Result<String, BlankTitle> {
+///     let title = title.trim();
+///     if title.is_empty() {
+///         return Err(BlankTitle);
+///     }
+///     Ok(title.to_owned())
+/// }
+///
+/// fn with_title(titles: &Vec<String>, title: &String) -> Vec<String> {
+///     let mut titles = titles.clone();
+///     titles.push(title.clone());
+///     titles
+/// }
+///
+/// // A fallible function of one source.
+/// mapping! { ShelvedTitle: Shelving.title => TitleShelved.title using try non_blank, error = BlankTitle; }
+/// // The seed: the catalog's titles without any earlier value.
+/// mapping! { StartEmpty: EmptyCatalog.titles => Catalog.titles using clone; }
+/// // The step: the earlier titles and the effect's title give the new titles.
+/// mapping! {
+///     AddTitle: (previous(Catalog.titles), TitleShelved.title) => Catalog.titles
+///         using with_title;
+/// }
+///
+/// fn main() {
+///     let seed = EmptyCatalog::model_builder().titles(Vec::new()).build();
+///     let catalog = Catalog::model_builder()
+///         .titles(StartEmpty::apply(seed.as_ref()))
+///         .build();
+///
+///     let desk = Shelving::model_builder().title(" Dune ".to_owned()).build();
+///     let effect = TitleShelved::model_builder()
+///         .title(ShelvedTitle::apply(desk.as_ref()).expect("the title is not blank"))
+///         .build();
+///
+///     let catalog = Catalog::model_builder()
+///         .titles(AddTitle::apply((catalog.as_ref(), effect.as_ref())))
+///         .build();
+///     assert_eq!(catalog.as_ref().titles, ["Dune"]);
+/// }
+/// ```
+///
+/// # Compile errors
+///
+/// | Message | Cause |
+/// | --- | --- |
+/// | ``EventCore: expected `using` `` | The word after the target is not `using` |
+/// | ``EventCore: expected `error = ErrorType` `` | The word after the comma in a `try` transform is not `error` |
+/// | ``EventCore: `previous(...)` is only allowed on mapping sources`` | The target is wrapped in `previous` |
+/// | ``EventCore: expected `previous(...)` `` | A source is wrapped in a call with another name |
+/// | ``EventCore: nested `previous(...)` is not supported`` | `previous(previous(...))` |
+/// | `EventCore: invalid previous field reference` | `previous(...)` holds more than one field reference |
+/// | `EventCore: mappings require at least one source field` | The source list is `()` |
+/// | ``EventCore: `using clone` and `using copy` require exactly one source field`` | A built-in transform is used with several sources |
+///
+/// Errors in what a mapping refers to come from rustc. An owner without a
+/// modeling derive, or a field it does not have, fails with an unresolved
+/// name such as `__eventcore_model_get_<field>`. A transform whose result
+/// does not have the target field's type, or whose parameters are not
+/// references to the source fields' types, fails with the mismatched-types
+/// error E0308.
 #[cfg(feature = "experimental-modeling")]
 #[proc_macro]
 pub fn mapping(input: TokenStream) -> TokenStream {

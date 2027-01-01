@@ -1,8 +1,177 @@
-//! Experimental runtime-coupled Event Modeling support.
+//! The experimental modeling layer and model check.
 //!
-//! This module is intentionally feature-gated. Enable `experimental-modeling`
-//! to construct and execute modeled commands, then add
-//! `experimental-model-check` in test targets to run the static checker.
+//! **Everything in this module is experimental.** It exists only with the
+//! `experimental-modeling` feature, the items of the model check only with
+//! `experimental-model-check`, and all of it is outside EventCore's
+//! compatibility guarantee: any release may change or remove it. Pin the
+//! exact EventCore version in a project that uses it. docs.rs does not render
+//! this module ([#100](https://github.com/jwilger/eventcore/issues/100)).
+//!
+//! # What it is for
+//!
+//! An event model is information complete when every piece of data in it can
+//! be traced to where it came from: the title in a catalog comes from an
+//! event, which got it from a command, which got it from a form. The modeling
+//! layer makes each of those arrows a named *mapping* from source fields to
+//! one target field, declared with `mapping!`, which is also the function
+//! that computes the value at run time. The model check reads the declared
+//! fields and mappings and reports every field that no arrow reaches.
+//!
+//! # The modeling layer
+//!
+//! A modeled type derives one of the component derives re-exported at the
+//! crate root: `ModelInput`, `ModelCommand`, `ModelEvent`, `ModelState`,
+//! `ModelReadModel`, `ModelEffect` or `ModelOutput`. Each derive implements
+//! the marker trait of the same name in this module and generates a builder,
+//! `Type::model_builder()`, whose setters accept only a [`FieldValue`]
+//! produced for that exact field. A value that came out of a builder is
+//! wrapped in [`Modeled`], or in [`ModeledCommand`] for a command.
+//!
+//! A modeled command implements [`ModelCommandLogic`] where an ordinary
+//! command implements [`CommandLogic`], and its
+//! [`ModeledCommand`] wrapper is what [`execute`](crate::execute) accepts. A
+//! modeled projection implements [`ModelProjection`] and writes through a
+//! [`ProjectionSink`]; [`checked_projection`] adapts the pair into a
+//! [`Projector`] for [`run_projection`](crate::run_projection).
+//!
+//! ```
+//! use eventcore::model::{ModelCommandLogic, Modeled, ModeledCommand, ModeledEvents};
+//! use eventcore::{
+//!     CommandError, Event, ModelCommand, ModelEvent, ModelInput, ModelState, RetryPolicy,
+//!     StreamId, execute, mapping, require,
+//! };
+//! use eventcore_memory::InMemoryEventStore;
+//! use serde::{Deserialize, Serialize};
+//!
+//! // What the acquisitions desk types in. Both values enter the model here.
+//! #[derive(ModelInput)]
+//! struct AcquisitionForm {
+//!     #[model(origin = external)]
+//!     copy: StreamId,
+//!     #[model(origin = external)]
+//!     title: String,
+//! }
+//!
+//! #[derive(ModelCommand)]
+//! struct AcquireCopy {
+//!     #[stream]
+//!     copy: StreamId,
+//!     title: String,
+//! }
+//!
+//! #[derive(Clone, Serialize, Deserialize, ModelEvent)]
+//! struct CopyAcquired {
+//!     copy: StreamId,
+//!     title: String,
+//! }
+//!
+//! impl Event for CopyAcquired {
+//!     fn stream_id(&self) -> &StreamId {
+//!         &self.copy
+//!     }
+//!
+//!     fn event_type_name() -> &'static str {
+//!         "CopyAcquired"
+//!     }
+//! }
+//!
+//! #[derive(ModelState)]
+//! struct ShelfState {
+//!     #[model(absence)]
+//!     title: Option<String>,
+//! }
+//!
+//! fn recorded_title(title: &str) -> Option<String> {
+//!     Some(title.to_owned())
+//! }
+//!
+//! // One mapping per arrow: form to command, command to event, event to state.
+//! mapping! { FormCopy: AcquisitionForm.copy => AcquireCopy.copy using clone; }
+//! mapping! { FormTitle: AcquisitionForm.title => AcquireCopy.title using clone; }
+//! mapping! { CommandCopy: AcquireCopy.copy => CopyAcquired.copy using clone; }
+//! mapping! { CommandTitle: AcquireCopy.title => CopyAcquired.title using clone; }
+//! mapping! { AcquiredTitle: CopyAcquired.title => ShelfState.title using recorded_title; }
+//!
+//! impl ModelCommandLogic for AcquireCopy {
+//!     type Event = CopyAcquired;
+//!     type State = ShelfState;
+//!
+//!     fn evolve(&self, _state: Modeled<ShelfState>, event: &CopyAcquired) -> Modeled<ShelfState> {
+//!         ShelfState::model_builder()
+//!             .title(AcquiredTitle::apply(event))
+//!             .build()
+//!     }
+//!
+//!     fn decide(
+//!         &self,
+//!         state: Modeled<ShelfState>,
+//!     ) -> Result<ModeledEvents<CopyAcquired>, CommandError> {
+//!         require!(
+//!             state.as_ref().title.is_none(),
+//!             "this copy is already in the library"
+//!         );
+//!         Ok(ModeledEvents::one(
+//!             CopyAcquired::model_builder()
+//!                 .copy(CommandCopy::apply(self))
+//!                 .title(CommandTitle::apply(self))
+//!                 .build(),
+//!         ))
+//!     }
+//! }
+//!
+//! fn acquire(copy: &str, title: &str) -> ModeledCommand<AcquireCopy> {
+//!     let form = AcquisitionForm::model_builder()
+//!         .copy(StreamId::try_new(copy).expect("valid stream id"))
+//!         .title(title.to_owned())
+//!         .build();
+//!     AcquireCopy::model_builder()
+//!         .copy(FormCopy::apply(form.as_ref()))
+//!         .title(FormTitle::apply(form.as_ref()))
+//!         .build()
+//! }
+//!
+//! #[tokio::main]
+//! async fn main() {
+//!     let store = InMemoryEventStore::new();
+//!
+//!     execute(&store, acquire("copy-7", "Dune"), RetryPolicy::new())
+//!         .await
+//!         .expect("the copy is new to the library");
+//!
+//!     // `evolve` rebuilds the state from the stored event, so a repeat is refused.
+//!     let refusal = execute(&store, acquire("copy-7", "Dune"), RetryPolicy::new())
+//!         .await
+//!         .expect_err("the copy is already in the library");
+//!     assert!(matches!(refusal, CommandError::BusinessRuleViolation(_)));
+//! }
+//! ```
+//!
+//! # The model check
+//!
+//! With `experimental-model-check`, each derive and each `mapping!` registers
+//! a descriptor in the program image, and `check` validates the graph that
+//! the descriptors linked into the running binary form. Enable the feature
+//! for tests only, and call `check` from a test.
+//!
+//! A passing check is structural evidence about the declarations and nothing
+//! more. It does not run a mapping, does not show that the application built
+//! its values through the mappings, and says nothing about business rules.
+//! `CheckStatus` states the limits.
+//!
+//! # Known limitations
+//!
+//! Modeled types cannot be generic and must be declared at module level
+//! ([#118](https://github.com/jwilger/eventcore/issues/118)). A
+//! [`ModeledCommand`] does not forward the command-state snapshot methods,
+//! so a modeled command always replays its streams in full. The projector
+//! that [`checked_projection`] returns treats every failure as fatal.
+//! Nothing in EventCore calls [`ModelView::render`].
+//!
+//! The guide chapter [The modeling layer and model check] is the full
+//! description, and [What experimental means] states the policy.
+//!
+//! [The modeling layer and model check]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/experimental/modeling.md
+//! [What experimental means]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/experimental/overview.md
 
 use std::{
     marker::PhantomData,
@@ -24,13 +193,16 @@ use std::collections::{BTreeMap, BTreeSet};
 #[used]
 static EXPERIMENTAL_MODELING_RUNTIME_SENTINEL: &[u8] = b"EVENTCORE_EXPERIMENTAL_MODELING_RUNTIME";
 
-/// A semantic value that identifies an EventCore stream.
+/// A value that names one stream.
 ///
-/// Domain newtypes derive this trait rather than exposing conversion methods for
-/// every possible role. The modeled command derive uses it when declaring the
-/// command's consistency boundary.
+/// A `#[stream]` field of a modeled command may have any type that implements
+/// this trait, which lets an application give each kind of stream its own
+/// newtype. [`StreamId`] implements it, and `#[derive(StreamIdentity)]`
+/// implements it for a single-field struct that wraps another implementor.
+///
+/// **Experimental:** see the [module documentation](self).
 pub trait StreamIdentity {
-    /// Returns the underlying EventCore stream identifier.
+    /// Returns the ID of the stream this value names.
     fn as_stream_id(&self) -> &StreamId;
 }
 
@@ -40,9 +212,15 @@ impl StreamIdentity for StreamId {
     }
 }
 
-/// Marker for a modeled field occurrence.
+/// A type that stands for one field of one modeled type.
+///
+/// The modeling derives generate an implementor for every field, in a hidden
+/// module beside the type. [`FieldValue`] uses it to tie a value to the field
+/// it was produced for. Applications do not implement this trait.
+///
+/// **Experimental:** see the [module documentation](self).
 pub trait ModelField {
-    /// The Rust value carried by the field.
+    /// The field's declared type.
     type Value;
 }
 
@@ -70,7 +248,19 @@ impl<T> Set<T> {
     }
 }
 
-/// A value that has been produced for one exact modeled field occurrence.
+/// A value produced for one particular field of one modeled type.
+///
+/// `Name::apply` of a `mapping!` returns a `FieldValue` tagged with the
+/// mapping's target, and only that field's builder setter accepts it. Passing
+/// it to any other setter is a type error, which is how the builders keep a
+/// value from reaching a field no mapping declared for it.
+///
+/// Mappings are the supported way to obtain one. A field marked
+/// `#[model(assumption = "...")]` has no mapping, and its value can be
+/// wrapped only with a constructor that is hidden from this documentation
+/// ([#113](https://github.com/jwilger/eventcore/issues/113)).
+///
+/// **Experimental:** see the [module documentation](self).
 #[repr(transparent)]
 pub struct FieldValue<F: ModelField> {
     value: F::Value,
@@ -92,17 +282,22 @@ impl<F: ModelField> FieldValue<F> {
         }
     }
 
-    /// Returns the wrapped value.
+    /// Unwraps the value, discarding the tie to its field.
     #[must_use]
     pub fn into_inner(self) -> F::Value {
         self.value
     }
 }
 
-/// Converts a generated mapping result into the exact field expected by a
-/// modeled builder.
+/// The bound on a generated builder setter: a value that can become the
+/// [`FieldValue`] of field `F`.
+///
+/// The only implementor is `FieldValue<F>` itself. A setter called with a
+/// plain value fails with rustc's E0277, naming this trait.
+///
+/// **Experimental:** see the [module documentation](self).
 pub trait IntoFieldValue<F: ModelField> {
-    /// Performs the conversion.
+    /// Converts the value into the field's [`FieldValue`].
     fn into_field_value(self) -> FieldValue<F>;
 }
 
@@ -112,7 +307,20 @@ impl<F: ModelField> IntoFieldValue<F> for FieldValue<F> {
     }
 }
 
-/// A value assembled through a modeled builder.
+/// A modeled value that came out of a generated builder.
+///
+/// `Type::model_builder()...build()` returns `Modeled<Type>`, as do the
+/// `model_variant_*` constructors of a modeled enum and
+/// [`ModelState::initial`]. Read the value through [`AsRef`], and take it out
+/// with [`into_inner`](Self::into_inner) where it leaves the modeled part of
+/// the application. `Modeled<S>` implements [`Default`] for a [`ModelState`]
+/// by calling `S::initial()`.
+///
+/// The wrapper records intent and is not a proof: a constructor hidden from
+/// this documentation wraps any value, and the model check cannot tell
+/// whether a given value was built through mappings.
+///
+/// **Experimental:** see the [module documentation](self).
 #[repr(transparent)]
 pub struct Modeled<T>(T);
 
@@ -124,7 +332,7 @@ impl<T> Modeled<T> {
         Self(value)
     }
 
-    /// Consumes the wrapper at an explicit application boundary.
+    /// Unwraps the value.
     #[must_use]
     pub fn into_inner(self) -> T {
         self.0
@@ -149,18 +357,42 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Modeled<T> {
     }
 }
 
-/// Marker implemented by a modeled input type.
+/// Marks a modeled input: a type whose fields enter the model from outside.
+///
+/// Implemented by `#[derive(ModelInput)]`.
+///
+/// **Experimental:** see the [module documentation](self).
 pub trait ModelInput {}
 
-/// Marker implemented by a modeled command type.
+/// Marks a modeled command.
+///
+/// Implemented by `#[derive(ModelCommand)]`, which also implements
+/// [`CommandStreams`] from the type's `#[stream]` fields.
+///
+/// **Experimental:** see the [module documentation](self).
 pub trait ModelCommand {}
 
-/// Marker implemented by a modeled event type.
+/// Marks a modeled event.
+///
+/// Implemented by `#[derive(ModelEvent)]`. The event type of a
+/// [`ModelCommandLogic`] or a [`ModelProjection`] must implement it together
+/// with [`Event`].
+///
+/// **Experimental:** see the [module documentation](self).
 pub trait ModelEvent {}
 
-/// A modeled state with an executable, modeled initial value.
+/// A modeled command state with a declared starting value.
+///
+/// Implemented by `#[derive(ModelState)]`, which requires every field to say
+/// how it starts: `#[model(default)]` or `#[model(constant)]` for
+/// `Default::default()`, and `#[model(absence)]` for `None`.
+///
+/// **Experimental:** see the [module documentation](self).
 pub trait ModelState: Send + Sized + 'static {
-    /// Produces the initial state through its generated default/absence recipes.
+    /// Returns the state of a command that has seen no events.
+    ///
+    /// [`execute`](crate::execute) starts each attempt of a modeled command
+    /// from this value.
     fn initial() -> Modeled<Self>;
 }
 
@@ -170,32 +402,59 @@ impl<S: ModelState> Default for Modeled<S> {
     }
 }
 
-/// Marker implemented by a modeled projection effect.
+/// Marks a modeled effect: the change one event makes to a read model.
+///
+/// Implemented by `#[derive(ModelEffect)]`. A [`ModelProjection`] turns an
+/// event into an effect, and a [`ProjectionSink`] stores it.
+///
+/// **Experimental:** see the [module documentation](self).
 pub trait ModelEffect: Send + Sized + 'static {}
 
-/// Purely applies an effect to a specific modeled read model.
+/// An effect that can compute the next value of read model `R` from the
+/// previous one.
 ///
-/// This is separate from [`ModelEffect`] so `#[derive(ModelEffect)]` stays a
-/// useful marker derive. Effects that are persisted by
-/// [`InMemoryProjectionSink`] additionally implement this contract.
+/// Implement it by hand for an effect that an [`InMemoryProjectionSink`]
+/// should apply. A sink that writes to a database interprets the effect
+/// itself and does not need it.
+///
+/// **Experimental:** see the [module documentation](self).
 pub trait ModelEffectApplication<R: ModelReadModel>: ModelEffect {
-    /// Applies the effect to the previous modeled read model.
+    /// Returns the read model as it is after this effect, given the read
+    /// model as it was before.
+    ///
+    /// Build the result with the read model's builder and mappings, using
+    /// `previous(...)` sources for fields that carry over.
     fn apply_to(self, previous: Modeled<R>) -> Modeled<R>;
 }
 
-/// Marker implemented by a modeled read model.
+/// Marks a modeled read model.
+///
+/// Implemented by `#[derive(ModelReadModel)]`.
+///
+/// **Experimental:** see the [module documentation](self).
 pub trait ModelReadModel {}
 
-/// Marker implemented by a modeled output value.
+/// Marks a modeled output: what a screen or an API response shows.
+///
+/// Implemented by `#[derive(ModelOutput)]`.
+///
+/// **Experimental:** see the [module documentation](self).
 pub trait ModelOutput {}
 
-/// Events produced by a modeled command.
+/// The events a modeled command decided to record.
+///
+/// [`ModelCommandLogic::decide`] returns this where
+/// [`CommandLogic::handle`] returns [`NewEvents`]. It accepts only events
+/// wrapped in [`Modeled`], so each one came out of a builder. The events are
+/// appended in the order they were added.
+///
+/// **Experimental:** see the [module documentation](self).
 pub struct ModeledEvents<E: Event> {
     events: Vec<Modeled<E>>,
 }
 
 impl<E: Event> ModeledEvents<E> {
-    /// Produces one modeled event.
+    /// Creates a list that holds one event.
     #[must_use]
     pub fn one(event: Modeled<E>) -> Self {
         Self {
@@ -203,13 +462,16 @@ impl<E: Event> ModeledEvents<E> {
         }
     }
 
-    /// Produces no event for an explicit domain reason.
+    /// Creates an empty list, for a command that finds nothing to record.
+    ///
+    /// The reason documents the decision at the call site. It is not stored
+    /// or logged.
     #[must_use]
     pub fn none(_reason: &'static str) -> Self {
         Self { events: Vec::new() }
     }
 
-    /// Appends another modeled event.
+    /// Adds an event after those already in the list.
     pub fn push(&mut self, event: Modeled<E>) {
         self.events.push(event);
     }
@@ -223,31 +485,69 @@ impl<E: Event> ModeledEvents<E> {
     }
 }
 
-/// Business logic for a command executing through the modeled lane.
+/// The decision logic of a modeled command.
+///
+/// This trait takes the place of [`CommandLogic`] for a type that derives
+/// `ModelCommand`. [`evolve`](Self::evolve) corresponds to `apply` and
+/// [`decide`](Self::decide) to `handle`, with state and events wrapped in
+/// [`Modeled`] so that both are assembled through builders. The same rules
+/// apply to them: [`execute`](crate::execute) may run both once per attempt,
+/// so they must compute only from their arguments and the command's fields.
+///
+/// The command's builder returns a [`ModeledCommand`], which implements
+/// [`CommandLogic`] by delegating to this trait and is what `execute`
+/// accepts. The [module documentation](self) has a complete example.
+///
+/// **Experimental:** see the [module documentation](self).
 pub trait ModelCommandLogic: CommandStreams + Send + Sync + Sized + 'static {
-    /// Event type emitted by this command.
+    /// The event type the command reads and records.
     type Event: Event + ModelEvent;
 
-    /// Reconstructed modeled state.
+    /// The command state, which starts as [`ModelState::initial`].
     type State: ModelState;
 
-    /// Evolves state from one historical event.
+    /// Folds one past event into the state and returns the next state.
+    ///
+    /// Called once for every event in the command's streams, stream by
+    /// stream, oldest event first within a stream.
     fn evolve(&self, state: Modeled<Self::State>, event: &Self::Event) -> Modeled<Self::State>;
 
-    /// Makes a decision using the reconstructed modeled state.
+    /// Decides what to record, given the state folded from every stream.
+    ///
+    /// # Errors
+    ///
+    /// Return a [`CommandError`] to refuse the command, normally a
+    /// [`CommandError::BusinessRuleViolation`] through
+    /// [`require!`](crate::require). `execute` returns the error unchanged
+    /// and writes nothing.
     fn decide(
         &self,
         state: Modeled<Self::State>,
     ) -> Result<ModeledEvents<Self::Event>, CommandError>;
 
-    /// Discovers streams needed after modeled state reconstruction.
+    /// Names further streams to read, given the state folded so far.
+    ///
+    /// This is the modeled form of [`StreamResolver`]. `execute` calls it
+    /// after each stream has been folded and reads any returned stream it
+    /// has not already read. The default returns none.
     fn discover_related_streams(&self, _state: &Modeled<Self::State>) -> Vec<StreamId> {
         Vec::new()
     }
 }
 
-/// A command that can enter the existing EventCore executor through the modeled
-/// runtime lane.
+/// A modeled command, ready to pass to [`execute`](crate::execute).
+///
+/// The builder that `#[derive(ModelCommand)]` generates returns this wrapper.
+/// For a `C` that implements [`ModelCommandLogic`] it implements
+/// [`CommandLogic`], with `Modeled<C::State>` as its state, and
+/// [`CommandStreams`] by delegating to `C`. Read the command's fields
+/// through [`AsRef`].
+///
+/// The wrapper does not forward the command-state snapshot methods of
+/// [`CommandLogic`], so a modeled command never uses a snapshot and replays
+/// its streams in full on every attempt.
+///
+/// **Experimental:** see the [module documentation](self).
 #[repr(transparent)]
 pub struct ModeledCommand<C>(C);
 
@@ -295,49 +595,200 @@ impl<C: ModelCommandLogic> CommandLogic for ModeledCommand<C> {
     }
 }
 
-/// The outcome of projecting one modeled event.
+/// What a [`ModelProjection`] decided to do with one event.
+///
+/// **Experimental:** see the [module documentation](self).
 pub enum ProjectionAction<E: ModelEffect> {
-    /// Persist a modeled effect.
+    /// Pass this effect to the [`ProjectionSink`].
     Apply(Modeled<E>),
-    /// Intentionally ignore this event.
+    /// Do nothing for this event. The projector counts it as applied, so
+    /// the checkpoint moves past it.
     Ignore(ModeledIgnore),
 }
 
-/// An explicit projection ignore decision.
+/// A stated reason for a projection to ignore an event.
+///
+/// Wrap it in [`ProjectionAction::Ignore`]. The reason documents the
+/// decision in the code. [`CheckedProjector`] does not store or log it.
+///
+/// **Experimental:** see the [module documentation](self).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModeledIgnore {
     reason: &'static str,
 }
 
 impl ModeledIgnore {
-    /// Records why an event is intentionally ignored.
+    /// Creates an ignore decision with the given reason.
     #[must_use]
     pub const fn new(reason: &'static str) -> Self {
         Self { reason }
     }
 
-    /// Returns the recorded reason.
+    /// Returns the reason given to [`new`](Self::new).
     #[must_use]
     pub const fn reason(self) -> &'static str {
         self.reason
     }
 }
 
-/// A projection implemented through modeled effects.
+/// A projection that turns each event into a modeled effect.
+///
+/// A modeled projection separates deciding what an event means for the read
+/// model, which is this trait, from storing the result, which is a
+/// [`ProjectionSink`]. Pass both to [`checked_projection`] to obtain a
+/// [`Projector`] that [`run_projection`](crate::run_projection) can run.
+///
+/// ```
+/// use std::convert::Infallible;
+///
+/// use eventcore::model::{
+///     InMemoryProjectionSink, ModelEffectApplication, ModelProjection, Modeled,
+///     ProjectionAction, checked_projection,
+/// };
+/// use eventcore::{
+///     Event, ModelEffect, ModelEvent, ModelInput, ModelReadModel, ProjectionConfig, StreamId,
+///     StreamPosition, mapping, run_projection,
+/// };
+/// use eventcore_memory::InMemoryEventStore;
+/// use serde::{Deserialize, Serialize};
+/// # use eventcore_types::{EventStore, StreamVersion, StreamWrites};
+///
+/// #[derive(Clone, Serialize, Deserialize, ModelEvent)]
+/// struct CopyAcquired {
+///     copy: StreamId,
+///     title: String,
+/// }
+/// # impl Event for CopyAcquired {
+/// #     fn stream_id(&self) -> &StreamId {
+/// #         &self.copy
+/// #     }
+/// #     fn event_type_name() -> &'static str {
+/// #         "CopyAcquired"
+/// #     }
+/// # }
+///
+/// // The change one `CopyAcquired` makes to the catalog.
+/// #[derive(ModelEffect)]
+/// struct TitleShelved {
+///     title: String,
+/// }
+///
+/// #[derive(Clone, ModelReadModel)]
+/// struct Catalog {
+///     titles: Vec<String>,
+/// }
+///
+/// // The empty catalog needs a declared source too.
+/// #[derive(ModelInput)]
+/// struct EmptyCatalog {
+///     #[model(origin = generated)]
+///     titles: Vec<String>,
+/// }
+///
+/// fn with_title(titles: &[String], title: &str) -> Vec<String> {
+///     let mut titles = titles.to_vec();
+///     titles.push(title.to_owned());
+///     titles
+/// }
+///
+/// mapping! { ShelvedTitle: CopyAcquired.title => TitleShelved.title using clone; }
+/// mapping! { StartEmpty: EmptyCatalog.titles => Catalog.titles using clone; }
+/// mapping! {
+///     AddTitle: (previous(Catalog.titles), TitleShelved.title) => Catalog.titles
+///         using with_title;
+/// }
+///
+/// struct CatalogProjection;
+///
+/// impl ModelProjection for CatalogProjection {
+///     type Event = CopyAcquired;
+///     type Effect = TitleShelved;
+///     type Error = Infallible;
+///
+///     fn name(&self) -> &str {
+///         "catalog"
+///     }
+///
+///     fn project(
+///         &mut self,
+///         event: CopyAcquired,
+///         _position: StreamPosition,
+///     ) -> Result<ProjectionAction<TitleShelved>, Infallible> {
+///         Ok(ProjectionAction::Apply(
+///             TitleShelved::model_builder()
+///                 .title(ShelvedTitle::apply(&event))
+///                 .build(),
+///         ))
+///     }
+/// }
+///
+/// impl ModelEffectApplication<Catalog> for TitleShelved {
+///     fn apply_to(self, previous: Modeled<Catalog>) -> Modeled<Catalog> {
+///         Catalog::model_builder()
+///             .titles(AddTitle::apply((previous.as_ref(), &self)))
+///             .build()
+///     }
+/// }
+///
+/// #[tokio::main]
+/// async fn main() {
+///     let store = InMemoryEventStore::new();
+///     // One copy has been acquired: "Dune".
+/// #     let copy = StreamId::try_new("copy-7").expect("valid stream id");
+/// #     let acquired = CopyAcquired { copy: copy.clone(), title: "Dune".to_owned() };
+/// #     let writes = StreamWrites::new()
+/// #         .register_stream(copy, StreamVersion::new(0))
+/// #         .and_then(|writes| writes.append(acquired))
+/// #         .expect("the write is well formed");
+/// #     store.append_events(writes).await.expect("the stream is empty");
+///
+///     let seed = EmptyCatalog::model_builder().titles(Vec::new()).build();
+///     let empty = Catalog::model_builder()
+///         .titles(StartEmpty::apply(seed.as_ref()))
+///         .build();
+///     let sink = InMemoryProjectionSink::new(empty);
+///
+///     run_projection(
+///         checked_projection(CatalogProjection, sink.clone()),
+///         &store,
+///         ProjectionConfig::default(),
+///     )
+///     .await
+///     .expect("the projection runs");
+///
+///     // `project` turned the event into an effect, and `apply_to` shelved it.
+///     assert_eq!(sink.state().as_ref().titles, ["Dune"]);
+/// }
+/// ```
+///
+/// **Experimental:** see the [module documentation](self).
 pub trait ModelProjection: Send + 'static {
-    /// Event type consumed by the projection.
+    /// The event type the projection consumes.
     type Event: Event + ModelEvent;
 
-    /// Effect emitted for an applied event.
+    /// The effect the projection produces for an event it does not ignore.
     type Effect: ModelEffect + Send + 'static;
 
-    /// Projection-domain error.
+    /// The error [`project`](Self::project) returns. It must implement
+    /// [`Debug`](std::fmt::Debug) for the projection to be run by
+    /// [`run_projection`](crate::run_projection).
     type Error;
 
-    /// Stable projection name.
+    /// Returns the projection's name, which becomes [`Projector::name`]: the
+    /// key of its checkpoint and of its leadership lock. Changing it makes
+    /// the projection start again from the first event.
     fn name(&self) -> &str;
 
-    /// Produces a modeled effect or explicit ignore decision.
+    /// Decides what one event means for the read model.
+    ///
+    /// Return [`ProjectionAction::Apply`] with an effect for the sink, or
+    /// [`ProjectionAction::Ignore`] for an event the read model does not
+    /// reflect.
+    ///
+    /// # Errors
+    ///
+    /// An error fails the event. Run through [`checked_projection`], it
+    /// becomes [`CheckedProjectionError::Projection`] and ends the run.
     fn project(
         &mut self,
         event: Self::Event,
@@ -345,20 +796,41 @@ pub trait ModelProjection: Send + 'static {
     ) -> Result<ProjectionAction<Self::Effect>, Self::Error>;
 }
 
-/// Imperative persistence boundary for modeled projection effects.
+/// Where a modeled projection's effects are stored.
+///
+/// Implement it for the adapter that writes the read model, for example to a
+/// database. The write happens outside the modeling layer, so the model check
+/// does not see it unless the affected fields are declared as assumptions.
+/// [`InMemoryProjectionSink`] is an implementation for tests.
+///
+/// **Experimental:** see the [module documentation](self).
 pub trait ProjectionSink<E: ModelEffect>: Send + 'static {
-    /// Sink error.
+    /// The error [`apply`](Self::apply) returns.
     type Error;
 
-    /// Persists an effect at its source stream position.
+    /// Stores one effect. `position` is the position of the event that
+    /// produced it.
+    ///
+    /// [`run_projection`](crate::run_projection) delivers events at least
+    /// once, so the same effect can arrive again with the same position
+    /// after a restart. Use the position to make the write repeatable.
+    ///
+    /// # Errors
+    ///
+    /// An error fails the event. Run through [`checked_projection`], it
+    /// becomes [`CheckedProjectionError::Sink`] and ends the run.
     fn apply(&mut self, effect: E, position: StreamPosition) -> Result<(), Self::Error>;
 }
 
-/// A typed in-memory sink for exercising modeled projections without an
-/// imperative database adapter.
+/// A [`ProjectionSink`] that keeps one read model value in memory.
 ///
-/// It is deliberately small and intended for tests, examples, and local
-/// validation. Production sinks remain ordinary [`ProjectionSink`] adapters.
+/// It holds a `Modeled<R>` and replaces it with
+/// [`ModelEffectApplication::apply_to`] for each effect, ignoring the
+/// position. Clones share the same value, so keep one clone to read the
+/// state and give another to [`checked_projection`]. It is meant for tests
+/// and examples: an effect that is delivered twice is applied twice.
+///
+/// **Experimental:** see the [module documentation](self).
 pub struct InMemoryProjectionSink<R: ModelReadModel> {
     state: Arc<Mutex<Option<Modeled<R>>>>,
 }
@@ -372,7 +844,7 @@ impl<R: ModelReadModel> Clone for InMemoryProjectionSink<R> {
 }
 
 impl<R: ModelReadModel> InMemoryProjectionSink<R> {
-    /// Creates a sink from a modeled initial read model.
+    /// Creates a sink that holds `initial` until the first effect arrives.
     #[must_use]
     pub fn new(initial: Modeled<R>) -> Self {
         Self {
@@ -380,7 +852,12 @@ impl<R: ModelReadModel> InMemoryProjectionSink<R> {
         }
     }
 
-    /// Returns a clone of the current modeled read model.
+    /// Returns a clone of the read model as it is now.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an earlier [`ModelEffectApplication::apply_to`] call
+    /// panicked while this sink was applying an effect.
     #[must_use]
     pub fn state(&self) -> Modeled<R>
     where
@@ -415,24 +892,43 @@ where
     }
 }
 
-/// Error returned by a checked projection adapter.
+/// Why a [`CheckedProjector`] failed to apply an event.
+///
+/// The message names the side that failed and does not include the inner
+/// error, so match on the variant to reach it.
+///
+/// **Experimental:** see the [module documentation](self).
 #[derive(Debug, Error)]
 pub enum CheckedProjectionError<P, S> {
-    /// The pure projection failed.
+    /// [`ModelProjection::project`] returned this error.
     #[error("modeled projection failed")]
     Projection(P),
-    /// The imperative sink failed.
+    /// [`ProjectionSink::apply`] returned this error.
     #[error("modeled projection sink failed")]
     Sink(S),
 }
 
-/// Adapter that lets a modeled projection use the existing projection runner.
+/// A [`Projector`] made from a [`ModelProjection`] and a [`ProjectionSink`].
+///
+/// Create one with [`checked_projection`]. For each event it calls
+/// [`ModelProjection::project`] and passes a resulting effect to the sink.
+/// Its name is the projection's name and its context type is `()`. It does
+/// not override [`Projector::on_error`], so any failure of the projection or
+/// the sink is fatal to the run, and the skip and retry strategies are not
+/// available.
+///
+/// **Experimental:** see the [module documentation](self).
 pub struct CheckedProjector<P, S> {
     projection: P,
     sink: S,
 }
 
-/// Adapts a modeled projection and its sink into an EventCore [`Projector`].
+/// Combines a modeled projection and a sink into a [`Projector`] that
+/// [`run_projection`](crate::run_projection) can run.
+///
+/// [`ModelProjection`] has a complete example.
+///
+/// **Experimental:** see the [module documentation](self).
 #[must_use]
 pub fn checked_projection<P, S>(projection: P, sink: S) -> CheckedProjector<P, S>
 where
@@ -443,7 +939,7 @@ where
 }
 
 impl<P, S> CheckedProjector<P, S> {
-    /// Consumes the adapter and returns its projection and sink.
+    /// Returns the projection and the sink the adapter was built from.
     #[must_use]
     pub fn into_parts(self) -> (P, S) {
         (self.projection, self.sink)
@@ -483,22 +979,37 @@ where
     }
 }
 
-/// Renders an output through a modeled read-model boundary.
+/// Renders a modeled output from a modeled read model.
+///
+/// The trait is a convention for the last arrow of a model, from read model
+/// to screen or response. Nothing in EventCore calls
+/// [`render`](Self::render); the application does.
+///
+/// **Experimental:** see the [module documentation](self).
 pub trait ModelView {
-    /// Source read model.
+    /// The read model the view reads.
     type ReadModel: ModelReadModel;
 
-    /// Rendered output.
+    /// The output the view produces.
     type Output: ModelOutput;
 
-    /// Renders the output using modeled data.
+    /// Builds the output from the read model, through the output's builder
+    /// and mappings.
     fn render(&self, model: &Modeled<Self::ReadModel>) -> Modeled<Self::Output>;
 }
 
 #[cfg(feature = "experimental-model-check")]
 mod graph;
 
-/// Options controlling a structural check of declared field dependencies.
+/// Which assumptions a model check accepts.
+///
+/// A field marked `#[model(assumption = "name")]` has no mapping: its value
+/// is produced where the modeling layer cannot follow. The default options
+/// accept none, so every such field is the error `ECM008`. Permit them by
+/// name or all at once and pass the options to [`check_with`].
+///
+/// **Experimental**, behind `experimental-model-check`: see the
+/// [module documentation](self).
 #[cfg(feature = "experimental-model-check")]
 #[derive(Debug, Clone, Default)]
 pub struct CheckOptions {
@@ -508,14 +1019,16 @@ pub struct CheckOptions {
 
 #[cfg(feature = "experimental-model-check")]
 impl CheckOptions {
-    /// Permits explicitly registered assumption boundaries.
+    /// Accepts every registered assumption, whatever its name.
     #[must_use]
     pub fn allow_assumptions(mut self) -> Self {
         self.allow_all_assumptions = true;
         self
     }
 
-    /// Permits one named assumption boundary.
+    /// Accepts the assumption registered under `name`.
+    ///
+    /// Call it once per name. A name that no field uses is ignored.
     #[must_use]
     pub fn allow_assumption(mut self, name: &'static str) -> Self {
         let _ = self.allowed_assumptions.insert(name);
@@ -523,42 +1036,98 @@ impl CheckOptions {
     }
 }
 
-/// Structural evidence about the supplied field descriptors only.
+/// The result of a model check that found no errors.
 ///
-/// Neither status proves whole-owner construction, coverage of the application,
-/// runtime use of a mapping, or correctness of its implementation.
+/// Either status means that, among the descriptors checked, every field that
+/// is not a root is the target of at least one mapping or is a permitted
+/// assumption, every mapping's sources and target are declared fields, the
+/// sources not wrapped in `previous` form no cycle, and every `previous`
+/// source can also be produced without one.
+///
+/// Neither status means that a mapping computes the right value, that the
+/// application built its values through the mappings, that a business rule
+/// is correct, or that the descriptors cover the whole application. The check
+/// never runs a mapping. Warnings do not affect the status.
+///
+/// **Experimental**, behind `experimental-model-check`: see the
+/// [module documentation](self).
 #[cfg(feature = "experimental-model-check")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckStatus {
-    /// The declared field graph passed without assumption boundaries.
+    /// The graph is complete and no assumption is registered.
     Verified,
-    /// The graph passed with at least one explicitly permitted boundary.
+    /// The graph is complete, and at least one assumption is registered and
+    /// was permitted. Part of the graph was taken on trust.
     Assumed,
 }
 
-/// Final status of a failed model check.
+/// The status of a model check that found errors, returned by
+/// [`CheckError::status`].
+///
+/// **Experimental**, behind `experimental-model-check`: see the
+/// [module documentation](self).
 #[cfg(feature = "experimental-model-check")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckFailureStatus {
-    /// One or more modeled fields or registrations are incomplete.
+    /// At least one error diagnostic was reported.
     Incomplete,
 }
 
-/// One deterministic checker diagnostic.
+/// One finding of the model check: an error in [`CheckError::diagnostics`] or
+/// a warning in [`CheckReport::warnings`].
+///
+/// Its [`Display`](std::fmt::Display) output is the code and subject, the
+/// message, a `help:` line, and `trace:` and `location:` lines when those
+/// are present.
+///
+/// The check runs in stages and stops after the first stage that reports an
+/// error, so fixing one group can reveal the next.
+///
+/// | Code | Stage | Meaning |
+/// | --- | --- | --- |
+/// | `ECM001` | 1 | No descriptors were found: the running binary links no modeled types |
+/// | `ECM002` | 2 | Two descriptors share an identifier. A field is identified as `Type.field` by the type's bare name, and mapping and assumption names share the same namespace, so one assumption name on two fields is this error ([#114](https://github.com/jwilger/eventcore/issues/114)) |
+/// | `ECM009` | 2 | A descriptor is malformed. Only hand-built descriptors produce it |
+/// | `ECM003` | 3 | A field that is not a root has no mapping and no assumption |
+/// | `ECM004` | 3 | A mapping names a source that is not a modeled field |
+/// | `ECM005` | 3 | A mapping or assumption names a target that is not a modeled field |
+/// | `ECM006` | 3 | Mappings form a cycle without `previous`. The trace lists the fields on the cycle |
+/// | `ECM007` | 3 | A `previous(...)` source cannot be produced from roots through mappings that use no `previous` source |
+/// | `ECM008` | 3 | A field is an assumption that the options do not permit |
+/// | `ECM101` | warning | No modeled field has the output role |
+/// | `ECM102` | warning | A root field is not the source of any mapping |
+/// | `ECM103` | warning | An event field is not the source of any mapping |
+///
+/// Two help texts mislead. The one for `ECM103` recommends a marker that
+/// does not exist ([#99](https://github.com/jwilger/eventcore/issues/99)),
+/// and the one for `ECM003` lists markers that most affected fields cannot
+/// take ([#112](https://github.com/jwilger/eventcore/issues/112)): for a
+/// field outside a `ModelInput` or `ModelState`, the fix is a mapping or an
+/// assumption.
+///
+/// **Experimental**, behind `experimental-model-check`: see the
+/// [module documentation](self).
 #[cfg(feature = "experimental-model-check")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckDiagnostic {
-    /// Stable diagnostic code.
+    /// The diagnostic code, such as `ECM003`. The table above lists them.
     pub code: &'static str,
-    /// Field or mapping that failed validation.
+    /// What the finding is about: a field as `Type.field`, a mapping name,
+    /// an assumption name, or `registry` or `model` for a finding about the
+    /// whole set.
     pub subject: String,
-    /// Human-readable explanation.
+    /// What is wrong.
     pub message: String,
-    /// Suggested next action.
+    /// A suggested fix.
     pub help: String,
-    /// Provenance path observed while checking, when applicable.
+    /// Up to eight entries that show where the subject sits in the graph:
+    /// the chain of fields that consume it, or the fields on a cycle, with
+    /// `...` standing for the middle of a cycle too long to list. Empty for
+    /// warnings and for errors that have no path to show.
     pub trace: Vec<String>,
-    /// Source location captured from the modeled derive or mapping, when known.
+    /// The `file:line` of the derive or `mapping!` that registered the
+    /// subject. Present on every error except `ECM001`, and absent on
+    /// warnings.
     pub location: Option<String>,
 }
 
@@ -580,53 +1149,160 @@ impl std::fmt::Display for CheckDiagnostic {
     }
 }
 
-/// Successful deterministic checker report.
+/// What a model check returns when it finds no errors.
+///
+/// A warning cannot be acknowledged or suppressed. To keep a reviewed set of
+/// warnings from growing unnoticed, assert the exact list in the test that
+/// runs the check.
+///
+/// **Experimental**, behind `experimental-model-check`: see the
+/// [module documentation](self).
 #[cfg(feature = "experimental-model-check")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckReport {
-    /// Structural status of the supplied descriptors.
+    /// Whether the graph passed outright or with permitted assumptions.
     pub status: CheckStatus,
-    /// Non-fatal diagnostics sorted by code and subject.
+    /// The warnings, sorted by code and then by subject.
     pub warnings: Vec<CheckDiagnostic>,
 }
 
-/// Failed deterministic checker report.
+/// What a model check returns when it finds errors.
+///
+/// Its [`Display`](std::fmt::Display) output is always
+/// `event model is incomplete`, so print
+/// [`diagnostics`](Self::diagnostics) to see what failed.
+///
+/// **Experimental**, behind `experimental-model-check`: see the
+/// [module documentation](self).
 #[cfg(feature = "experimental-model-check")]
 #[derive(Debug, Error)]
 #[error("event model is incomplete")]
 pub struct CheckError {
-    /// Errors sorted by code and subject.
+    /// The errors of the first stage that failed, sorted by code and then
+    /// by subject. Never empty.
     pub diagnostics: Vec<CheckDiagnostic>,
 }
 
 #[cfg(feature = "experimental-model-check")]
 impl CheckError {
-    /// Returns the final status of this failed check.
+    /// Returns [`CheckFailureStatus::Incomplete`], the only failure status.
     #[must_use]
     pub const fn status(&self) -> CheckFailureStatus {
         CheckFailureStatus::Incomplete
     }
 }
 
-/// Checks all linked field descriptors strictly. See [`CheckStatus`] for scope.
+/// Checks every modeled type linked into the running binary, accepting no
+/// assumptions.
+///
+/// Each modeling derive and each `mapping!` registers descriptors when the
+/// `experimental-model-check` feature is on, and this function validates the
+/// graph they form. Call it from a test: one call covers every modeled type
+/// in that test binary, and each integration test file is a separate binary
+/// with its own descriptors. It is equivalent to [`check_with`] with default
+/// [`CheckOptions`].
+///
+/// [`CheckStatus`] states what a passing result does and does not establish.
+///
+/// # Errors
+///
+/// Returns [`CheckError`] with the diagnostics of the first stage that found
+/// a problem. [`CheckDiagnostic`] lists the codes. A field marked as an
+/// assumption is the error `ECM008` here.
+///
+/// # Examples
+///
+/// ```standalone_crate
+/// use eventcore::model::{CheckStatus, check};
+/// use eventcore::{ModelInput, ModelOutput, mapping};
+///
+/// #[derive(ModelInput)]
+/// struct AcquisitionForm {
+///     #[model(origin = external)]
+///     title: String,
+/// }
+///
+/// #[derive(ModelOutput)]
+/// struct CatalogListing {
+///     title: String,
+/// }
+///
+/// mapping! { ListedTitle: AcquisitionForm.title => CatalogListing.title using clone; }
+///
+/// fn main() {
+///     let report = check().expect("every field has a declared source");
+///     assert_eq!(report.status, CheckStatus::Verified);
+///     assert!(report.warnings.is_empty());
+/// }
+/// ```
+///
+/// **Experimental**, behind `experimental-model-check`: see the
+/// [module documentation](self).
 #[cfg(feature = "experimental-model-check")]
 pub fn check() -> Result<CheckReport, CheckError> {
     check_with(CheckOptions::default())
 }
 
-/// Checks linked field descriptors with explicit assumption permissions.
+/// Checks every modeled type linked into the running binary, accepting the
+/// assumptions that `options` permits.
+///
+/// It behaves as [`check`] does, except that a permitted assumption counts
+/// as a source for its field. When any assumption is registered, a passing
+/// result has the status [`CheckStatus::Assumed`] and never
+/// [`CheckStatus::Verified`].
+///
+/// # Errors
+///
+/// Returns [`CheckError`] with the diagnostics of the first stage that found
+/// a problem, including `ECM008` for each assumption that `options` does not
+/// permit.
+///
+/// # Examples
+///
+/// ```standalone_crate
+/// use eventcore::ModelOutput;
+/// use eventcore::model::{CheckOptions, CheckStatus, check, check_with};
+///
+/// // The title is filled in by a SQL view that the model cannot follow.
+/// #[derive(ModelOutput)]
+/// struct CatalogListing {
+///     #[model(assumption = "catalog-view")]
+///     title: String,
+/// }
+///
+/// fn main() {
+///     let error = check().expect_err("assumptions are rejected by default");
+///     assert_eq!(error.diagnostics[0].code, "ECM008");
+///
+///     let options = CheckOptions::default().allow_assumption("catalog-view");
+///     let report = check_with(options).expect("the assumption is permitted");
+///     assert_eq!(report.status, CheckStatus::Assumed);
+/// }
+/// ```
+///
+/// **Experimental**, behind `experimental-model-check`: see the
+/// [module documentation](self).
 #[cfg(feature = "experimental-model-check")]
 pub fn check_with(options: CheckOptions) -> Result<CheckReport, CheckError> {
     check_references(inventory::iter::<Descriptor>.into_iter().collect(), options)
 }
 
-/// Checks an explicit descriptor set without using the linked-program registry.
+/// Checks an explicit set of descriptors and ignores those registered by the
+/// running binary.
 ///
-/// Each non-root needs a mapping or permitted assumption. Every mapping is
-/// checked, including updates to roots and assumed fields. Same-step edges
-/// must be acyclic. Each `previous` source must be reachable from roots or
-/// permitted assumptions through recipes using only same-step inputs.
-/// See [`CheckStatus`] for the limits of this evidence.
+/// The rules and the result are those of [`check_with`]. The function exists
+/// for EventCore's own tests and benchmarks of the checker: the descriptor
+/// type and its constructors are hidden from this documentation
+/// ([#120](https://github.com/jwilger/eventcore/issues/120)), and
+/// application code has no reason to build descriptors by hand.
+///
+/// # Errors
+///
+/// Returns [`CheckError`] as [`check_with`] does. An empty slice is the
+/// error `ECM001`, and a malformed descriptor is `ECM009`.
+///
+/// **Experimental**, behind `experimental-model-check`: see the
+/// [module documentation](self).
 #[cfg(feature = "experimental-model-check")]
 pub fn check_descriptors(
     descriptors: &[Descriptor],

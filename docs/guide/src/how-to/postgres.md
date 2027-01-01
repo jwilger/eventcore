@@ -116,7 +116,10 @@ In a schema of your own, grant `USAGE` on it as well.
 [Transactional projections](postgres-transactional-projections.md#the-two-sides)
 add tables and grants of their own. A role like this cannot run
 `try_migrate`, which needs the right to create tables even when there is
-nothing left to apply.
+nothing left to apply ([#143](https://github.com/jwilger/eventcore/issues/143)). Do not leave the call in a service
+that connects as such a role: after the failure its pool keeps SQLx's
+advisory lock, and every other migration of that database waits until that
+pool is closed ([#142](https://github.com/jwilger/eventcore/issues/142)).
 
 ## Configure the pool
 

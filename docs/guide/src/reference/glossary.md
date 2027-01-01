@@ -70,7 +70,7 @@ previous one stopped. See
 [Projections](../concepts/projections.md#checkpoints-and-the-delivery-guarantee).
 
 **Clone.** A git clone of a file store's directory. Each clone that writes has
-its own replica ID. See
+its own replica identity. See
 [Store events in files and merge with git](../how-to/file-store.md).
 
 **Command.** A request to change the system, named in the imperative, which can
@@ -203,9 +203,9 @@ empty value and producing the next value from the previous one and each event
 in order. See
 [Event sourcing from first principles](../foundations/event-sourcing.md#deriving-state-by-folding).
 
-**Fork.** In the file store, two or more transactions that no ancestor
-relation orders and that expected the same stream at the same version. Forks
-appear when clones that wrote independently are merged. See
+**Fork.** In the file store, two or more transactions that expected the same
+stream at the same version and that no later transaction descends from
+together. Forks appear when clones that wrote independently are merged. See
 [Store events in files and merge with git](../how-to/file-store.md).
 
 **Fork resolver.** The function you pass to the file store's `reconcile` to
@@ -337,8 +337,9 @@ command, the state as it stood after each stream was folded, with the versions
 covered so far. See
 [Command-state snapshots](../concepts/snapshots.md#several-streams-and-replay-checkpoints).
 
-**Replica ID.** The UUID that identifies one clone of a file store as a
-writer. See
+**Replica identity.** The UUID that identifies one clone of a file store as a
+writer, also called its replica ID: `FsConfig::with_replica_id` sets it and
+`FileEventStore::replica_id` returns it. See
 [Store events in files and merge with git](../how-to/file-store.md#replica-identity-and-copied-directories).
 
 **Retry.** Another attempt at a command after a version conflict. `execute`

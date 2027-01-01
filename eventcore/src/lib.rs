@@ -1,145 +1,273 @@
-//! # EventCore
+//! EventCore is a library for event-sourced systems. An application records
+//! what happened as events in append-only streams, and changes state only by
+//! executing commands. A command declares the streams it reads and writes,
+//! and [`execute`] gives it one atomic, optimistically concurrent write across
+//! all of them: either every event the command produced is stored and no
+//! declared stream changed while it decided, or nothing is stored and the
+//! command decides again.
 //!
-//! Type-safe, multi-stream event sourcing for Rust with dynamic consistency
-//! boundaries.
+//! This is the crate an application depends on. It provides [`execute`] and
+//! the retry policy, the [`require!`] macro and `#[derive(Command)]`, and it
+//! re-exports the types an application names from `eventcore-types`. It also
+//! provides [`run_projection`], which feeds stored events to a projector: the
+//! code that builds a read model, a view of the events shaped for queries.
+//! Event stores are separate crates.
 //!
-//! EventCore lets a single command read from and atomically write to multiple
-//! event streams in one optimistic-concurrency-controlled transaction. You
-//! describe *what* a command does — which streams it touches, how it folds past
-//! events into state, and what new events it produces — and EventCore handles
-//! the infrastructure: loading state, detecting concurrent writes, retrying on
-//! conflict, and committing atomically.
+//! # A first command
 //!
-//! APIs exposed only through feature flags whose names start with
-//! `experimental-` are disabled by default and are not covered by EventCore's
-//! stable compatibility guarantee while they retain that prefix.
-//!
-//! ## Core concepts
-//!
-//! - **Stream** — an ordered, append-only sequence of events identified by a
-//!   [`StreamId`]. Each stream has a version that increments with every append.
-//! - **Command** — a unit of business logic implementing [`CommandLogic`].
-//!   Its `apply` method folds events into command-local state (the *write
-//!   model*); its `handle` method validates business rules and returns the new
-//!   events to append. The streams a command may touch are declared with
-//!   `#[derive(Command)]` and the `#[stream]` attribute.
-//! - **[`execute`]** — the canonical entry point. It loads the declared
-//!   streams, folds them into state, calls `handle`, and atomically appends the
-//!   resulting events with optimistic concurrency control, retrying per the
-//!   supplied [`RetryPolicy`].
-//! - **Projection** — a *read model* built by replaying events. The legacy,
-//!   backend-neutral API implements [`Projector`] and uses [`run_projection`].
-//!   With the `postgres` feature, `eventcore::postgres::projections` adds a separate
-//!   effect-plus-progress transactional runner without changing the legacy API.
-//!   Read models and write models remain on separate code paths.
-//!
-//! ## Quick start: your first command
-//!
-//! This example defines a `Deposit` command for a bank account, executes it
-//! against the in-memory store, and is fully runnable. Add `eventcore` and
-//! `eventcore-memory` to your `Cargo.toml`, then:
+//! A lending library lends a copy of a book to a member. The decision depends
+//! on two histories, the copy's and the member's, and records one event in
+//! each. The example runs against the in-memory store and needs `eventcore`,
+//! `eventcore-memory`, `serde` with its `derive` feature, and `tokio` with
+//! its `macros` and `rt-multi-thread` features in `Cargo.toml`.
 //!
 //! ```
 //! use eventcore::{
-//!     execute, Command, CommandError, CommandLogic, Event, NewEvents, RetryPolicy, StreamId,
+//!     Command, CommandError, CommandLogic, Event, NewEvents, RetryPolicy, StreamId, execute,
+//!     require,
 //! };
 //! use eventcore_memory::InMemoryEventStore;
 //! use serde::{Deserialize, Serialize};
 //!
-//! // 1. Define your domain events. Each event knows which stream it belongs to.
+//! // 1. Events are facts. Each one names the stream it belongs to.
 //! #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-//! enum BankAccountEvent {
-//!     MoneyDeposited { account_id: StreamId, amount: u32 },
+//! enum LibraryEvent {
+//!     CopyLent { copy: StreamId, member: StreamId },
+//!     LoanOpened { member: StreamId, copy: StreamId },
 //! }
 //!
-//! impl Event for BankAccountEvent {
+//! impl Event for LibraryEvent {
 //!     fn stream_id(&self) -> &StreamId {
 //!         match self {
-//!             BankAccountEvent::MoneyDeposited { account_id, .. } => account_id,
+//!             LibraryEvent::CopyLent { copy, .. } => copy,
+//!             LibraryEvent::LoanOpened { member, .. } => member,
 //!         }
 //!     }
+//!
 //!     fn event_type_name() -> &'static str {
-//!         "BankAccountEvent"
+//!         "LibraryEvent"
 //!     }
 //! }
 //!
-//! // 2. Define a command. `#[derive(Command)]` generates the stream
-//! //    declarations from the `#[stream]`-tagged fields.
+//! // 2. A command declares the streams its decision depends on.
 //! #[derive(Command)]
-//! struct Deposit {
+//! struct LendCopy {
 //!     #[stream]
-//!     account_id: StreamId,
-//!     amount: u32,
+//!     copy: StreamId,
+//!     #[stream]
+//!     member: StreamId,
 //! }
 //!
-//! // 3. Implement the business logic: how events fold into state (`apply`)
-//! //    and what events the command produces (`handle`).
-//! impl CommandLogic for Deposit {
-//!     type Event = BankAccountEvent;
-//!     type State = ();
+//! // 3. Command state is what the decision needs to know about the past.
+//! #[derive(Default)]
+//! struct LendingState {
+//!     copy_is_out: bool,
+//!     open_loans: usize,
+//! }
 //!
-//!     fn apply(&self, state: Self::State, _event: &Self::Event) -> Self::State {
+//! impl CommandLogic for LendCopy {
+//!     type Event = LibraryEvent;
+//!     type State = LendingState;
+//!
+//!     // `apply` folds one past event into the state.
+//!     fn apply(&self, mut state: Self::State, event: &Self::Event) -> Self::State {
+//!         match event {
+//!             LibraryEvent::CopyLent { .. } => state.copy_is_out = true,
+//!             LibraryEvent::LoanOpened { .. } => state.open_loans += 1,
+//!         }
 //!         state
 //!     }
 //!
-//!     fn handle(&self, _state: Self::State) -> Result<NewEvents<Self::Event>, CommandError> {
-//!         Ok(vec![BankAccountEvent::MoneyDeposited {
-//!             account_id: self.account_id.clone(),
-//!             amount: self.amount,
-//!         }]
+//!     // `handle` decides: refuse, or return the events to record.
+//!     fn handle(&self, state: Self::State) -> Result<NewEvents<Self::Event>, CommandError> {
+//!         require!(!state.copy_is_out, "the copy is not on the shelf");
+//!         require!(state.open_loans < 3, "the member already has three open loans");
+//!
+//!         Ok(vec![
+//!             LibraryEvent::CopyLent {
+//!                 copy: self.copy.clone(),
+//!                 member: self.member.clone(),
+//!             },
+//!             LibraryEvent::LoanOpened {
+//!                 member: self.member.clone(),
+//!                 copy: self.copy.clone(),
+//!             },
+//!         ]
 //!         .into())
 //!     }
 //! }
 //!
-//! // 4. Execute the command against a store.
-//! # fn main() {
-//! let rt = tokio::runtime::Runtime::new().expect("runtime");
-//! rt.block_on(async {
+//! // 4. `execute` reads both streams, calls `apply` and `handle`, and appends.
+//! #[tokio::main]
+//! async fn main() {
 //!     let store = InMemoryEventStore::new();
-//!     let account_id = StreamId::try_new("account-42").expect("valid stream id");
+//!     let copy = StreamId::try_new("copy-7").expect("valid stream id");
+//!     let member = StreamId::try_new("member-12").expect("valid stream id");
+//!     let lend = || LendCopy {
+//!         copy: copy.clone(),
+//!         member: member.clone(),
+//!     };
 //!
-//!     let command = Deposit { account_id, amount: 100 };
-//!     execute(&store, command, RetryPolicy::new())
+//!     // Both events are stored together, one in each stream.
+//!     let response = execute(&store, lend(), RetryPolicy::new())
 //!         .await
-//!         .expect("deposit to succeed");
-//! });
+//!         .expect("the copy is on the shelf");
+//!     assert_eq!(response.attempts(), 1);
+//!
+//!     // The same command now reads that history and is refused.
+//!     let refusal = execute(&store, lend(), RetryPolicy::new())
+//!         .await
+//!         .expect_err("the copy is out");
+//!     assert!(matches!(refusal, CommandError::BusinessRuleViolation(_)));
+//!     assert_eq!(refusal.to_string(), "the copy is not on the shelf");
+//! }
+//! ```
+//!
+//! Had another command appended to `copy-7` or `member-12` between the read
+//! and the append, the store would have rejected the write with a version
+//! conflict and [`execute`] would have read, folded and decided again. The
+//! [`execute`] documentation describes that cycle in full.
+//!
+//! # Main items
+//!
+//! | Item | Purpose |
+//! | --- | --- |
+//! | [`execute`] | Runs one command: read, fold, decide, append, and retry on a version conflict |
+//! | [`RetryPolicy`], [`BackoffStrategy`], [`MetricsHook`], [`RetryContext`] | How many times [`execute`] retries, how long it waits, and how to observe it |
+//! | [`ExecutionResponse`] | What a successful [`execute`] returns |
+//! | [`CommandLogic`], [`CommandStreams`], [`StreamDeclarations`], [`StreamResolver`] | The traits and types a command implements |
+//! | `#[derive(Command)]` with `#[stream]` | Implements [`CommandStreams`] from a command's [`StreamId`] fields. Needs the `macros` feature |
+//! | [`require!`] | Refuses a command from `handle` when a condition is false |
+//! | [`Event`], [`NewEvents`], [`StreamId`] | The trait an event type implements, the events a command returns, and the name of a stream |
+//! | [`CommandError`] | Every way [`execute`] can fail |
+//! | [`run_projection`], [`ProjectionConfig`], [`ProjectionError`] | The polling runner that feeds events to a projector, its settings and its errors |
+//! | [`Projector`], [`FailureContext`], [`FailureStrategy`], [`StreamPosition`] | The trait a projector implements and the types in its signatures |
+//! | [`EventStream`], [`collect_events`] | The events of one stream, read lazily or gathered into a `Vec` |
+//! | [`CommandStateSnapshotId`], [`CommandStateSnapshot`], [`CommandStateReplayCheckpoint`], [`COMMAND_STATE_SNAPSHOT_REFRESH_THRESHOLD`] | Command-state snapshots, which let a command with long streams skip most of the replay |
+//! | [`AttemptNumber`], [`DelayMilliseconds`] | Value types used by [`RetryContext`] and [`BackoffStrategy`] |
+//!
+//! # What is not re-exported
+//!
+//! The traits a backend implements live in `eventcore-types` and are not
+//! re-exported here: [`eventcore_types::EventStore`],
+//! [`EventReader`](eventcore_types::EventReader),
+//! [`CheckpointStore`](eventcore_types::CheckpointStore) and
+//! [`ProjectorCoordinator`](eventcore_types::ProjectorCoordinator). An
+//! application that only calls [`execute`] and [`run_projection`] never names
+//! them.
+//!
+//! Some items that an application does name are missing too
+//! ([#64](https://github.com/jwilger/eventcore/issues/64)), and using them
+//! takes a direct dependency on `eventcore-types` at the same version:
+//!
+//! - [`eventcore_types::EventStore`], to write a function that is
+//!   generic over the store or to call `read_stream` on one.
+//! - [`eventcore_types::EventStoreError`], to match on the
+//!   value inside [`CommandError::EventStoreError`].
+//! - [`MaxConsecutiveFailures`](eventcore_types::MaxConsecutiveFailures),
+//!   [`MaxRetryAttempts`](eventcore_types::MaxRetryAttempts) and
+//!   [`BackoffMultiplier`](eventcore_types::BackoffMultiplier), the argument
+//!   types of three [`ProjectionConfig`] setters.
+//!
+//! # Feature flags
+//!
+//! | Feature | Default | Effect |
+//! | --- | --- | --- |
+//! | `macros` | On | Re-exports `#[derive(Command)]` from `eventcore-macros` |
+//! | `postgres` | Off | Adds the `eventcore::postgres` module, a re-export of the `eventcore-postgres` crate |
+//! | `sqlite` | Off | Adds the `eventcore::sqlite` module, a re-export of the `eventcore-sqlite` crate with its default features |
+//! | `experimental-modeling` | Off | Adds the `eventcore::model` module, the `Model*` and `StreamIdentity` derives and the `mapping!` macro. Enables `macros` |
+//! | `experimental-model-check` | Off | Adds the model check, `eventcore::model::check`, and the `inventory` dependency. Enables `experimental-modeling` |
+//!
+//! The APIs behind a feature whose name starts with `experimental-` are
+//! outside EventCore's compatibility guarantee and may change or be removed
+//! in any release. docs.rs builds this crate with its default features, so it
+//! shows none of the feature-gated items
+//! ([#100](https://github.com/jwilger/eventcore/issues/100)); run
+//! `cargo doc -p eventcore` in a project that enables them to read their
+//! documentation.
+//!
+//! # Event stores
+//!
+//! [`execute`] works with any [`eventcore_types::EventStore`].
+//! `eventcore-memory` keeps events in process memory and suits tests and
+//! examples; `eventcore-fs` keeps them in files that git can version and
+//! merge. Both are separate crates that an application adds beside this one.
+//! The PostgreSQL and SQLite stores are reached through the `postgres` and
+//! `sqlite` features. [Choose a backend] compares them.
+//!
+//! # Reading a stream directly
+//!
+//! [`execute`] reads streams for a command, and a projector receives events
+//! from [`run_projection`], so most applications never read a stream by hand.
+//! A test or a tool that wants one stream's history calls `read_stream`, a
+//! method of the [`eventcore_types::EventStore`] trait in
+//! `eventcore-types`. It returns an [`EventStream`], which yields the events
+//! in the order they were appended, and [`collect_events`] gathers one into a
+//! `Vec`.
+//!
+//! ```
+//! use eventcore::{StreamId, collect_events};
+//! use eventcore_memory::InMemoryEventStore;
+//! use eventcore_types::EventStore;
+//! # use eventcore::Event;
+//! # use serde::{Deserialize, Serialize};
+//! # #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+//! # struct CopyAcquired {
+//! #     copy: StreamId,
+//! # }
+//! # impl Event for CopyAcquired {
+//! #     fn stream_id(&self) -> &StreamId {
+//! #         &self.copy
+//! #     }
+//! #     fn event_type_name() -> &'static str {
+//! #         "CopyAcquired"
+//! #     }
+//! # }
+//!
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), eventcore_types::EventStoreError> {
+//! let store = InMemoryEventStore::new();
+//! let copy = StreamId::try_new("copy-7").expect("valid stream id");
+//!
+//! let stream = store.read_stream::<CopyAcquired>(copy).await?;
+//! let events = collect_events(stream).await?;
+//!
+//! // A stream nobody has written to reads as empty; it is not an error.
+//! assert!(events.is_empty());
+//! # Ok(())
 //! # }
 //! ```
 //!
-//! From here, see the [user manual](https://github.com/jwilger/eventcore)
-//! for projections, multi-stream atomicity, and backend selection, or the
-//! `eventcore-demo` crate for a complete bank application backed by PostgreSQL.
+//! # Errors
 //!
-//! ## Reading events directly
+//! [`execute`] returns [`CommandError`], whose four variants separate a
+//! refusal by the command's own rules, a lost race that outlasted the retry
+//! policy, a failure of the store, and a malformed command. [`run_projection`]
+//! returns [`ProjectionError`]. Each function documents every error it can
+//! return.
 //!
-//! Most applications never read events by hand — [`execute`] does it for you.
-//! When you do need a stream's raw history (for tooling or a projection),
-//! [`EventStore::read_stream`]
-//! returns a lazy [`EventStream`], an async `Stream` of events. To materialize
-//! the whole history into a `Vec`, pass it to the [`collect_events`] helper.
+//! # The guide
 //!
-//! ## Backends
+//! The EventCore guide teaches the library from first principles and is the
+//! place for anything longer than an API description:
 //!
-//! EventCore works with several [`EventStore`] implementations:
+//! - [Tutorial: record a first event] builds the lending library step by step.
+//! - [How a command executes] and [Concurrency and retries] explain
+//!   [`execute`].
+//! - [Projections] explains [`run_projection`] and its guarantees.
+//! - [Errors] says what a caller should do with each error.
+//! - [Crates and feature flags] lists every crate and export.
+//! - [What experimental means] covers the `experimental-` features.
 //!
-//! - `eventcore-memory` — a separate zero-dependency crate added directly to
-//!   your `Cargo.toml` (used in the quick start above) for tests and examples.
-//! - `postgres` feature — PostgreSQL backend with ACID transactions,
-//!   re-exported as `eventcore::postgres`.
-//! - `sqlite` feature — SQLite backend with optional SQLCipher encryption,
-//!   re-exported as `eventcore::sqlite`.
-//!
-//! ## Error handling
-//!
-//! - [`execute`] returns `Ok(`[`ExecutionResponse`]`)` on success; the
-//!   response exposes [`ExecutionResponse::attempts`] so callers can observe
-//!   how many retries occurred.
-//! - [`CommandError`] is returned by [`execute`] on failure — business-rule
-//!   violations, concurrency conflicts (after retries are exhausted), and
-//!   store failures.
-//! - `EventStoreError` (in `eventcore-types`) is returned by backend
-//!   operations, including version conflicts and event deserialization
-//!   failures.
+//! [Choose a backend]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/choose-a-backend.md
+//! [Tutorial: record a first event]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/tutorial/01-first-command.md
+//! [How a command executes]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/command-execution.md
+//! [Concurrency and retries]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/concurrency.md
+//! [Projections]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/projections.md
+//! [Errors]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/errors.md
+//! [Crates and feature flags]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/reference/crates.md
+//! [What experimental means]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/experimental/overview.md
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroU32;
@@ -164,12 +292,21 @@ pub use eventcore_types::{
 // Internal imports for types used by this crate but not re-exported
 use eventcore_types::{EventStore, EventStoreError, MaxRetries, StreamVersion, StreamWrites};
 
-/// Number of reconstructed events at which an opt-in command-state projection
-/// is first persisted.
+/// The number of replayed events at which [`execute`] saves a command's first
+/// command-state snapshot.
 ///
-/// Commands opt in by implementing [`CommandLogic::command_state_snapshot_id`]
-/// and its serialization methods. The fixed-history benchmark measured
-/// approximately 14.6µs at 100 events and 116.5µs at 1,000 events.
+/// The constant applies to a command that returns a snapshot ID from
+/// [`CommandLogic::command_state_snapshot_id`] and has no usable snapshot
+/// stored under it. Such an attempt replays every stream in full, and if the
+/// events folded across all of the command's streams number at least this
+/// many, the resulting state is saved. Once a snapshot exists the threshold no
+/// longer applies: any later attempt that finds new events saves a
+/// replacement, however few they are.
+///
+/// The value is fixed and cannot be configured. [Command-state snapshots] in
+/// the guide explains when a snapshot pays for itself.
+///
+/// [Command-state snapshots]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/snapshots.md
 pub const COMMAND_STATE_SNAPSHOT_REFRESH_THRESHOLD: usize = 100;
 
 // Re-export projection public API
@@ -254,50 +391,116 @@ pub use eventcore_postgres as postgres;
 #[cfg(feature = "sqlite")]
 pub use eventcore_sqlite as sqlite;
 
-/// Validates a business rule condition and returns early with a
-/// `CommandError` when the condition is false.
+/// Returns a refusal from the enclosing function when a condition is false.
 ///
-/// Designed for command handlers (or any function returning
-/// `Result<_, CommandError>`) so domain invariants stay close to the logic
-/// without verbose boilerplate.
+/// `require!` states a business rule in one line of
+/// [`CommandLogic::handle`]. When the condition is true it does nothing. When
+/// the condition is false it runs `return Err(error)`, where the error is a
+/// [`CommandError`] built from the remaining arguments. The enclosing
+/// function or closure must therefore return `Result<_, CommandError>`
+/// exactly, because the macro does not convert into any other error type.
+/// The error arguments are evaluated only when the condition is false.
+///
+/// # Forms
+///
+/// `require!(condition, error)` accepts any expression whose type implements
+/// `Into<CommandError>`:
+///
+/// - A string literal or a `String`. The result is a
+///   [`CommandError::BusinessRuleViolation`] that carries only that text.
+/// - A domain error type with a `From` implementation for [`CommandError`],
+///   normally written with [`CommandError::business_rule_violated`]. The
+///   caller of [`execute`] can downcast the refusal back to the domain type,
+///   so prefer this form for any rule a caller may treat differently from
+///   another.
+/// - A [`CommandError`] value, which is returned unchanged.
+///
+/// `require!(condition, "format string", arg, ...)` takes a format string
+/// followed by at least one positional argument, formats them as
+/// [`format!`] does, and refuses with the resulting text.
+///
+/// Both forms allow a trailing comma.
+///
+/// A string with no argument after it is the first form and is **not**
+/// formatted, so a captured identifier is not interpolated
+/// ([#117](https://github.com/jwilger/eventcore/issues/117)):
+/// `require!(ok, "have {balance}")` refuses with the text `have {balance}`.
+/// Named arguments (`balance = balance`) are not accepted either. Pass the
+/// value positionally, or format it yourself and use the first form.
 ///
 /// # Examples
 ///
-/// With a literal message:
-/// ```
-/// # use eventcore::{require, CommandError};
-/// # fn check(balance: u64, amount: u64) -> Result<(), CommandError> {
-/// require!(balance >= amount, "Insufficient funds");
-/// # Ok(())
-/// # }
-/// ```
+/// A typed refusal, which a caller can tell apart from any other:
 ///
-/// With a formatted message:
 /// ```
-/// # use eventcore::{require, CommandError};
-/// # fn check(balance: u64, amount: u64) -> Result<(), CommandError> {
-/// require!(
-///     balance >= amount,
-///     "Insufficient: have {}, need {}",
-///     balance,
-///     amount,
+/// use eventcore::{CommandError, require};
+///
+/// #[derive(Debug, PartialEq, thiserror::Error)]
+/// enum LibraryError {
+///     #[error("the member already has three open loans")]
+///     LoanLimitReached,
+/// }
+///
+/// impl From<LibraryError> for CommandError {
+///     fn from(error: LibraryError) -> Self {
+///         CommandError::business_rule_violated(error)
+///     }
+/// }
+///
+/// fn check_loan_limit(open_loans: usize) -> Result<(), CommandError> {
+///     require!(open_loans < 3, LibraryError::LoanLimitReached);
+///     Ok(())
+/// }
+///
+/// assert!(check_loan_limit(2).is_ok());
+///
+/// let Err(CommandError::BusinessRuleViolation(rule)) = check_loan_limit(3) else {
+///     panic!("three open loans is a refusal");
+/// };
+/// assert_eq!(
+///     rule.downcast_ref::<LibraryError>(),
+///     Some(&LibraryError::LoanLimitReached)
 /// );
-/// # Ok(())
-/// # }
 /// ```
 ///
-/// With a typed error (any type implementing `Into<CommandError>`):
+/// A refusal that carries only text, written three ways:
+///
 /// ```
-/// # use eventcore::{require, CommandError};
-/// # #[derive(Debug, thiserror::Error)]
-/// # enum MyError { #[error("insufficient-funds")] InsufficientFunds }
-/// # impl From<MyError> for CommandError {
-/// #     fn from(e: MyError) -> Self { CommandError::BusinessRuleViolation(Box::new(e)) }
-/// # }
-/// # fn check(balance: u64, amount: u64) -> Result<(), CommandError> {
-/// require!(balance >= amount, MyError::InsufficientFunds);
-/// # Ok(())
-/// # }
+/// use eventcore::{CommandError, require};
+///
+/// fn literal(open_loans: usize) -> Result<(), CommandError> {
+///     require!(open_loans < 3, "the member already has three open loans");
+///     Ok(())
+/// }
+///
+/// fn positional(open_loans: usize) -> Result<(), CommandError> {
+///     require!(open_loans < 3, "{} loans are open, and the limit is {}", open_loans, 3);
+///     Ok(())
+/// }
+///
+/// fn preformatted(open_loans: usize) -> Result<(), CommandError> {
+///     require!(open_loans < 3, format!("{open_loans} loans are open"));
+///     Ok(())
+/// }
+///
+/// let text = |result: Result<(), CommandError>| result.expect_err("a refusal").to_string();
+/// assert_eq!(text(literal(3)), "the member already has three open loans");
+/// assert_eq!(text(positional(3)), "3 loans are open, and the limit is 3");
+/// assert_eq!(text(preformatted(3)), "3 loans are open");
+/// ```
+///
+/// A string without arguments is not a format string:
+///
+/// ```
+/// use eventcore::{CommandError, require};
+///
+/// fn unformatted(open_loans: usize) -> Result<(), CommandError> {
+///     require!(open_loans < 3, "{open_loans} loans are open");
+///     Ok(())
+/// }
+///
+/// let refusal = unformatted(3).expect_err("a refusal");
+/// assert_eq!(refusal.to_string(), "{open_loans} loans are open");
 /// ```
 #[macro_export]
 macro_rules! require {
@@ -318,13 +521,14 @@ macro_rules! require {
     };
 }
 
-/// The result of a successful [`execute`] call.
+/// What [`execute`] returns when a command commits.
 ///
-/// Returned when a command completes successfully, including state
-/// reconstruction, business rule validation, and atomic event persistence.
-/// Contains metadata about the execution, most notably how many attempts
-/// were needed before the command was committed (1 on first success,
-/// higher if optimistic-concurrency retries occurred).
+/// A value of this type means the command's events were appended, or the
+/// command returned no events and the append of nothing succeeded. It reports
+/// how many attempts that took and nothing else: the events written, their
+/// versions and their positions are not included. A caller that needs to
+/// report what was decided computes it from the command's inputs or reads it
+/// from a read model.
 #[derive(Debug)]
 pub struct ExecutionResponse {
     attempts: NonZeroU32,
@@ -335,98 +539,161 @@ impl ExecutionResponse {
         Self { attempts }
     }
 
-    /// Returns the number of execution attempts made before the command committed.
+    /// Returns how many attempts [`execute`] made, counting the one that
+    /// committed.
     ///
-    /// A value of `1` means the command succeeded on the first try. Values greater
-    /// than `1` indicate that optimistic-concurrency conflicts triggered retries.
+    /// The value is 1 when the first attempt committed and grows by one for
+    /// each version conflict that forced a retry. It never exceeds the
+    /// policy's `max_retries` plus one.
     pub fn attempts(&self) -> u32 {
         self.attempts.get()
     }
 }
 
-/// Defines the delay strategy between retry attempts.
+/// How long [`execute`] waits before each retry after a version conflict.
 ///
-/// Different backoff strategies are useful for different scenarios:
-/// - Fixed: Predictable timing for rate-limited APIs
-/// - Exponential: Reduces load during high-traffic periods
+/// Set it with [`RetryPolicy::backoff_strategy`]. The default policy uses
+/// [`Exponential`](BackoffStrategy::Exponential) with a base of 10 ms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackoffStrategy {
-    /// Fixed delay between all retry attempts.
+    /// Waits exactly `delay_ms` before every retry, with no jitter.
     ///
-    /// # Examples
+    /// The delays a command can add are bounded by `max_retries × delay_ms`,
+    /// which suits tests and callers that need a predictable worst case. A
+    /// delay of zero retries immediately.
     ///
-    /// ```rust
-    /// # use eventcore::{BackoffStrategy, DelayMilliseconds};
-    /// let strategy = BackoffStrategy::Fixed {
-    ///     delay_ms: DelayMilliseconds::new(50),
-    /// };
+    /// ```
+    /// use eventcore::{BackoffStrategy, DelayMilliseconds, RetryPolicy};
+    ///
+    /// let policy = RetryPolicy::new()
+    ///     .max_retries(10)
+    ///     .backoff_strategy(BackoffStrategy::Fixed {
+    ///         delay_ms: DelayMilliseconds::new(50),
+    ///     });
     /// ```
     Fixed {
-        /// Delay in milliseconds between each retry attempt
+        /// The wait before each retry, in milliseconds.
         delay_ms: DelayMilliseconds,
     },
 
-    /// Exponential backoff with base delay multiplied by 2^attempt.
+    /// Doubles the wait before each successive retry and adds jitter.
     ///
-    /// # Examples
+    /// The wait before retry *n*, counting from 1, is `base_ms × 2^(n − 1)`
+    /// multiplied by a random factor drawn uniformly from 0.8 to 1.2. With
+    /// the default base of 10 ms the four default retries wait about 10, 20,
+    /// 40 and 80 ms. The jitter keeps commands that conflicted together from
+    /// retrying in step and conflicting again.
     ///
-    /// ```rust
-    /// # use eventcore::{BackoffStrategy, DelayMilliseconds};
-    /// let strategy = BackoffStrategy::Exponential {
-    ///     base_ms: DelayMilliseconds::new(10),
-    /// };
+    /// The delay has no upper limit
+    /// ([#70](https://github.com/jwilger/eventcore/issues/70)): with a 10 ms
+    /// base the tenth retry waits about 5 seconds and the twentieth about 87
+    /// minutes, and [`execute`] does not return while it waits. Keep
+    /// `max_retries` small with this strategy.
+    ///
+    /// ```
+    /// use eventcore::{BackoffStrategy, DelayMilliseconds, RetryPolicy};
+    ///
+    /// let policy = RetryPolicy::new().backoff_strategy(BackoffStrategy::Exponential {
+    ///     base_ms: DelayMilliseconds::new(25),
+    /// });
     /// ```
     Exponential {
-        /// Base delay in milliseconds (multiplied by 2^attempt)
+        /// The wait before the first retry, in milliseconds, before jitter.
         base_ms: DelayMilliseconds,
     },
 }
 
-/// Callback trait for integrating with metrics systems during retry lifecycle.
+/// A callback that [`execute`] invokes before each retry.
 ///
-/// Library consumers implement this trait to receive notifications about retry
-/// attempts, enabling integration with metrics systems like Prometheus.
+/// Implement it to count or time retries in a metrics system, and install it
+/// with [`RetryPolicy::with_metrics_hook`]. One hook value may be shared by
+/// many concurrent commands, which is why the method takes `&self` and the
+/// trait requires `Send + Sync`.
+///
+/// ```
+/// use std::sync::Arc;
+/// use std::sync::atomic::{AtomicU64, Ordering};
+///
+/// use eventcore::{MetricsHook, RetryContext, RetryPolicy};
+///
+/// struct RetryCounter(Arc<AtomicU64>);
+///
+/// impl MetricsHook for RetryCounter {
+///     fn on_retry_attempt(&self, _ctx: &RetryContext) {
+///         self.0.fetch_add(1, Ordering::Relaxed);
+///     }
+/// }
+///
+/// let retries = Arc::new(AtomicU64::new(0));
+/// let policy = RetryPolicy::new().with_metrics_hook(RetryCounter(Arc::clone(&retries)));
+/// # let _ = policy;
+/// ```
 pub trait MetricsHook: Send + Sync {
-    /// Called when a retry attempt is about to be made.
+    /// Records that an attempt ended in a version conflict and a retry will
+    /// follow.
     ///
-    /// # Parameters
-    ///
-    /// * `ctx` - Context about the retry attempt (streams, attempt number, delay)
+    /// [`execute`] calls this once per retry, after the conflict and before
+    /// it sleeps for the backoff delay. It is not called for the first
+    /// attempt, and it is not called when the last permitted attempt
+    /// conflicts and [`execute`] gives up. The call is synchronous on the
+    /// task that runs the command, so an implementation should record and
+    /// return; a panic here unwinds through [`execute`].
     fn on_retry_attempt(&self, ctx: &RetryContext);
 }
 
-/// Context information passed to metrics hooks during retry lifecycle.
+/// What a [`MetricsHook`] is told about one retry.
 ///
-/// Provides structured data about the retry attempt for metrics collection.
+/// [`execute`] builds a value for each retry and passes it by reference to
+/// [`MetricsHook::on_retry_attempt`]. It does not say which stream
+/// conflicted.
 #[derive(Debug, Clone)]
 pub struct RetryContext {
-    /// The set of streams being retried (guaranteed non-empty)
+    /// The streams the failed attempt read, in the order it read them:
+    /// declared streams first, then any that a [`StreamResolver`] added.
+    /// Never empty.
+    ///
+    /// For a command that uses command-state snapshots this holds the
+    /// declared streams only
+    /// ([#63](https://github.com/jwilger/eventcore/issues/63)).
     pub streams: Vec<StreamId>,
-    /// The current retry attempt number (1-based)
+    /// The number of the retry about to be made: 1 for the first retry, which
+    /// is the command's second attempt.
     pub attempt: AttemptNumber,
-    /// The delay in milliseconds before this retry attempt
+    /// How long [`execute`] will sleep before that retry, in milliseconds,
+    /// with jitter already applied.
     pub delay_ms: DelayMilliseconds,
 }
 
-/// Configuration for automatic retry behavior on concurrency conflicts.
+/// How [`execute`] responds to a version conflict: how many times it retries,
+/// how long it waits, and what it reports.
 ///
-/// RetryPolicy allows library consumers to customize how execute() handles
-/// version conflicts during command execution. Uses method chaining for
-/// ergonomic configuration.
+/// A version conflict means another command appended to one of the streams
+/// this command read, after the read and before the append. Nothing was
+/// written, so [`execute`] can run the whole command again against the new
+/// history. The policy governs only that case. A refusal from `handle` and
+/// every other store failure end execution on the attempt where they occur,
+/// whatever the policy says.
 ///
-/// # Examples
+/// Build a policy with [`RetryPolicy::new`] and adjust it with the chained
+/// setters. A policy is cheap to clone, so build one and clone it for each
+/// call.
 ///
-/// ```rust
-/// # use eventcore::{RetryPolicy, BackoffStrategy, DelayMilliseconds};
-/// // Custom retry policy with 2 retries (3 total attempts) instead of default 4 retries
-/// let policy = RetryPolicy::new().max_retries(2);
+/// ```
+/// use eventcore::{BackoffStrategy, DelayMilliseconds, RetryPolicy};
 ///
-/// // Custom retry policy with fixed backoff
-/// let policy = RetryPolicy::new()
+/// // The defaults: up to 4 retries, exponential backoff from 10 ms.
+/// let default_policy = RetryPolicy::new();
+///
+/// // At most 3 attempts, 50 ms apart.
+/// let bounded = RetryPolicy::new()
 ///     .max_retries(2)
 ///     .backoff_strategy(BackoffStrategy::Fixed {
 ///         delay_ms: DelayMilliseconds::new(50),
 ///     });
+///
+/// // No retries: the first conflict is returned to the caller.
+/// let caller_retries = RetryPolicy::new().max_retries(0);
+/// # let _ = (default_policy, bounded, caller_retries);
 /// ```
 #[derive(Clone)]
 pub struct RetryPolicy {
@@ -436,12 +703,12 @@ pub struct RetryPolicy {
 }
 
 impl RetryPolicy {
-    /// Create a new RetryPolicy with default values.
+    /// Creates the default policy, which is also what [`Default`] returns.
     ///
-    /// Default configuration:
-    /// - max_retries: 4 (5 total attempts including initial)
-    /// - backoff_strategy: Exponential with 10ms base
-    /// - jitter: ±20% (applied during execution)
+    /// The default allows 4 retries after the first attempt, so at most 5
+    /// attempts. It waits with [`BackoffStrategy::Exponential`] from a base
+    /// of 10 ms (about 10, 20, 40 and 80 ms, each with ±20% jitter) and has
+    /// no metrics hook.
     pub fn new() -> Self {
         Self {
             max_retries: MaxRetries::new(4),
@@ -452,60 +719,32 @@ impl RetryPolicy {
         }
     }
 
-    /// Configure the maximum number of retry attempts.
+    /// Sets how many times [`execute`] retries after a version conflict.
     ///
-    /// Returns self for method chaining.
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// # use eventcore::RetryPolicy;
-    /// let policy = RetryPolicy::new().max_retries(2);
-    /// ```
+    /// The count excludes the first attempt, so `max_retries(2)` permits 3
+    /// attempts. The default is 4. Zero disables retrying: the first conflict
+    /// is returned as [`CommandError::ConcurrencyError`], which is the right
+    /// setting when the caller has its own retry loop. Any `u32` is accepted,
+    /// but a large value combined with exponential backoff produces very long
+    /// waits ([#70](https://github.com/jwilger/eventcore/issues/70)).
     pub fn max_retries(mut self, retries: u32) -> Self {
         self.max_retries = MaxRetries::new(retries);
         self
     }
 
-    /// Configure the backoff strategy for retry delays.
+    /// Sets how long [`execute`] waits before each retry.
     ///
-    /// Returns self for method chaining.
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// # use eventcore::{RetryPolicy, BackoffStrategy, DelayMilliseconds};
-    /// let policy = RetryPolicy::new()
-    ///     .backoff_strategy(BackoffStrategy::Fixed {
-    ///         delay_ms: DelayMilliseconds::new(50),
-    ///     });
-    /// ```
+    /// The default is [`BackoffStrategy::Exponential`] with a base of 10 ms.
     pub fn backoff_strategy(mut self, strategy: BackoffStrategy) -> Self {
         self.backoff_strategy = strategy;
         self
     }
 
-    /// Configure a metrics hook for retry lifecycle events.
+    /// Installs a [`MetricsHook`] that [`execute`] calls before each retry.
     ///
-    /// The hook will receive callbacks on each retry attempt with structured context data
-    /// for metrics collection systems.
-    ///
-    /// Returns self for method chaining.
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// # use eventcore::{RetryPolicy, MetricsHook, RetryContext};
-    /// struct MyMetricsHook;
-    /// impl MetricsHook for MyMetricsHook {
-    ///     fn on_retry_attempt(&self, _ctx: &RetryContext) {
-    ///         // Record metrics
-    ///     }
-    /// }
-    ///
-    /// let policy = RetryPolicy::new()
-    ///     .with_metrics_hook(MyMetricsHook);
-    /// ```
+    /// A policy holds at most one hook, and a second call replaces the first.
+    /// The default policy has none. Clones of the policy share the same hook
+    /// value. [`MetricsHook`] shows an implementation.
     pub fn with_metrics_hook<H: MetricsHook + 'static>(mut self, hook: H) -> Self {
         self.metrics_hook = Some(Arc::new(hook));
         self
@@ -543,18 +782,9 @@ fn calculate_jitter_factor(random_value: f64) -> f64 {
     1.0 + (random_value - 0.5) * 0.4
 }
 
-/// Apply jitter factor to a base delay value.
+/// Multiplies a delay in milliseconds by a jitter factor.
 ///
-/// Multiplies the base delay by the jitter factor and converts to microseconds.
-///
-/// # Arguments
-///
-/// * `base_delay` - Base delay in milliseconds
-/// * `jitter_factor` - Multiplicative factor to apply (typically in range [0.8, 1.2])
-///
-/// # Returns
-///
-/// Jittered delay in milliseconds as u64
+/// The result is truncated to whole milliseconds and saturates at `u64::MAX`.
 fn apply_jitter(base_delay: u64, jitter_factor: f64) -> u64 {
     (base_delay as f64 * jitter_factor) as u64
 }
@@ -598,35 +828,216 @@ pub(crate) fn compute_retry_delay_ms(
     }
 }
 
-/// Execute a command against the event store with a custom retry policy.
+/// Executes a command: reads its streams, folds them into command state, lets
+/// the command decide, and appends the events it returns in one atomic write.
 ///
-/// This is the primary entry point for EventCore. It orchestrates the complete
-/// command execution workflow: loading state from multiple streams, validating
-/// business rules, and atomically committing resulting events.
+/// `store` is any [`eventcore_types::EventStore`], passed by
+/// value or by reference; `execute(&store, ...)` is the usual call because a
+/// reference to a store is itself a store. The command is consumed. `policy`
+/// decides what happens on a version conflict, and [`RetryPolicy::new`] gives
+/// the defaults.
 ///
-/// Internally, this function drives an `ExecutePipeline` state machine that
-/// yields effects (read stream, append events, sleep). This function is the
-/// thin shell loop that dispatches those effects to the `EventStore` trait.
+/// # One attempt
 ///
-/// # Type Parameters
+/// An attempt is one pass from reading to appending:
 ///
-/// * `C` - A command implementing [`CommandLogic`] that defines the business operation
-/// * `S` - An event store implementing [`EventStore`] for persistence
+/// 1. **Start.** The streams from
+///    [`CommandStreams::stream_declarations`] are queued in declaration
+///    order, and state starts as `State::default()`.
+/// 2. **Read and fold.** The stream at the front of the queue is read from
+///    its first event to its last, and each event is passed to
+///    [`CommandLogic::apply`] as it arrives. A stream that has never been
+///    written to reads as empty. The number of events folded becomes the
+///    version the stream is expected to still have at the append.
+/// 3. **Discover.** If [`CommandLogic::stream_resolver`] returns a resolver,
+///    it is called with the state so far, and any stream it names that is
+///    not already known joins the back of the queue. Steps 2 and 3 repeat
+///    until the queue is empty. Nothing bounds this loop, so a resolver that
+///    keeps naming new streams keeps `execute` reading
+///    ([#69](https://github.com/jwilger/eventcore/issues/69)).
+/// 4. **Decide.** [`CommandLogic::handle`] receives the final state. If it
+///    returns an error, `execute` returns that error at once: nothing is
+///    written, nothing is retried, and the store is not consulted again.
+/// 5. **Append.** Every stream read in this attempt is registered with its
+///    expected version, whether or not an event is written to it. Each
+///    returned event is routed to the stream named by [`Event::stream_id`],
+///    and the whole write goes to the store in one call. The store stores
+///    every event if every registered stream still has its expected version,
+///    and otherwise stores nothing and reports a version conflict.
 ///
-/// # Parameters
+/// The fold order is stream by stream in queue order, oldest event first
+/// within a stream. It is not the order in which the events were recorded
+/// across streams, so write `apply` so that the order of streams does not
+/// matter.
 ///
-/// * `store` - The event store for reading/writing events
-/// * `command` - The command to execute
-/// * `policy` - Retry policy configuration (max attempts, backoff strategy, etc.)
+/// # Retries
+///
+/// A version conflict at step 5 is the only failure `execute` retries. It
+/// waits for the delay the policy's [`BackoffStrategy`] gives and then runs a
+/// complete new attempt: the queue is rebuilt, state starts again from the
+/// default, every stream is read again in full, and `handle` decides again
+/// against the history that won the race. The second decision may differ from
+/// the first, and a refusal on a later attempt is returned as a refusal.
+///
+/// Because `apply` and `handle` can run once per attempt, they must compute
+/// only from their arguments and the command's fields. Code in them that
+/// sends a message or reads a clock does so once per attempt.
+///
+/// When the attempt that uses the policy's last retry also conflicts,
+/// `execute` returns [`CommandError::ConcurrencyError`].
+///
+/// # What a result means
+///
+/// `Ok` after a write means the state `handle` decided on was the state of
+/// every stream the attempt read at the moment of the append. The returned
+/// [`ExecutionResponse`] reports only the number of attempts.
+///
+/// Two results are weaker than they look:
+///
+/// - A refusal is returned without a version check
+///   ([#72](https://github.com/jwilger/eventcore/issues/72)). Streams are
+///   read one after another, so a rule that compares two streams can refuse
+///   on a combination of their contents that never existed together.
+/// - A command that returns no events succeeds and leaves the store
+///   unchanged, but only the in-memory store checks the expected versions of
+///   such a write
+///   ([#58](https://github.com/jwilger/eventcore/issues/58)). On the other
+///   stores `Ok` means the decision was made against the history as read.
+///
+/// `execute` has no timeout and no cancellation signal. Dropping its future
+/// during the append leaves the outcome unknown to the caller: the events may
+/// or may not have been stored.
+///
+/// # Command-state snapshots
+///
+/// If [`CommandLogic::command_state_snapshot_id`] returns an ID, steps 1 to 3
+/// are replaced by a shorter reconstruction. `execute` loads the snapshot
+/// stored under the ID, restores the state with
+/// [`CommandLogic::deserialize_command_state_snapshot`], and reads only the
+/// events after the versions the snapshot recorded. Without a usable
+/// snapshot it replays in full, as above. It saves a new snapshot before
+/// calling `handle` when a full replay folded at least
+/// [`COMMAND_STATE_SNAPSHOT_REFRESH_THRESHOLD`] events, or when an existing
+/// snapshot was behind. The state and the expected versions are the same as
+/// a full replay would give, and the decision, append and retries are
+/// unchanged.
+///
+/// A stored snapshot that cannot be deserialized fails the command on every
+/// execution until the command uses a different ID; `execute` does not fall
+/// back to a replay
+/// ([#71](https://github.com/jwilger/eventcore/issues/71)).
 ///
 /// # Errors
 ///
-/// Returns [`CommandError`] if:
-/// - Stream resolution fails
-/// - Event loading fails
-/// - Business rule validation fails (via command's `handle()`)
-/// - Event persistence fails
-/// - Optimistic concurrency conflicts occur after exhausting retries
+/// | Error | Cause | Retried |
+/// | --- | --- | --- |
+/// | Whatever `handle` returns, normally [`CommandError::BusinessRuleViolation`] | The command refused. Nothing was written | No |
+/// | [`CommandError::ConcurrencyError`]`(n)` | Every permitted attempt ended in a version conflict. `n` is the policy's `max_retries`. Nothing was written | It is the result of retrying |
+/// | [`CommandError::EventStoreError`] holding `StoreFailure` | The store could not complete a read, the append, or a snapshot load or save. After a failed append the outcome is unknown if the failure hit the commit itself | No |
+/// | [`CommandError::EventStoreError`] holding `DeserializationFailed` | A stored event in a stream the command read could not be decoded as the command's event type | No |
+/// | [`CommandError::EventStoreError`] holding `SerializationFailed` | An event returned by `handle` could not be serialized to JSON | No |
+/// | [`CommandError::EventStoreError`] holding `UndeclaredStream` | An event returned by `handle` names a stream the attempt did not read: one that is neither declared nor discovered | No |
+/// | [`CommandError::ValidationError`] | The command returned a snapshot ID without overriding the snapshot serialization methods, or one of those methods returned this error | No |
+///
+/// The inner values are variants of
+/// [`eventcore_types::EventStoreError`]. Its
+/// `VersionConflict` variant never reaches the caller, because `execute`
+/// turns conflicts into retries and finally into `ConcurrencyError`.
+///
+/// # Observability
+///
+/// `execute` runs inside a `tracing` span named `execute`, which has no
+/// fields. It emits an INFO event when the append commits, a WARN event
+/// before each retry with the fields `attempt`, `delay_ms` and `streams`, and
+/// an ERROR event with `max_retries` and `streams` and no message when
+/// retries run out
+/// ([#93](https://github.com/jwilger/eventcore/issues/93)). A refusal or a
+/// store failure emits nothing. A command that uses snapshots emits the span
+/// and none of the events
+/// ([#63](https://github.com/jwilger/eventcore/issues/63)). For metrics,
+/// install a [`MetricsHook`].
+///
+/// # Examples
+///
+/// ```
+/// use eventcore::{CommandError, RetryPolicy, StreamId, execute};
+/// use eventcore_memory::InMemoryEventStore;
+/// # use eventcore::{Command, CommandLogic, Event, NewEvents, require};
+/// # use serde::{Deserialize, Serialize};
+/// #
+/// # #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// # struct CopyAcquired {
+/// #     copy: StreamId,
+/// #     title: String,
+/// # }
+/// #
+/// # impl Event for CopyAcquired {
+/// #     fn stream_id(&self) -> &StreamId {
+/// #         &self.copy
+/// #     }
+/// #     fn event_type_name() -> &'static str {
+/// #         "CopyAcquired"
+/// #     }
+/// # }
+/// #
+/// # /// Records that the library owns a copy. A copy can be acquired once.
+/// # #[derive(Command)]
+/// # struct AcquireCopy {
+/// #     #[stream]
+/// #     copy: StreamId,
+/// #     title: String,
+/// # }
+/// #
+/// # impl CommandLogic for AcquireCopy {
+/// #     type Event = CopyAcquired;
+/// #     type State = bool;
+/// #
+/// #     fn apply(&self, _already_acquired: bool, _event: &CopyAcquired) -> bool {
+/// #         true
+/// #     }
+/// #
+/// #     fn handle(&self, already_acquired: bool) -> Result<NewEvents<CopyAcquired>, CommandError> {
+/// #         require!(!already_acquired, "this copy is already in the library");
+/// #         Ok(vec![CopyAcquired {
+/// #             copy: self.copy.clone(),
+/// #             title: self.title.clone(),
+/// #         }]
+/// #         .into())
+/// #     }
+/// # }
+///
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), CommandError> {
+/// let store = InMemoryEventStore::new();
+/// let acquire = || AcquireCopy {
+///     copy: StreamId::try_new("copy-7").expect("valid stream id"),
+///     title: "Dune".to_owned(),
+/// };
+///
+/// // The copy's stream is empty, so the command is accepted.
+/// let response = execute(&store, acquire(), RetryPolicy::new()).await?;
+/// assert_eq!(response.attempts(), 1);
+///
+/// // The second execution reads the first one's event and is refused.
+/// match execute(&store, acquire(), RetryPolicy::new()).await {
+///     Ok(_) => panic!("a copy can be acquired once"),
+///     Err(CommandError::BusinessRuleViolation(rule)) => {
+///         assert_eq!(rule.to_string(), "this copy is already in the library");
+///     }
+///     Err(CommandError::ConcurrencyError(retries)) => {
+///         panic!("still conflicting after {retries} retries");
+///     }
+///     Err(other) => return Err(other),
+/// }
+/// # Ok(())
+/// # }
+/// ```
+///
+/// The guide chapters [How a command executes] and
+/// [Concurrency and retries] cover the same ground at length.
+///
+/// [How a command executes]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/command-execution.md
+/// [Concurrency and retries]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/concurrency.md
 #[tracing::instrument(name = "execute", skip_all, fields())]
 pub async fn execute<C, S>(
     store: S,
@@ -683,7 +1094,7 @@ where
     }
 }
 
-/// Executes an opt-in command from a durable state projection.
+/// Runs the attempt loop for a command that returned a snapshot ID.
 async fn execute_with_snapshot<C, S>(
     store: &S,
     command: &C,
@@ -746,13 +1157,14 @@ where
     }
 }
 
-/// Reconstructs command state and emits a replacement projection when
-/// a fresh replay reaches the threshold or an existing projection has a tail.
+/// Reconstructs command state from a stored snapshot or a full replay, and
+/// returns a snapshot to save when a full replay reached the threshold or the
+/// stored snapshot was behind.
 ///
-/// A checkpoint holds the state after a completed stream. If an earlier stream
-/// advances, all later streams are replayed in full, preserving the executor's
-/// BFS discovery and replay order rather than treating the state fold as
-/// commutative.
+/// A replay checkpoint holds the state after one completed stream. If an
+/// earlier stream has new events, every later stream is replayed in full, so
+/// the fold keeps the executor's discovery and replay order and is never
+/// treated as commutative.
 async fn reconstruct_command_snapshot<C, S>(
     store: &S,
     command: &C,
@@ -1023,17 +1435,13 @@ where
     Ok((state, count))
 }
 
-/// Open a stream and push its events into the pipeline one event at a time.
+/// Opens a stream and pushes its events into the pipeline one at a time.
 ///
-/// This is the heart of the #364 streaming-read change: instead of collecting
-/// the entire stream into a `Vec` and folding it in one shot, the shell pulls
-/// each event from the async stream and hands it to `pipeline.resume(...)`,
-/// which folds it into the in-progress command state immediately. Only the
-/// in-progress state is retained — the stream is never materialized here.
+/// Each event is folded into the in-progress command state as it arrives, so
+/// this function never collects the stream.
 ///
-/// Returns the next `PipelineStep` for the outer execution loop to drive: the
-/// step the pipeline reaches once the stream ends, or a `Done(Error)` if
-/// opening the stream or decoding an event failed.
+/// Returns the step the pipeline reaches once the stream ends, or a
+/// `Done(Error)` step if opening the stream or decoding an event failed.
 async fn pump_stream_reads<C, S>(
     store: &S,
     pipeline: &mut execute_pipeline::ExecutePipeline<C>,

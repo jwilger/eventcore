@@ -6,12 +6,35 @@ use serde_json::Value;
 
 use crate::{StreamId, StreamVersion};
 
-/// Stable identifier for a command-state projection.
+/// The key under which a command-state snapshot is stored.
 ///
-/// Command authors choose this value to identify the state reconstructed for a
-/// particular consistency boundary. It must include every command-specific
-/// dimension that changes how the command folds state, including a state-schema
-/// version when an older serialized form cannot be read.
+/// A command returns one from
+/// [`CommandLogic::command_state_snapshot_id`](crate::CommandLogic::command_state_snapshot_id)
+/// to opt into snapshots. Executions that return equal IDs share one
+/// snapshot, so the ID has to name everything that shapes the state: the
+/// command, the streams it reads, any other field its fold consults, and a
+/// version of the state's serialized shape. That method's documentation gives
+/// the full rule.
+///
+/// `CommandStateSnapshotId::try_new` trims leading and trailing whitespace
+/// and rejects a value that is then empty or longer than 255 characters. The
+/// text is available through `Display`, `AsRef<str>` and `into_inner`.
+///
+/// # Examples
+///
+/// ```
+/// use eventcore_types::CommandStateSnapshotId;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let id = CommandStateSnapshotId::try_new("reserve-copy/v1/copy-0042")?;
+/// assert_eq!(id.as_ref(), "reserve-copy/v1/copy-0042");
+///
+/// // A key that is too long is rejected. A command can fall back to a full
+/// // fold by returning `None` in that case.
+/// assert!(CommandStateSnapshotId::try_new("x".repeat(256)).is_err());
+/// # Ok(())
+/// # }
+/// ```
 #[nutype(
     sanitize(trim),
     validate(not_empty, len_char_max = 255),
@@ -31,40 +54,61 @@ use crate::{StreamId, StreamVersion};
 )]
 pub struct CommandStateSnapshotId(String);
 
-/// A durable command-state read-model projection.
+/// A stored copy of one command's state, with the version of each stream the
+/// state covers.
 ///
-/// The serialized state is paired with the stream versions it represents so an
-/// executor can catch it up from later events. Replay checkpoints retain the
-/// grouped stream/discovery order needed when a tail in an earlier stream means
-/// later streams must be replayed in full.
+/// The executor builds snapshots for commands that opt in, and an
+/// [`EventStore`](crate::EventStore) that supports them stores each one under
+/// its [`CommandStateSnapshotId`] and returns it unchanged. On a later
+/// execution the executor restores the state and reads each stream only after
+/// the recorded version. A snapshot is a cache of a fold: the events remain
+/// the record, and a missing snapshot costs one full fold. A snapshot that
+/// is present and cannot be read fails the command instead
+/// ([#71](https://github.com/jwilger/eventcore/issues/71)).
+///
+/// The type serializes with serde so that a backend can store it as JSON.
+/// Application code has no reason to construct or inspect one. The guide
+/// chapter
+/// [Command-state snapshots](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/snapshots.md)
+/// explains how the parts are used.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandStateSnapshot {
-    /// JSON representation of command state supplied by the command.
+    /// The command state after every stream was folded, as produced by
+    /// [`CommandLogic::serialize_command_state_snapshot`](crate::CommandLogic::serialize_command_state_snapshot).
     pub state: Value,
-    /// Per-stream versions included in `state`.
+    /// For every stream that was read, the number of its events folded into
+    /// `state`.
     pub stream_versions: HashMap<StreamId, StreamVersion>,
-    /// Serialized states immediately after each stream in replay order.
+    /// The state as it stood after each stream, in the order the streams were
+    /// folded.
     ///
-    /// These checkpoints preserve grouped multi-stream replay semantics when an
-    /// earlier stream receives new events: its tail can be folded into its own
-    /// completed state before later streams are replayed from scratch.
+    /// State is folded one stream after another. When an earlier stream has
+    /// gained events, they cannot be applied on top of the final state,
+    /// because a full fold would have applied them before the later streams.
+    /// The executor instead resumes from the checkpoint of the first stream
+    /// that changed and folds the streams after it again in full. A snapshot
+    /// deserialized from JSON without this field gets an empty list, and the
+    /// executor treats such a snapshot as absent and folds in full.
     #[serde(default)]
     pub replay_checkpoints: Vec<CommandStateReplayCheckpoint>,
 }
 
-/// A command-state projection checkpoint after one stream was fully replayed.
+/// The command state at the point where one stream had just been folded,
+/// kept inside a [`CommandStateSnapshot`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandStateReplayCheckpoint {
-    /// Stream that was just completed in replay order.
+    /// The stream whose events were folded last.
     pub stream_id: StreamId,
-    /// Serialized command state after that stream.
+    /// The serialized command state after that stream and all streams before
+    /// it.
     pub state: Value,
-    /// Version vector represented by `state`.
+    /// The versions of the streams folded so far, this one included.
     pub stream_versions: HashMap<StreamId, StreamVersion>,
 }
 
 impl CommandStateSnapshot {
-    /// Creates a snapshot from a serialized state and its stream version vector.
+    /// Creates a snapshot of `state` that covers `stream_versions`, with no
+    /// replay checkpoints.
     pub fn new(state: Value, stream_versions: HashMap<StreamId, StreamVersion>) -> Self {
         Self {
             state,
@@ -73,7 +117,8 @@ impl CommandStateSnapshot {
         }
     }
 
-    /// Adds replay-order checkpoints to this projection.
+    /// Returns the snapshot with `replay_checkpoints` in place of any it
+    /// already had.
     pub fn with_replay_checkpoints(
         mut self,
         replay_checkpoints: Vec<CommandStateReplayCheckpoint>,
@@ -82,9 +127,45 @@ impl CommandStateSnapshot {
         self
     }
 
-    /// Returns whether this projection includes every stream version represented
-    /// by `other`, preventing an older command attempt from regressing a newer
-    /// durable projection.
+    /// Returns whether this snapshot is at least as recent as `other` for
+    /// every stream `other` lists.
+    ///
+    /// The result is `true` when each stream in `other.stream_versions` is
+    /// also in this snapshot at an equal or higher version. Streams that only
+    /// this snapshot lists are ignored, so a snapshot covers itself and any
+    /// snapshot with no streams. A backend calls this in
+    /// [`EventStore::save_command_state_snapshot`](crate::EventStore::save_command_state_snapshot)
+    /// and replaces a stored snapshot only when the new one covers it, which
+    /// keeps an attempt that read older history from undoing a newer
+    /// snapshot.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::collections::HashMap;
+    ///
+    /// use eventcore_types::{CommandStateSnapshot, StreamId, StreamVersion};
+    /// use serde_json::json;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let copy = StreamId::try_new("copy-0042")?;
+    /// let at = |version| {
+    ///     CommandStateSnapshot::new(
+    ///         json!({ "on_shelf": true }),
+    ///         HashMap::from([(copy.clone(), StreamVersion::new(version))]),
+    ///     )
+    /// };
+    ///
+    /// assert!(at(120).covers(&at(100)));
+    /// assert!(at(100).covers(&at(100)));
+    /// assert!(!at(100).covers(&at(120)));
+    ///
+    /// // A snapshot of other streams covers nothing this one lists.
+    /// let unrelated = CommandStateSnapshot::new(json!(null), HashMap::new());
+    /// assert!(!unrelated.covers(&at(100)));
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn covers(&self, other: &Self) -> bool {
         other.stream_versions.iter().all(|(stream_id, version)| {
             self.stream_versions

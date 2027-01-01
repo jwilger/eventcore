@@ -146,6 +146,11 @@ were displayed. Such a model never exits `0`, a known defect
 ([#98](https://github.com/jwilger/eventcore/issues/98)); the example model uses
 a `system` trigger for that reason.
 
+Only the scenarios of a command slice with a declared trigger ground an event.
+An event that an automation slice lists is never grounded, so every such event
+raises a finding and a model with an automation slice never exits `0` either
+([#134](https://github.com/jwilger/eventcore/issues/134)).
+
 In Rust, `Workflow::check()` returns the findings of the plain CLI,
 `Workflow::check_exact_givens()` those of `--exact-givens`, and
 `Workflow::design_report(exact)` findings and sources together.

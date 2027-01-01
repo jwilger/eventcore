@@ -10,7 +10,10 @@ use crate::config::{BackendChoice, StressConfig};
 use crate::domain::{BankAccountEvent, Deposit, new_stream_id, test_amount};
 use crate::metrics::MetricsReport;
 
-/// Balance-tracking projector for stress testing.
+/// A projector that sums deposits and withdrawals per stream, used to check
+/// that a projection delivered every stream's events.
+///
+/// Its projector name is `balance-tracker`.
 pub struct BalanceTrackingProjector {
     balances: Arc<Mutex<HashMap<String, u64>>>,
 }
@@ -62,9 +65,25 @@ impl Projector for BalanceTrackingProjector {
     }
 }
 
-/// Run the projection scenario:
-/// Phase 1: Write events concurrently (like throughput scenario)
-/// Phase 2: Run projection and measure catch-up performance
+/// Runs the projection scenario: tasks write deposits to one stream each, and
+/// then a single batch-mode projection reads them all.
+///
+/// Each task writes `config.iterations` events, capped at 900 divided by the
+/// number of tasks and then raised to at least 5
+/// ([#131](https://github.com/jwilger/eventcore/issues/131)). The cap is meant to
+/// keep the total within the 1,000 events one batch-mode run delivers
+/// ([#56](https://github.com/jwilger/eventcore/issues/56)), and up to 180
+/// tasks it does. Above 200 tasks the floor of 5 puts the total over 1,000,
+/// and the scenario then passes although only part was projected, or fails
+/// its own check ([#133](https://github.com/jwilger/eventcore/issues/133)). The
+/// duration setting is not used.
+///
+/// The report's elapsed time and throughput cover the projection run only
+/// and are computed from the number of events written, and its latency
+/// figures are all zero. The scenario passes if the read model
+/// ends with a non-zero balance for every stream, and fails if the projection
+/// returns an error. The check assumes the store held no other events of this
+/// type beforehand.
 pub async fn run(config: &StressConfig) -> MetricsReport {
     match config.backend {
         BackendChoice::Memory => {

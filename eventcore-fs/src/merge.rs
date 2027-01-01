@@ -11,7 +11,12 @@ use uuid::Uuid;
 use crate::error::FsEventStoreError;
 use crate::format::TransactionHeader;
 
-/// Identifies a transaction by its UUID7.
+/// Identifies one transaction: the UUIDv7 that also names its file under
+/// `events/`.
+///
+/// A transaction is the set of events one append, or one fork resolution,
+/// wrote. The file is `events/<id>.jsonl`. Convert with `TransactionId::new`
+/// and `into_inner`.
 #[nutype(derive(
     Debug,
     Clone,
@@ -28,10 +33,18 @@ use crate::format::TransactionHeader;
 ))]
 pub struct TransactionId(Uuid);
 
-/// A divergence on a stream: two or more concurrent transactions that each
-/// extended the stream from the same base version (ADR-0041). A fork only
-/// arises after a `git merge` unions histories written offline; single-writer
-/// histories never fork.
+/// A stream that two or more transactions extended from the same version
+/// without knowing of each other.
+///
+/// Forks arise when git merges the histories of two clones, since clones cannot
+/// check versions against each other. Both sides' events remain in the stream.
+/// A fork stays reported, by [`status`](crate::FileEventStore::status) and
+/// [`detect_forks`](crate::FileEventStore::detect_forks), until some transaction descends from
+/// all of its competing transactions.
+///
+/// A fork is recorded for every stream a command registered, including streams
+/// it only read, so a reported fork does not prove that either side added an
+/// event to the stream ([#81](https://github.com/jwilger/eventcore/issues/81)).
 #[derive(Debug, Clone)]
 pub struct Fork {
     stream_id: StreamId,
@@ -40,26 +53,29 @@ pub struct Fork {
 }
 
 impl Fork {
-    /// The stream that diverged.
+    /// Returns the stream that forked.
     pub fn stream_id(&self) -> &StreamId {
         &self.stream_id
     }
 
-    /// The version both branches built on before diverging.
+    /// Returns the version at which every competing transaction expected the
+    /// stream.
     pub fn base_version(&self) -> StreamVersion {
         self.base_version
     }
 
-    /// The concurrent transactions, in deterministic order.
+    /// Returns the competing transactions, at least two, sorted by identifier.
     pub fn transactions(&self) -> &[TransactionId] {
         &self.transactions
     }
 }
 
-/// A transaction whose `parent_transaction_ids` reference files not present on
-/// disk — a partial or aborted `git merge` (ADR-0046). It is reported, never
-/// crashed on or silently dropped; when the missing files arrive the reference
-/// resolves on the next read.
+/// A transaction that names a parent whose file is not under `events/`.
+///
+/// This happens when a merge brought in only part of the other clone's files.
+/// The store still opens and treats the missing link as absent. The transaction
+/// stops being reported once the missing files are present and the store is
+/// opened again. Listed by [`StoreStatus::dangling`].
 #[derive(Debug, Clone)]
 pub struct DanglingTransaction {
     pub(crate) transaction_id: TransactionId,
@@ -67,20 +83,24 @@ pub struct DanglingTransaction {
 }
 
 impl DanglingTransaction {
-    /// The transaction with one or more absent parents.
+    /// Returns the transaction that has missing parents.
     pub fn transaction_id(&self) -> TransactionId {
         self.transaction_id
     }
 
-    /// The parent transactions referenced but not present on disk.
+    /// Returns the parents it names that are not on disk.
     pub fn missing_parents(&self) -> &[TransactionId] {
         &self.missing_parents
     }
 }
 
-/// A transaction file rejected by the read-time fsck because its payload did
-/// not match the recorded content-hash anchor — an illegal edit a `merge=union`
-/// would otherwise mask (ADR-0046).
+/// A transaction file whose event lines do not match the SHA-256 hash in its
+/// header.
+///
+/// The file was edited after it was written, or a merge spliced lines into it.
+/// Its events are left out of every stream. Restore the file from git history.
+/// The hash does not cover the header line. Listed by
+/// [`StoreStatus::integrity_failures`].
 #[derive(Debug, Clone)]
 pub struct IntegrityFailure {
     pub(crate) transaction_id: TransactionId,
@@ -88,18 +108,24 @@ pub struct IntegrityFailure {
 }
 
 impl IntegrityFailure {
-    /// The rejected transaction.
+    /// Returns the transaction whose file was rejected.
     pub fn transaction_id(&self) -> TransactionId {
         self.transaction_id
     }
 
-    /// A human-readable description of the integrity mismatch.
+    /// Returns a description naming the expected and the computed hash.
     pub fn detail(&self) -> &str {
         &self.detail
     }
 }
 
-/// A snapshot of the store's reconciliation state.
+/// What a store reports about its merged history, returned by
+/// [`FileEventStore::status`](crate::FileEventStore::status).
+///
+/// The value is a snapshot taken when `status` was called. It covers the
+/// transaction files present when the store was opened and everything that
+/// store has written since; files that git added to `events/` while the store
+/// was open are not included ([#80](https://github.com/jwilger/eventcore/issues/80)).
 #[derive(Debug, Clone)]
 pub struct StoreStatus {
     pub(crate) forks: Vec<Fork>,
@@ -108,29 +134,39 @@ pub struct StoreStatus {
 }
 
 impl StoreStatus {
-    /// All currently-detected forks.
+    /// Returns the unsettled forks, ordered by stream and base version.
     pub fn forks(&self) -> &[Fork] {
         &self.forks
     }
 
-    /// Transactions referencing absent parents (a partial/aborted git merge).
+    /// Returns the transactions with missing parents, sorted by identifier.
+    /// Not empty means the merge is incomplete.
     pub fn dangling(&self) -> &[DanglingTransaction] {
         &self.dangling
     }
 
-    /// Transaction files rejected by the read-time fsck.
+    /// Returns the transaction files rejected because their events do not match
+    /// their hash.
     pub fn integrity_failures(&self) -> &[IntegrityFailure] {
         &self.integrity_failures
     }
 
-    /// True when there are no unresolved forks, no dangling transactions, and
-    /// no integrity failures.
+    /// Returns `true` when there are no forks, no dangling transactions and no
+    /// integrity failures.
+    ///
+    /// A clean status does not prove that no fork ever happened: an ordinary
+    /// append after a merge joins the competing transactions and clears the
+    /// report without settling anything ([#45](https://github.com/jwilger/eventcore/issues/45)).
     pub fn is_clean(&self) -> bool {
         self.forks.is_empty() && self.dangling.is_empty() && self.integrity_failures.is_empty()
     }
 }
 
-/// The divergent branches of a fork, presented to a resolver (ADR-0042).
+/// One fork as the fork resolver sees it, passed to the function given to
+/// [`FileEventStore::reconcile`](crate::FileEventStore::reconcile).
+///
+/// `E` is the event type the resolver asked for; every branch event has been
+/// deserialized into it.
 #[derive(Debug, Clone)]
 pub struct ForkContext<E> {
     pub(crate) stream_id: StreamId,
@@ -139,24 +175,31 @@ pub struct ForkContext<E> {
 }
 
 impl<E> ForkContext<E> {
-    /// The stream that diverged.
+    /// Returns the stream that forked.
     pub fn stream_id(&self) -> &StreamId {
         &self.stream_id
     }
 
-    /// The version both branches built on before diverging.
+    /// Returns the version at which every competing transaction expected the
+    /// stream.
     pub fn base_version(&self) -> StreamVersion {
         self.base_version
     }
 
-    /// The divergent branches.
+    /// Returns one branch per competing transaction, sorted by transaction
+    /// identifier.
     pub fn branches(&self) -> &[BranchView<E>] {
         &self.branches
     }
 }
 
-/// One divergent branch: the events a single transaction contributed to the
+/// One side of a fork: the events a single competing transaction wrote to the
 /// forked stream.
+///
+/// Events the same clone appended to the stream in later transactions are not
+/// included ([#45](https://github.com/jwilger/eventcore/issues/45)); read the stream itself if the resolver needs
+/// them. A branch can be empty, when its transaction only read the stream
+/// ([#81](https://github.com/jwilger/eventcore/issues/81)).
 #[derive(Debug, Clone)]
 pub struct BranchView<E> {
     pub(crate) transaction_id: TransactionId,
@@ -164,28 +207,37 @@ pub struct BranchView<E> {
 }
 
 impl<E> BranchView<E> {
-    /// The transaction that produced this branch.
+    /// Returns the competing transaction this branch came from.
     pub fn transaction_id(&self) -> TransactionId {
         self.transaction_id
     }
 
-    /// The events this branch contributed to the forked stream.
+    /// Returns the events that transaction wrote to the forked stream, in the
+    /// order it wrote them.
     pub fn events(&self) -> &[E] {
         &self.events
     }
 }
 
-/// A resolver's decision for one fork (ADR-0042).
+/// A fork resolver's answer for one fork.
 #[derive(Debug, Clone)]
 pub enum ResolutionOutcome<E> {
-    /// Record these events as an N-parent merge transaction collapsing the
-    /// fork. The events are produced by the application's domain logic.
+    /// Settle the fork by recording these events in a new transaction that
+    /// descends from every competing transaction.
+    ///
+    /// The events are written as given, to whichever streams they name, with
+    /// no command and so no business-rule check. An empty list settles the
+    /// fork with nothing to add.
     Resolve(Vec<E>),
-    /// Leave the fork in place; it needs human or later attention.
+    /// Leave the fork in place for a person or a later pass.
+    ///
+    /// The stream is listed in [`ReconcileReport::unresolved_streams`]. The
+    /// string is a reason for your own use; the store discards it
+    /// ([#83](https://github.com/jwilger/eventcore/issues/83)), so log it before returning.
     Unresolvable(String),
 }
 
-/// The outcome of a [`crate::FileEventStore::reconcile`] pass.
+/// What one call to [`FileEventStore::reconcile`](crate::FileEventStore::reconcile) did.
 #[derive(Debug, Clone)]
 pub struct ReconcileReport {
     pub(crate) resolved: usize,
@@ -193,12 +245,13 @@ pub struct ReconcileReport {
 }
 
 impl ReconcileReport {
-    /// How many forks were collapsed into merge transactions.
+    /// Returns how many forks were settled with a resolution transaction.
     pub fn resolved_count(&self) -> usize {
         self.resolved
     }
 
-    /// The streams whose forks the resolver declined to resolve.
+    /// Returns the stream of each fork the resolver called unresolvable, one
+    /// entry per fork.
     pub fn unresolved_streams(&self) -> &[StreamId] {
         &self.unresolved
     }

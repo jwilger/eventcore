@@ -81,8 +81,7 @@ enum Phase<C: CommandLogic> {
     /// The shell pushes one `StreamEvent` at a time; each is folded into
     /// `state` and `event_count` is incremented. The phase is re-entered after
     /// every event and only advances when the stream terminates. `event_count`
-    /// becomes the stream's expected version (equivalent to the old
-    /// `reader.len()`).
+    /// becomes the stream's expected version.
     AwaitingStreamRead {
         current_stream: StreamId,
         queue: VecDeque<StreamId>,
@@ -103,7 +102,7 @@ enum Phase<C: CommandLogic> {
     AwaitingAppend { stream_ids: Vec<StreamId> },
     /// Waiting for retry sleep to complete.
     AwaitingRetrySleep,
-    /// Terminal state — pipeline has produced its outcome.
+    /// Terminal state: the pipeline has produced its outcome.
     Done,
 }
 

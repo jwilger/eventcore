@@ -10,9 +10,17 @@ use crate::domain::{Deposit, new_stream_id, test_amount};
 use crate::metrics::MetricsReport;
 use crate::runner::{OperationResult, run_stress_with_correctness};
 
-/// Run the pool saturation scenario (postgres only).
-/// Creates a postgres store with a very small connection pool and runs many
-/// concurrent tasks to observe pool contention and timeout behavior.
+/// Runs the pool saturation scenario: 100 tasks deposit through a PostgreSQL
+/// store limited to 5 connections with a 5 second acquire timeout.
+///
+/// The task count is fixed at 100 whatever `config.concurrency` says
+/// ([#131](https://github.com/jwilger/eventcore/issues/131)). Each
+/// command writes to a new stream and may retry up to 3 times. Commands that
+/// time out waiting for a connection are counted as errors, and the scenario
+/// always reports its correctness check as passed.
+///
+/// Returns `None`, after printing why, if the backend is not PostgreSQL or the
+/// connection fails.
 pub async fn run(config: &StressConfig) -> Option<MetricsReport> {
     match config.backend {
         BackendChoice::Postgres => {}
