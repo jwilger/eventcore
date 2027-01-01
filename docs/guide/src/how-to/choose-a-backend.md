@@ -98,6 +98,10 @@ suits histories of thousands of commands better than millions. Routine
 merge checks use the index built at open. Resolving an actual fork still
 requires tracing the branches and reading their events.
 
+The [default durability policy](file-store.md#open-a-store) requires a Unix
+filesystem that supports directory sync. On Windows, choose another backend
+if writes must survive a power loss.
+
 Choose it only if your domain can tolerate conflicting decisions until you
 [reconcile them](file-store.md#merge-two-clones). A local version check
 covers read-only streams, but a merge detects competing writes, not stale

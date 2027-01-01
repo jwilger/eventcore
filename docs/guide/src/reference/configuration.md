@@ -233,7 +233,12 @@ configuration.
 
 [`FsConfig::new(root)`](https://docs.rs/eventcore-fs/3.1.0/eventcore_fs/struct.FsConfig.html)
 configures `FileEventStore::open_with_config`. `FileEventStore::open(root)`
-uses the defaults.
+uses the defaults. `FileCheckpointStore::open_with_config` takes the same
+configuration but uses only the root and flush policy. Its `open(root)`
+defaults to `Full` independently. `Full` flushes transaction files, snapshots,
+ingestion order and checkpoints as well as their containing directories.
+`Full` requires directory sync on Unix. If unavailable, including on Windows,
+opening either store fails rather than falling back to `None`.
 
 | Setting | Method | Default | Valid values |
 | --- | --- | --- | --- |
@@ -260,7 +265,7 @@ can also produce this warning; it does not affect `is_clean()`.
 | --- | --- | --- |
 | Transactions, including fork decisions with no events | `<root>/events` | Yes |
 | Transactions being written | `<root>/tmp` | No |
-| Derived index | `<root>/index` | No |
+| Local ingestion order used by checkpoints | `<root>/index` | No |
 | Command-state snapshots, replica identity and fingerprint | `<root>/.eventcore` | No |
 | Checkpoints, used by `FileCheckpointStore::open(root)` | `<root>/checkpoints` | No |
 | Projector locks, used by `FileProjectorCoordinator::open(root)` | `<root>/locks` | No |

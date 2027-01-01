@@ -7,7 +7,7 @@ use std::fs;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::config::Roots;
+use crate::config::{FsyncPolicy, Roots};
 use crate::error::FsEventStoreError;
 use crate::format::{EventEnvelope, LoadedTransaction, TransactionHeader, load_transaction};
 use crate::ingestion::{IngestionLog, position_from_seq};
@@ -60,6 +60,8 @@ pub(crate) struct Index {
     /// This replica's local-ingestion order (sequence-per-event), held so the
     /// append path can hand out the next position.
     pub(crate) log: IngestionLog,
+    /// Never append past a possibly torn tail or serve unstable cursors.
+    pub(crate) ingestion_failed: bool,
     /// Transaction files rejected by the read-time fsck because their payload
     /// did not match the recorded content-hash anchor (ADR-0046). They are
     /// excluded from the linearized history and surfaced via `status()`.
@@ -243,6 +245,7 @@ fn build_index(
             streams,
             tips,
             log,
+            ingestion_failed: false,
             integrity_failures: Vec::new(),
         },
         new_entries,
@@ -284,7 +287,7 @@ pub(crate) fn build_envelopes(
     (envelopes, new_events)
 }
 
-pub(crate) fn scan_index(roots: &Roots) -> Result<Index, FsEventStoreError> {
+pub(crate) fn scan_index(roots: &Roots, fsync: FsyncPolicy) -> Result<Index, FsEventStoreError> {
     let read_dir = fs::read_dir(&roots.events).map_err(|source| FsEventStoreError::InitFailed {
         path: roots.events.clone(),
         source,
@@ -313,7 +316,7 @@ pub(crate) fn scan_index(roots: &Roots) -> Result<Index, FsEventStoreError> {
     }
     let log = IngestionLog::load(roots)?;
     let (mut index, new_entries) = build_index(transactions, log, roots)?;
-    index.log.persist(roots, &new_entries)?;
+    index.log.persist(roots, &new_entries, fsync)?;
     index.integrity_failures = integrity_failures;
     Ok(index)
 }

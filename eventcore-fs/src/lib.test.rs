@@ -49,6 +49,284 @@ fn transaction_files(events_dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+// Faults are one-shot and keyed by private tempdir paths. Unlike permission
+// bits they also exercise the failure path as root, including on worker threads.
+static FLUSH_FAULTS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+pub(super) fn fail_next_flush(dir: &Path) {
+    FLUSH_FAULTS.lock().expect("faults").push(dir.to_owned());
+}
+
+pub(super) fn check_flush(dir: &Path) -> std::io::Result<()> {
+    let mut faults = FLUSH_FAULTS.lock().expect("faults");
+    if let Some(i) = faults.iter().position(|path| path == dir) {
+        let _ = faults.swap_remove(i);
+        return Err(std::io::Error::other("directory flush failed"));
+    }
+    Ok(())
+}
+
+#[test]
+fn full_open_requires_directory_sync_through_new_root_components() {
+    let dir = TempDir::new().expect("root");
+    for component in [
+        "",
+        "new",
+        "new/store",
+        "new/store/events",
+        "new/store/index",
+        "new/store/.eventcore/snapshots",
+    ] {
+        let base = dir.path().join(Uuid::now_v7().to_string());
+        fs::create_dir(&base).expect("base");
+        let root = base.join("new/store");
+        fail_next_flush(&base.join(component));
+        assert!(
+            matches!(
+                FileEventStore::open(&root),
+                Err(FsEventStoreError::InitFailed { .. })
+            ),
+            "{component}"
+        );
+    }
+    let root = dir.path().join("more/new/store");
+    fail_next_flush(dir.path());
+    assert!(matches!(
+        FileCheckpointStore::open(&root),
+        Err(FsCheckpointError::Io(_))
+    ));
+    fail_next_flush(&root.join("checkpoints"));
+    let _store =
+        FileCheckpointStore::open_with_config(FsConfig::new(&root).with_fsync(FsyncPolicy::None))
+            .expect("no flush");
+    assert!(matches!(
+        FileCheckpointStore::open(&root),
+        Err(FsCheckpointError::Io(_))
+    ));
+}
+
+fn first_write() -> StreamWrites {
+    let account = stream("account");
+    StreamWrites::new()
+        .register_stream(account.clone(), StreamVersion::new(0))
+        .and_then(|writes| {
+            writes.append(TestEvent {
+                stream_id: account,
+                data: "first".into(),
+            })
+        })
+        .expect("writes")
+}
+
+#[test]
+fn cancelled_append_still_publishes_before_retry() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .expect("runtime");
+    let dir = TempDir::new().expect("root");
+    let store = FileEventStore::open(dir.path()).expect("open");
+    runtime.block_on(async {
+        // Keep the only blocking thread busy until the caller has gone away.
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let worker = tokio::task::spawn_blocking(move || { let _ = wait.recv(); });
+        let mut pending = Box::pin(store.append_events(first_write()));
+        assert!(futures::poll!(&mut pending).is_pending());
+        drop(pending);
+        assert!(store.shared.append_lock.try_lock().is_err());
+        let mut retry = Box::pin(store.append_events(first_write()));
+        assert!(futures::poll!(&mut retry).is_pending());
+        drop(release);
+        worker.await.expect("worker");
+        assert!(matches!(retry.await, Err(EventStoreError::VersionConflict { actual, .. }) if actual == StreamVersion::new(1)));
+        assert_eq!(transaction_files(&dir.path().join("events")).len(), 1);
+    });
+}
+
+#[test]
+fn cancelled_file_writes_keep_the_directory_locked_until_finished() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .expect("runtime");
+    for snapshot in [true, false] {
+        let dir = TempDir::new().expect("root");
+        runtime.block_on(async {
+            let store = FileEventStore::open(dir.path()).expect("open");
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let worker = tokio::task::spawn_blocking(move || {
+                let _ = wait.recv();
+            });
+            if snapshot {
+                let mut save = Box::pin(store.save_command_state_snapshot(
+                    CommandStateSnapshotId::try_new("state").expect("id"),
+                    CommandStateSnapshot::new(serde_json::json!(0), HashMap::new()),
+                ));
+                assert!(futures::poll!(&mut save).is_pending());
+            } else {
+                let mut write = Box::pin(store.append_events(first_write()));
+                assert!(futures::poll!(&mut write).is_pending());
+            }
+            drop(store);
+            let reopen = FileEventStore::open(dir.path());
+            drop(release);
+            worker.await.expect("worker");
+            tokio::task::spawn_blocking(|| ()).await.expect("drain");
+            assert!(matches!(reopen, Err(FsEventStoreError::StoreLocked { .. })));
+            let _store = FileEventStore::open(dir.path()).expect("released on completion");
+        });
+    }
+}
+
+#[tokio::test]
+async fn an_ingestion_failure_does_not_undo_a_committed_append_or_issue_unstable_positions() {
+    use eventcore_types::BatchSize;
+    let dir = TempDir::new().expect("root");
+    let store = FileEventStore::open(dir.path()).expect("open");
+    let log = dir.path().join("index/ingestion.log");
+    fs::create_dir(&log).expect("block log creation");
+    let _ = store.append_events(first_write()).await.expect("committed");
+    assert!(matches!(
+        store.append_events(first_write()).await,
+        Err(EventStoreError::VersionConflict { .. })
+    ));
+    fs::remove_dir(&log).expect("repair");
+    append_one(&store, &stream("account"), 1, "second").await;
+    let history = collect_events(
+        store
+            .read_stream::<TestEvent>(stream("account"))
+            .await
+            .expect("stream"),
+    )
+    .await
+    .expect("events");
+    assert_eq!(history.len(), 2);
+    let page = EventPage::first(BatchSize::new(10));
+    assert!(
+        store
+            .read_events::<TestEvent>(EventFilter::all(), page)
+            .await
+            .is_err()
+    );
+    drop(store);
+    let reopened = FileEventStore::open(dir.path()).expect("recover");
+    let events = reopened
+        .read_events::<TestEvent>(EventFilter::all(), page)
+        .await
+        .expect("positions");
+    assert_eq!(
+        events
+            .into_iter()
+            .map(|(event, _)| event)
+            .collect::<Vec<_>>(),
+        history
+    );
+}
+
+#[tokio::test]
+async fn failed_directory_flush_still_publishes_the_renamed_transaction() {
+    let dir = TempDir::new().expect("root");
+    let store = FileEventStore::open(dir.path()).expect("open");
+    let events = dir.path().join("events");
+    fail_next_flush(&events);
+    assert!(matches!(
+        store.append_events(first_write()).await,
+        Err(EventStoreError::StoreFailure {
+            operation: Operation::AppendEvents
+        })
+    ));
+    assert!(matches!(
+        store.append_events(first_write()).await,
+        Err(EventStoreError::VersionConflict { .. })
+    ));
+    assert_eq!(transaction_files(&events).len(), 1);
+}
+
+#[tokio::test]
+async fn failed_resolution_flush_still_settles_the_fork_and_tail_repair_keeps_merge_order() {
+    let local = TempDir::new().expect("local");
+    let remote = TempDir::new().expect("remote");
+    let account = stream("account");
+    for (dir, text) in [(&remote, "earlier"), (&local, "later")] {
+        let store = FileEventStore::open(dir.path()).expect("open");
+        append_one(&store, &account, 0, text).await;
+    }
+    let other = transaction_files(&remote.path().join("events")).remove(0);
+    let (mut header, entries) = parse_transaction(&other).expect("read");
+    header.created_at = "2000-01-01T00:00:00Z".into();
+    let events = local.path().join("events");
+    fs::write(
+        events.join(other.file_name().expect("name")),
+        serialize_transaction(&header, &entries).expect("body"),
+    )
+    .expect("merge");
+    let store = FileEventStore::open(local.path()).expect("merged");
+    assert_eq!(store.detect_forks().expect("before").len(), 1);
+    fail_next_flush(&events);
+    let result = store
+        .reconcile::<TestEvent, _>(|_| {
+            ResolutionOutcome::Resolve(vec![TestEvent {
+                stream_id: account.clone(),
+                data: "settled".into(),
+            }])
+        })
+        .await;
+    assert!(matches!(result, Err(FsEventStoreError::InitFailed { path, .. }) if path == events));
+    assert!(store.status().expect("after").is_clean());
+    drop(store);
+    let log = local.path().join("index/ingestion.log");
+    let valid = fs::read(&log).expect("log");
+    fs::write(&log, &valid[..valid.len() - 10]).expect("tear");
+    let store = FileEventStore::open(local.path()).expect("repair");
+    assert!(store.status().expect("reopen").is_clean());
+    assert_eq!(fs::read(log).expect("repaired"), valid);
+    let history = collect_events(store.read_stream::<TestEvent>(account).await.expect("read"))
+        .await
+        .expect("history");
+    assert_eq!(history[0].data, "earlier");
+}
+
+#[test]
+fn directory_sync_failure_is_reported_after_rename_only_under_full() {
+    let dir = TempDir::new().expect("root");
+    let tmp = dir.path().join("tmp");
+    let target = dir.path().join("event");
+    let missing = dir.path().join("unavailable");
+    assert!(replace_file(&tmp, &target, &missing, b"event", FsyncPolicy::Full).is_err());
+    assert_eq!(fs::read_to_string(&target).expect("renamed"), "event");
+    replace_file(&tmp, &target, &missing, b"next", FsyncPolicy::None).expect("no sync");
+    fs::write(&tmp, "another writer").expect("competing file");
+    assert!(matches!(
+        replace_file(&tmp, &target, &missing, b"lost", FsyncPolicy::None),
+        Err(WriteFailure::BeforeRename(_))
+    ));
+    assert_eq!(
+        fs::read_to_string(tmp).expect("unmodified"),
+        "another writer"
+    );
+}
+
+#[tokio::test]
+async fn a_torn_ingestion_tail_is_repaired_but_a_broken_complete_record_is_not() {
+    let dir = TempDir::new().expect("root");
+    let store = FileEventStore::open(dir.path()).expect("open");
+    append_one(&store, &stream("account"), 0, "one").await;
+    append_one(&store, &stream("account"), 1, "two").await;
+    drop(store);
+    let log = dir.path().join("index/ingestion.log");
+    let valid = fs::read(&log).expect("read");
+    for lost in [10, 1] {
+        fs::write(&log, &valid[..valid.len() - lost]).expect("tear");
+        drop(FileEventStore::open(dir.path()).expect("recover tail"));
+        assert_eq!(fs::read(&log).expect("read"), valid);
+    }
+    fs::write(&log, [b"{\n".as_slice(), &valid].concat()).expect("corrupt");
+    assert!(matches!(
+        FileEventStore::open(dir.path()),
+        Err(FsEventStoreError::Corrupted { .. })
+    ));
+}
+
 #[tokio::test]
 async fn transaction_file_records_reserved_header_fields() {
     let dir = TempDir::new().expect("temp dir");

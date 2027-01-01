@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use eventcore_types::{CheckpointStore, ProjectorCoordinator, StreamPosition};
 use uuid::Uuid;
 
+use crate::config::{FsConfig, FsyncPolicy, prepare_directory};
 use crate::error::{FsCheckpointError, FsCoordinationError, FsEventStoreError};
+use crate::write_local_file;
 
 /// Encode a subscription name into a collision-free, filesystem-safe stem by
 /// hex-encoding its UTF-8 bytes. Injective: distinct names never collide.
@@ -84,19 +86,34 @@ fn map_try_lock_to_store_locked(error: fs4::TryLockError, path: &Path) -> FsEven
 #[derive(Debug, Clone)]
 pub struct FileCheckpointStore {
     dir: PathBuf,
+    fsync: FsyncPolicy,
 }
 
 impl FileCheckpointStore {
     /// Opens the checkpoint store for `root`, creating `<root>/checkpoints` if
-    /// it does not exist.
+    /// it does not exist. Uses [`FsyncPolicy::Full`] independently of the event store.
     ///
     /// # Errors
     ///
-    /// Returns [`FsCheckpointError::Io`] if the directory cannot be created.
+    /// Returns [`FsCheckpointError::Io`] if the directory cannot be created or flushed.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, FsCheckpointError> {
-        let dir = root.as_ref().join("checkpoints");
-        fs::create_dir_all(&dir)?;
-        Ok(Self { dir })
+        Self::open_with_config(FsConfig::new(root.as_ref()))
+    }
+
+    /// Opens the checkpoint directory with the configured root and flush policy.
+    /// Replica identity is only used by the event store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsCheckpointError::Io`] if the directory cannot be created
+    /// or `Full` was requested and directory sync fails.
+    pub fn open_with_config(config: FsConfig) -> Result<Self, FsCheckpointError> {
+        let dir = config.root.join("checkpoints");
+        prepare_directory(&dir, config.fsync)?;
+        Ok(Self {
+            dir,
+            fsync: config.fsync,
+        })
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -136,20 +153,23 @@ impl CheckpointStore for FileCheckpointStore {
     /// value without comparing the two.
     ///
     /// The file is replaced by a rename, so a reader never sees a partial
-    /// value. It is not flushed to disk under either
-    /// [`FsyncPolicy`](crate::FsyncPolicy)
-    /// ([#136](https://github.com/jwilger/eventcore/issues/136)), so a power failure can set a
-    /// projector back to an earlier checkpoint.
+    /// value. [`FsyncPolicy::Full`] flushes the file before replacement and
+    /// the directory afterwards. Use leadership to serialize progress: two
+    /// writers cannot tear a file, but the last rename wins.
     ///
     /// # Errors
     ///
     /// Returns [`FsCheckpointError::Io`] if the file cannot be written or
-    /// renamed.
+    /// renamed, or either flush fails. After a directory flush error the new
+    /// position is visible but durability is uncertain. Retry the same save.
     async fn save(&self, name: &str, position: StreamPosition) -> Result<(), Self::Error> {
         let path = self.path(name);
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, position.into_inner().to_string())?;
-        fs::rename(&tmp, &path)?;
+        write_local_file(
+            &path,
+            &self.dir,
+            position.into_inner().to_string().as_bytes(),
+            self.fsync,
+        )?;
         Ok(())
     }
 }

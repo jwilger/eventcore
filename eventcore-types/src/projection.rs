@@ -954,9 +954,8 @@ impl<T: EventReader + Sync> EventReader for &T {
 /// - Names are independent: saving under one never changes another.
 /// - A saved checkpoint is as durable as the store's events, since a
 ///   checkpoint that is lost makes a projector apply every event again. The
-///   filesystem backend's `FileCheckpointStore` does not flush a saved
-///   checkpoint to disk, so a power failure can set a projector back
-///   ([#136](https://github.com/jwilger/eventcore/issues/136)).
+///   filesystem backend's `FileCheckpointStore` flushes both file and
+///   directory by default, independently of the event store's flush policy.
 ///
 /// The trait has no way to delete a checkpoint
 /// ([#74](https://github.com/jwilger/eventcore/issues/74)). `run_projection`

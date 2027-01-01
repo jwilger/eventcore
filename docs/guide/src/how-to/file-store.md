@@ -42,8 +42,8 @@ in-memory index. There is no migration step.
 
 The store implements `Clone`, and every handle made that way shares one
 index. Opening takes an exclusive operating-system lock on the root, held
-until the last handle is dropped. A second `open` on the same root, from the
-same process or another, fails at once with
+until the last handle is dropped and any queued write finishes. A second
+`open` on the same root, from the same process or another, fails with
 `FsEventStoreError::StoreLocked`, so a long-running service and a
 command-line tool cannot use one directory at the same moment.
 
@@ -54,12 +54,26 @@ command-line tool cannot use one directory at the same moment.
 ```
 
 `with_fsync` chooses between `FsyncPolicy::Full`, the default, and
-`FsyncPolicy::None`. Under `Full`, an append returns only after the
-transaction file has been flushed to disk. The flush of the `events/`
-directory that follows is attempted and its failure is ignored, a known
-defect ([#122](https://github.com/jwilger/eventcore/issues/122)). `None` skips the flush, which
-makes test suites much faster and leaves recent commands exposed to a power
-failure.
+`FsyncPolicy::None`. Under `Full`, a successful append has flushed the
+transaction file before rename and `events/` afterwards. `None` skips the
+flushes for faster tests. A power failure can then lose recent writes.
+
+`Full` requires a Unix filesystem with directory sync. Both the event and
+checkpoint stores check this on open and flush the parent of each directory
+they create, including missing components of the root. Where directory sync
+is unavailable (including Windows), `Full` fails at startup. Use `None` only
+if losing recent writes is acceptable.
+
+If the directory flush fails, the append reports `StoreFailure` even though
+the file is visible. The store counts those events in stream versions.
+Check the history before retrying. For `reconcile`, check `status()` first:
+a resolution can be visible even though the flush returned `InitFailed`.
+Dropping an append future (for example,
+on timeout) does not stop a queued write either. The worker keeps both locks
+through publication, but an immediate read can race it. Wait for the writer
+to finish or reopen the store before deciding whether to resubmit. Retrying
+at the same expected version cannot commit the same write twice; running
+`execute` again can, since it reads a fresh version.
 
 `with_replica_id` sets the identifier this clone stamps on its transactions.
 [Replica identity](#replica-identity-and-copied-directories) says when you
@@ -349,20 +363,29 @@ and to the merge methods. If you already have a wrapper, forward
 payload fails the whole poll and your projector's `on_decode_error` cannot
 decide what to do at that position.
 
-A checkpoint is a small file in `checkpoints/`, replaced on each save and
-not flushed to disk, so a power failure can set a projector back. Leadership
+`FileCheckpointStore::open` flushes each checkpoint before replacing the old
+file and flushes `checkpoints/` afterwards. A directory flush error means the
+new value is visible but might not survive a crash. Retry the same position.
+To skip flushes in tests, call `FileCheckpointStore::open_with_config` with
+`FsConfig::new(root).with_fsync(FsyncPolicy::None)`. Configuring just the
+event store does not change the checkpoint policy. Leadership
 is an operating-system lock on a file in `locks/`, so it excludes other
 processes on the same machine and is released if the holder dies.
 
 Checkpoints are positions in the order `index/` records. If you delete
 `index/`, delete `checkpoints/` as well and let projectors rebuild; a
 checkpoint that outlives its index points at the wrong events
-([#137](https://github.com/jwilger/eventcore/issues/137)). A crash can leave the last line of `index/ingestion.log`
-cut short, after which `open` fails with `Corrupted` until the log is deleted
-([#138](https://github.com/jwilger/eventcore/issues/138)). If an append
-stores its transaction file and then cannot write that order, it returns
-`StoreFailure` although the events are stored, a known defect
-([#132](https://github.com/jwilger/eventcore/issues/132)).
+([#137](https://github.com/jwilger/eventcore/issues/137)).
+
+With `Full`, the store flushes `index/ingestion.log` and `index/` before
+serving new positions. If it cannot persist this order after a commit, the
+append still succeeds. Stream reads and writes continue, but global reads
+return `StoreFailure` rather than let a projector save an unstable position.
+Check the logged I/O error, repair storage and reopen. Opening keeps complete
+assignments, repairs an unterminated final record and assigns positions to
+missing events. A malformed newline-terminated record still fails `open`
+with `Corrupted`; restore the log from a matching backup or rebuild every
+projection and its checkpoint.
 
 ## Replica identity and copied directories
 

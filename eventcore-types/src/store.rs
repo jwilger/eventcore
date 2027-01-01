@@ -519,10 +519,9 @@ pub trait EventStore: Sync {
     /// with [`Operation::AppendEvents`], [`Operation::BeginTransaction`],
     /// [`Operation::SetExpectedVersions`] or [`Operation::CommitTransaction`]
     /// according to the step that failed. After a failure to commit, the
-    /// caller cannot know whether the events were stored. The filesystem
-    /// backend also returns `StoreFailure` when the events are committed and
-    /// only its ingestion log could not be written
-    /// ([#132](https://github.com/jwilger/eventcore/issues/132)).
+    /// caller cannot know whether the events were stored. For example, a
+    /// failed directory flush can leave a visible file whose durability is
+    /// uncertain. Check the stream before resubmitting the command.
     fn append_events(
         &self,
         writes: StreamWrites,

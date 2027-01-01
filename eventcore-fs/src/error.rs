@@ -9,8 +9,9 @@ use std::path::PathBuf;
 /// [`EventStoreError`](eventcore_types::EventStoreError) instead.
 #[derive(Debug, thiserror::Error)]
 pub enum FsEventStoreError {
-    /// A directory or file under the root could not be created, read, written
-    /// or locked.
+    /// A directory or file could not be created, read, written, flushed
+    /// or locked. A failed flush after a resolution rename leaves the
+    /// decision visible; inspect the store before trying again.
     ///
     /// `source` is the operating system's error. Check the path and its
     /// permissions, and free disk space if a write failed.
@@ -27,7 +28,7 @@ pub enum FsEventStoreError {
     /// A directory has one writer at a time. Share one
     /// [`FileEventStore`](crate::FileEventStore) through its clones, or wait
     /// for the other process to finish. The lock is released when the last
-    /// clone is dropped or its process exits.
+    /// clone is dropped and queued writes finish, or its process exits.
     #[error("event store at {path} is locked by another process or handle")]
     StoreLocked {
         /// The store root whose lock is held.
@@ -38,9 +39,9 @@ pub enum FsEventStoreError {
     /// Raised when a transaction file, the replica identity or the ingestion
     /// log does not parse. A cycle in the transaction graph names the
     /// `events/` directory instead of one file. Restore the affected files from
-    /// git history or a backup. A line of `index/ingestion.log` cut short by a crash raises
-    /// this too ([#138](https://github.com/jwilger/eventcore/issues/138)). The files under `index/` can be deleted and are
-    /// rebuilt, but the rebuilt order renumbers every position
+    /// git history or a backup. Opening repairs an unterminated final line of
+    /// `index/ingestion.log` but rejects malformed complete records.
+    /// Rebuilding `index/` may renumber positions
     /// ([#137](https://github.com/jwilger/eventcore/issues/137)), so delete `checkpoints/` with them and let every projector
     /// rebuild. Deleting `.eventcore/` gives the clone a new replica identity
     /// and discards its command-state snapshots.
@@ -80,7 +81,8 @@ pub enum FsEventStoreError {
 #[derive(Debug, thiserror::Error)]
 pub enum FsCheckpointError {
     /// The checkpoint directory or a checkpoint file could not be created,
-    /// read or written. Check the path and its permissions.
+    /// read, written or flushed. Check the path and permissions. A directory
+    /// flush failure can leave the new value visible. Retry the same save.
     #[error("checkpoint io error: {0}")]
     Io(#[from] std::io::Error),
     /// A checkpoint file does not contain a UUID.

@@ -162,6 +162,17 @@ sequence so that `events/` never observes a partial file:
    all.
 5. `fsync` the `events/` directory so the new directory entry is durable.
 
+**Implementation clarification (after 3.1.0):** The steps above describe
+`FsyncPolicy::Full`, which requires Unix directory sync, checked on open.
+Opening also flushes the parents of newly created directories. `None` omits
+syncs explicitly. The rename publishes the transaction. If step 5 fails,
+the writer reports uncertain durability but still updates the live index.
+Cancellation of the waiting caller does not cancel a queued writer or
+release its locks. Failure to record local ingestion order after a commit
+blocks global reads until recovery; it does not turn the commit into an
+append failure. Checkpoints and snapshots use the same staged replacement
+and sync protocol in their own directories.
+
 This makes one transaction file an **all-or-nothing multi-stream write**,
 satisfying ADR-001's atomicity guarantee with no transaction manager beyond the
 filesystem's own rename atomicity.

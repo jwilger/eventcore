@@ -22,7 +22,7 @@ use std::io::Write as _;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::config::Roots;
+use crate::config::{FsyncPolicy, Roots, sync_directory};
 use crate::error::FsEventStoreError;
 
 /// One persisted local-ingestion assignment: an event and the local sequence
@@ -62,6 +62,38 @@ impl IngestionLog {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(source) => {
                 return Err(FsEventStoreError::InitFailed { path, source });
+            }
+        };
+        // Only the final unterminated record can be a short write. Preserve
+        // a complete assignment that lost just its newline. Never concatenate
+        // a new record onto either kind of torn tail.
+        let (complete, tail) = contents.split_at(contents.rfind('\n').map_or(0, |i| i + 1));
+        let contents = if tail.is_empty() {
+            contents.as_str()
+        } else {
+            let mut file = OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .map_err(|source| FsEventStoreError::InitFailed {
+                    path: path.clone(),
+                    source,
+                })?;
+            if serde_json::from_str::<LogEntry>(tail).is_ok() {
+                file.write_all(b"\n")
+                    .map_err(|source| FsEventStoreError::InitFailed {
+                        path: path.clone(),
+                        source,
+                    })?;
+                contents.as_str()
+            } else {
+                tracing::warn!(path = %path.display(), "discarding torn ingestion log tail");
+                file.set_len(complete.len() as u64).map_err(|source| {
+                    FsEventStoreError::InitFailed {
+                        path: path.clone(),
+                        source,
+                    }
+                })?;
+                complete
             }
         };
         let mut seq_by_event: HashMap<Uuid, u64> = HashMap::new();
@@ -104,11 +136,12 @@ impl IngestionLog {
         &self,
         roots: &Roots,
         entries: &[(Uuid, u64)],
+        fsync: FsyncPolicy,
     ) -> Result<(), FsEventStoreError> {
-        if entries.is_empty() {
+        let path = roots.ingestion_log_path();
+        if entries.is_empty() && (fsync == FsyncPolicy::None || self.seq_by_event.is_empty()) {
             return Ok(());
         }
-        let path = roots.ingestion_log_path();
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -131,7 +164,21 @@ impl IngestionLog {
             body.push('\n');
         }
         file.write_all(body.as_bytes())
-            .map_err(|source| FsEventStoreError::InitFailed { path, source })
+            .map_err(|source| FsEventStoreError::InitFailed {
+                path: path.clone(),
+                source,
+            })?;
+        if fsync == FsyncPolicy::Full {
+            // Also flush on reopen: a previous write may have completed but
+            // failed its sync, or the load above may have repaired the tail.
+            file.sync_all()
+                .map_err(|source| FsEventStoreError::InitFailed { path, source })?;
+            sync_directory(&roots.index).map_err(|source| FsEventStoreError::InitFailed {
+                path: roots.index.clone(),
+                source,
+            })?;
+        }
+        Ok(())
     }
 }
 

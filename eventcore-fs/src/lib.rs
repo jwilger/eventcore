@@ -16,8 +16,8 @@
 //! # What it guarantees
 //!
 //! - **Durability.** Each append that carries events writes one new file under
-//!   `events/`, and with the default [`FsyncPolicy::Full`] returns only after
-//!   the file has been flushed to disk. The file appears by a rename, so a
+//!   `events/`, and with the default [`FsyncPolicy::Full`] succeeds only after
+//!   the file and `events/` directory have been flushed. Rename ensures a
 //!   multi-stream append is whole or absent.
 //! - **One writer per directory.** Opening a store takes an exclusive
 //!   operating-system lock on the root, so a second
@@ -28,8 +28,7 @@
 //!   operating-system file locks, which exclude other processes on the same
 //!   machine and are released when the holder dies.
 //! - **Checkpoints** are files under `checkpoints/`. They are local to a
-//!   clone, are not flushed to disk ([#136](https://github.com/jwilger/eventcore/issues/136)), and
-//!   mean nothing in another clone.
+//!   clone and flushed by default. They mean nothing in another clone.
 //! - **Command-state snapshots** are files under `.eventcore/snapshots/`,
 //!   local to a clone. The store checks the ordered event IDs of each saved
 //!   stream prefix. If a merge changes one, the command replays in full.
@@ -227,8 +226,6 @@ mod replica;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::fs::File;
-use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
@@ -251,10 +248,10 @@ pub use merge::{
 use config::Roots;
 use coordination::StoreLockGuard;
 use format::{
-    Decision, FORMAT_VERSION, TransactionHeader, parse_transaction, serialize_transaction,
-    write_transaction_file,
+    Decision, FORMAT_VERSION, TransactionHeader, WriteFailure, parse_transaction, replace_file,
+    serialize_transaction,
 };
-use index::{Index, build_envelopes, scan_index};
+use index::{Index, IndexedEvent, build_envelopes, scan_index};
 
 #[derive(Debug)]
 struct Shared {
@@ -262,7 +259,7 @@ struct Shared {
     replica_id: Uuid,
     config: FsConfig,
     index: RwLock<Index>,
-    append_lock: tokio::sync::Mutex<()>,
+    append_lock: Arc<tokio::sync::Mutex<()>>,
     _store_lock: StoreLockGuard,
 }
 
@@ -271,7 +268,7 @@ struct Shared {
 /// [`open`](Self::open) reads every file under `events/` into an in-memory
 /// index, from which all reads are served. The store is `Clone`; clones share
 /// the index and the directory lock, which is released when the last clone is
-/// dropped. Appends run their file I/O on Tokio's blocking thread pool and so
+/// dropped and queued writes have finished. Appends run their file I/O on Tokio's blocking thread pool and so
 /// need a Tokio runtime.
 ///
 /// Besides the storage traits, the store has the methods that deal with merged
@@ -315,9 +312,10 @@ impl FileEventStore {
     /// - [`FsEventStoreError::StoreLocked`] if a store is already open on the
     ///   root, in this process or another.
     /// - [`FsEventStoreError::InitFailed`] if a directory or file cannot be
-    ///   created, read or locked.
+    ///   created, read, locked or flushed. `Full` requires a Unix filesystem
+    ///   supporting directory sync; this is checked before accepting writes.
     /// - [`FsEventStoreError::Corrupted`] if a transaction file, the replica
-    ///   identity or the ingestion log does not parse, or if transaction
+    ///   identity or a complete ingestion log record does not parse, or if transaction
     ///   parent links form a cycle. A transaction file
     ///   whose events merely fail their hash does not fail `open`; it is
     ///   reported by [`StoreStatus::integrity_failures`].
@@ -344,18 +342,18 @@ impl FileEventStore {
     /// ```
     pub fn open_with_config(config: FsConfig) -> Result<Self, FsEventStoreError> {
         let roots = Roots::new(&config.root);
-        roots.create_dirs()?;
+        roots.create_dirs(config.fsync)?;
         write_git_metadata(&roots)?;
         let store_lock = StoreLockGuard::acquire(&roots.store_lock_path())?;
         let replica_id = replica::load_or_create_replica_id(&roots, &config)?;
-        let index = scan_index(&roots)?;
+        let index = scan_index(&roots, config.fsync)?;
         Ok(Self {
             shared: Arc::new(Shared {
                 roots,
                 replica_id,
                 config,
                 index: RwLock::new(index),
-                append_lock: tokio::sync::Mutex::new(()),
+                append_lock: Arc::new(tokio::sync::Mutex::new(())),
                 _store_lock: store_lock,
             }),
         })
@@ -503,6 +501,13 @@ impl EventStore for FileEventStore {
     /// With no events, the same version check runs under the append lock,
     /// but no transaction file or ingestion entry is created.
     ///
+    /// Once queued, the blocking writer retains both locks until it publishes
+    /// the commit, even if the calling future is dropped. Cancellation does
+    /// not imply rollback. Check history before resubmitting; an append at
+    /// the old version waits for publication and then conflicts if committed.
+    /// A failed ingestion log update does not undo the append. It stops global
+    /// reads until storage is repaired and the store reopened.
+    ///
     /// # Errors
     ///
     /// [`EventStoreError::VersionConflict`] names a stream whose version
@@ -514,17 +519,14 @@ impl EventStore for FileEventStore {
     /// [`EventStoreError::StoreFailure`] rejects an incomplete history before
     /// writing: check [`Self::status`] for missing parents or rejected files,
     /// restore them and reopen. It also reports a file that could not be
-    /// written, flushed or renamed; nothing has been stored. The same error is
-    /// returned when the transaction file is already in `events/` and the
-    /// ingestion order under `index/` could not be written. The events are
-    /// then stored and readable although the call failed
-    /// ([#132](https://github.com/jwilger/eventcore/issues/132)), so
-    /// read the stream before you repeat the command.
+    /// written, flushed or renamed. A failure before rename leaves no event.
+    /// If flushing `events/` fails after rename, the events are visible but
+    /// their durability is uncertain. Inspect the stream before retrying.
     async fn append_events(
         &self,
         writes: StreamWrites,
     ) -> Result<EventStreamSlice, EventStoreError> {
-        let _append = self.shared.append_lock.lock().await;
+        let append = self.shared.append_lock.clone().lock_owned().await;
 
         let expected = writes.expected_versions().clone();
         let entries = writes.into_entries();
@@ -603,50 +605,27 @@ impl EventStore for FileEventStore {
 
         let body = serialize_transaction(&header, &envelopes)?;
 
-        let tmp_path = self.shared.roots.tmp_path(transaction_id);
-        let final_path = self.shared.roots.event_path(transaction_id);
-        let events_dir = self.shared.roots.events.clone();
-        let fsync = self.shared.config.fsync;
-        let write_result = tokio::task::spawn_blocking(move || {
-            write_transaction_file(&tmp_path, &final_path, &events_dir, &body, fsync)
-        })
-        .await;
-        match write_result {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) | Err(_) => {
-                return Err(EventStoreError::StoreFailure {
-                    operation: Operation::AppendEvents,
-                });
-            }
-        }
-
-        {
-            let mut index =
-                self.shared
-                    .index
-                    .write()
-                    .map_err(|_| EventStoreError::StoreFailure {
+        // Dropping a JoinHandle does not cancel blocking I/O. Move both
+        // locks and publication into the worker, not just the rename.
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _append = append;
+            store
+                .commit_transaction(header, new_events, &body)
+                .map_err(|error| {
+                    tracing::error!(%transaction_id, %error, "file append failed");
+                    EventStoreError::StoreFailure {
                         operation: Operation::AppendEvents,
-                    })?;
-            index.record_header(header);
-            let mut new_entries: Vec<(Uuid, u64)> = Vec::with_capacity(new_events.len());
-            for indexed in new_events {
-                index
-                    .streams
-                    .entry(indexed.stream_id.clone())
-                    .or_default()
-                    .push(indexed.clone());
-                let (_position, entry) = index.ingest_appended(indexed);
-                new_entries.push(entry);
+                    }
+                })
+        })
+        .await
+        .map_err(|error| {
+            tracing::error!(%transaction_id, %error, "file append worker failed");
+            EventStoreError::StoreFailure {
+                operation: Operation::AppendEvents,
             }
-            index
-                .log
-                .persist(&self.shared.roots, &new_entries)
-                .map_err(|_| EventStoreError::StoreFailure {
-                    operation: Operation::AppendEvents,
-                })?;
-        }
-
+        })??;
         Ok(EventStreamSlice)
     }
 
@@ -711,7 +690,7 @@ impl EventStore for FileEventStore {
         snapshot_id: CommandStateSnapshotId,
         snapshot: CommandStateSnapshot,
     ) -> Result<(), EventStoreError> {
-        let _append = self.shared.append_lock.lock().await;
+        let append = self.shared.append_lock.clone().lock_owned().await;
         let filename = snapshot_filename(&snapshot_id);
         let path = self.shared.roots.snapshot_path(&filename);
 
@@ -740,11 +719,10 @@ impl EventStore for FileEventStore {
                 operation: Operation::AppendEvents,
             }
         })?;
-        let tmp_path = self.shared.roots.snapshot_tmp_path(&filename);
-        let snapshots_dir = self.shared.roots.snapshots.clone();
-        let fsync = self.shared.config.fsync;
+        let shared = self.shared.clone();
         tokio::task::spawn_blocking(move || {
-            write_snapshot_file(&tmp_path, &path, &snapshots_dir, &body, fsync)
+            let _append = append;
+            write_local_file(&path, &shared.roots.snapshots, &body, shared.config.fsync)
         })
         .await
         .map_err(|_| EventStoreError::StoreFailure {
@@ -788,26 +766,16 @@ fn snapshot_filename(snapshot_id: &CommandStateSnapshotId) -> String {
     format!("{:x}", Sha256::digest(snapshot_id.as_ref().as_bytes()))
 }
 
-fn write_snapshot_file(
-    tmp_path: &Path,
+fn write_local_file(
     final_path: &Path,
-    snapshots_dir: &Path,
+    directory: &Path,
     body: &[u8],
     fsync: FsyncPolicy,
 ) -> std::io::Result<()> {
-    {
-        let mut file = File::create(tmp_path)?;
-        file.write_all(body)?;
-        if matches!(fsync, FsyncPolicy::Full) {
-            file.sync_all()?;
-        }
-    }
-    fs::rename(tmp_path, final_path)?;
-    if matches!(fsync, FsyncPolicy::Full) {
-        let dir = File::open(snapshots_dir)?;
-        dir.sync_all()?;
-    }
-    Ok(())
+    let tmp = directory.join(format!("{}.tmp", Uuid::now_v7()));
+    replace_file(&tmp, final_path, directory, body, fsync).map_err(|failure| match failure {
+        WriteFailure::BeforeRename(error) | WriteFailure::AfterRename(error) => error,
+    })
 }
 
 /// Reads events across all streams in the order this clone first saw them.
@@ -839,6 +807,7 @@ impl EventReader for FileEventStore {
     /// # Errors
     ///
     /// Returns [`EventStoreError::StoreFailure`] if the index lock is poisoned
+    /// or ingestion order could not be persisted (repair storage and reopen),
     /// or [`EventStoreError::DeserializationFailed`] if a selected event does
     /// not decode as `E`.
     async fn read_events<E: Event>(
@@ -866,6 +835,14 @@ impl EventReader for FileEventStore {
                 operation: Operation::ReadStream,
             })?;
 
+        if index.ingestion_failed {
+            tracing::error!(
+                "ingestion log unavailable; repair storage and reopen before projecting"
+            );
+            return Err(EventStoreError::StoreFailure {
+                operation: Operation::ReadStream,
+            });
+        }
         let after = page.after_position().map(|position| position.into_inner());
         let limit = page.limit().into_inner();
         let prefix = filter.stream_prefix();
@@ -1043,8 +1020,9 @@ impl FileEventStore {
     ///   deserialize as `E`, which stops the call with earlier forks already
     ///   resolved ([#84](https://github.com/jwilger/eventcore/issues/84)), or if a resolution event cannot be
     ///   serialized.
-    /// - [`FsEventStoreError::InitFailed`] if the resolution's file cannot be
-    ///   written.
+    /// - [`FsEventStoreError::InitFailed`] if the resolution cannot be written
+    ///   or flushed. A directory flush can fail after the decision is visible;
+    ///   check [`Self::status`] before retrying.
     ///
     /// # Examples
     ///
@@ -1290,19 +1268,43 @@ impl FileEventStore {
                 detail: "failed to serialize merge transaction".to_string(),
             }
         })?;
-        let tmp_path = self.shared.roots.tmp_path(transaction_id);
-        let final_path = self.shared.roots.event_path(transaction_id);
-        write_transaction_file(
-            &tmp_path,
+        self.commit_transaction(header, new_events, &body)
+    }
+
+    /// The caller holds the append lock through the whole operation. A
+    /// decision and an ordinary append have exactly the same commit point.
+    fn commit_transaction(
+        &self,
+        header: TransactionHeader,
+        new_events: Vec<IndexedEvent>,
+        body: &str,
+    ) -> Result<(), FsEventStoreError> {
+        let roots = &self.shared.roots;
+        let transaction_id = header.transaction_id;
+        let final_path = roots.event_path(transaction_id);
+        let fsync = self.shared.config.fsync;
+        let durability = match replace_file(
+            &roots.tmp_path(transaction_id),
             &final_path,
-            &self.shared.roots.events,
-            &body,
-            self.shared.config.fsync,
-        )
-        .map_err(|source| FsEventStoreError::InitFailed {
-            path: final_path.clone(),
-            source,
-        })?;
+            &roots.events,
+            body.as_bytes(),
+            fsync,
+        ) {
+            Ok(()) => Ok(()),
+            Err(WriteFailure::BeforeRename(source)) => {
+                return Err(FsEventStoreError::InitFailed {
+                    path: final_path,
+                    source,
+                });
+            }
+            Err(WriteFailure::AfterRename(source)) => {
+                tracing::error!(%transaction_id, %source, "transaction visible but directory sync failed; check history before retrying");
+                Err(FsEventStoreError::InitFailed {
+                    path: roots.events.clone(),
+                    source,
+                })
+            }
+        };
 
         let mut index = self
             .shared
@@ -1323,14 +1325,15 @@ impl FileEventStore {
             let (_position, entry) = index.ingest_appended(indexed);
             new_entries.push(entry);
         }
-        index
-            .log
-            .persist(&self.shared.roots, &new_entries)
-            .map_err(|error| FsEventStoreError::Corrupted {
-                path: self.shared.roots.root.clone(),
-                detail: format!("failed to persist ingestion log: {error}"),
-            })?;
-        Ok(())
+        if !index.ingestion_failed
+            && let Err(error) = index.log.persist(roots, &new_entries, fsync)
+        {
+            // A partial line may now be present. Do not append past it or
+            // allow any projector to checkpoint a position we could lose.
+            index.ingestion_failed = true;
+            tracing::error!(%transaction_id, %error, "transaction committed but ingestion log failed; repair storage and reopen before projecting");
+        }
+        durability
     }
 }
 

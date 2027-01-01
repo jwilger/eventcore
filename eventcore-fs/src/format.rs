@@ -13,7 +13,7 @@ use eventcore_types::{EventStoreError, Operation};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::config::FsyncPolicy;
+use crate::config::{FsyncPolicy, sync_directory};
 use crate::error::FsEventStoreError;
 use crate::merge::Fork;
 
@@ -229,25 +229,34 @@ fn serialize_line(line: &Line) -> Result<String, EventStoreError> {
     })
 }
 
-pub(crate) fn write_transaction_file(
+/// A rename publishes the entire transaction, even if the directory flush
+/// subsequently fails. The live index must reflect that distinction.
+#[derive(Debug)]
+pub(crate) enum WriteFailure {
+    BeforeRename(std::io::Error),
+    AfterRename(std::io::Error),
+}
+
+pub(crate) fn replace_file(
     tmp: &Path,
     final_path: &Path,
-    events_dir: &Path,
-    body: &str,
+    directory: &Path,
+    body: &[u8],
     fsync: FsyncPolicy,
-) -> std::io::Result<()> {
-    {
-        let mut file = File::create(tmp)?;
-        file.write_all(body.as_bytes())?;
-        if matches!(fsync, FsyncPolicy::Full) {
-            file.sync_all()?;
-        }
+) -> Result<(), WriteFailure> {
+    // Only remove temporary files created by this attempt.
+    let mut file = File::create_new(tmp).map_err(WriteFailure::BeforeRename)?;
+    let staged = file.write_all(body).and_then(|()| match fsync {
+        FsyncPolicy::Full => file.sync_all(),
+        FsyncPolicy::None => Ok(()),
+    });
+    drop(file);
+    if let Err(error) = staged.and_then(|()| fs::rename(tmp, final_path)) {
+        let _ = fs::remove_file(tmp);
+        return Err(WriteFailure::BeforeRename(error));
     }
-    fs::rename(tmp, final_path)?;
-    if matches!(fsync, FsyncPolicy::Full)
-        && let Ok(dir) = File::open(events_dir)
-    {
-        let _ = dir.sync_all();
+    if matches!(fsync, FsyncPolicy::Full) {
+        sync_directory(directory).map_err(WriteFailure::AfterRename)?;
     }
     Ok(())
 }

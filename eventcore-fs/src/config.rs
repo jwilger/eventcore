@@ -9,23 +9,20 @@ use crate::error::FsEventStoreError;
 
 /// Whether the store flushes what it writes to disk before it reports success.
 ///
-/// Set it with [`FsConfig::with_fsync`]. The policy covers transaction files
-/// and command-state snapshots. Checkpoints written by
-/// [`FileCheckpointStore`](crate::FileCheckpointStore)
-/// ([#136](https://github.com/jwilger/eventcore/issues/136)) and the ingestion order under `index/`
-/// are never flushed explicitly.
+/// Set it with [`FsConfig::with_fsync`]. The policy covers transaction files,
+/// ingestion order and command-state snapshots. Configure checkpoints
+/// separately with [`FileCheckpointStore::open_with_config`](crate::FileCheckpointStore::open_with_config).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FsyncPolicy {
     /// Flush each transaction file before renaming it into `events/`, then
-    /// flush the `events/` directory. This is the default.
+    /// flush the `events/` directory. This is the default. Opening tests
+    /// directory sync and fails on unsupported filesystems and platforms
+    /// (including Windows) rather than silently weakening durability.
     ///
-    /// An append that returned `Ok` has its transaction file on disk, and
-    /// survives a power failure once the directory entry is on disk too. The
-    /// directory flush is attempted and its failure is ignored
-    /// ([#122](https://github.com/jwilger/eventcore/issues/122)), so on
-    /// a filesystem that cannot flush a directory the append reports success
-    /// without that second guarantee. Each append pays for the flush, which is
-    /// usually the dominant cost of a command.
+    /// A directory flush error after rename means the write is already
+    /// visible but durability is uncertain. A separate failure persisting
+    /// ingestion order blocks projection reads until reopen, not the commit.
+    /// Snapshots and checkpoints also flush the file and its directory.
     #[default]
     Full,
     /// Skip every flush and leave writing to the operating system.
@@ -128,6 +125,58 @@ impl FsConfig {
     }
 }
 
+/// A successful file sync alone cannot make a rename durable. Test the same
+/// operation at startup that a writer needs after each rename.
+pub(crate) fn sync_directory(path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    crate::tests::check_flush(path)?;
+    #[cfg(unix)]
+    {
+        fs::File::open(path)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Full durability requires directory sync on Unix",
+        ))
+    }
+}
+
+/// Persist each new directory entry in its parent before descending into it.
+/// Even existing leaf directories need a preflight: a store may previously
+/// have run with flushing disabled or on a different filesystem.
+pub(crate) fn prepare_directory(dir: &Path, policy: FsyncPolicy) -> std::io::Result<()> {
+    if policy == FsyncPolicy::None {
+        return fs::create_dir_all(dir);
+    }
+    let absolute = std::path::absolute(dir)?;
+    let mut missing = Vec::new();
+    for path in absolute.ancestors() {
+        if path.try_exists()? {
+            break;
+        }
+        missing.push(path);
+    }
+    for path in missing.into_iter().rev() {
+        // Do not leave an unsynced directory for a retry to mistake for
+        // an existing one. A racing opener may already own the directory.
+        let created = fs::create_dir(path);
+        if !path.is_dir() {
+            created?;
+        } else if let Some(parent) = path.parent()
+            && let Err(error) = sync_directory(parent)
+        {
+            if created.is_ok() {
+                let _ = fs::remove_dir(path);
+            }
+            return Err(error);
+        }
+    }
+    sync_directory(dir)
+}
+
 /// Resolved paths under a store root. Only `events/` is committed to git;
 /// `tmp/`, `index/`, and `.eventcore/` (including command-state snapshots),
 /// plus the `.lock` file, are derived/local.
@@ -153,7 +202,7 @@ impl Roots {
         }
     }
 
-    pub(crate) fn create_dirs(&self) -> Result<(), FsEventStoreError> {
+    pub(crate) fn create_dirs(&self, fsync: FsyncPolicy) -> Result<(), FsEventStoreError> {
         for dir in [
             &self.events,
             &self.tmp,
@@ -161,7 +210,7 @@ impl Roots {
             &self.snapshots,
             &self.index,
         ] {
-            fs::create_dir_all(dir).map_err(|source| FsEventStoreError::InitFailed {
+            prepare_directory(dir, fsync).map_err(|source| FsEventStoreError::InitFailed {
                 path: dir.clone(),
                 source,
             })?;
@@ -187,10 +236,6 @@ impl Roots {
 
     pub(crate) fn snapshot_path(&self, filename: &str) -> PathBuf {
         self.snapshots.join(format!("{filename}.json"))
-    }
-
-    pub(crate) fn snapshot_tmp_path(&self, filename: &str) -> PathBuf {
-        self.snapshots.join(format!("{filename}.json.tmp"))
     }
 
     pub(crate) fn event_path(&self, transaction_id: Uuid) -> PathBuf {
