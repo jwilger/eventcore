@@ -106,11 +106,14 @@ and error propagation are all preserved.
   `Arc` internally) is cloned into the stream so it is `'static`. A per-row
   deserialization failure is yielded as an `Err` item (preserving the
   `read_stream_errors_on_type_mismatch` contract).
-- **SQLite**: rusqlite is synchronous. A `spawn_blocking` task reads rows and
-  sends each row's JSON over a bounded `tokio::sync::mpsc` channel (capacity 64);
-  the returned async stream consumes the channel and deserializes each row into
-  `E`. This is genuinely incremental with backpressure. Deserialization happens
-  on the async side so a type mismatch surfaces as an `Err` item.
+- **SQLite** (amended for #121): a blocking producer sending rows into a
+  full channel held the only connection while waiting for the consumer. A
+  consumer awaiting another store call could deadlock. Instead, the first
+  query captures the last version, and each `spawn_blocking` task fetches up
+  to 64 rows after the preceding version through that fixed end. Stored rows
+  are immutable, so these pages need no long-lived transaction. The reader
+  releases the connection before decoding and yielding any row. Backpressure
+  delays the next query rather than blocking a worker or the connection.
 - **In-memory and file stores** (amended for #62, #101 and #107): capture
   the end of the append-only stream when opening a full or suffix read.
   Each poll copies one shared payload handle out of the index under the

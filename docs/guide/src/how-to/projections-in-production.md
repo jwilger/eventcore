@@ -135,7 +135,8 @@ the backend. For a SQLite file, upgrade all runners and have them open the
 same canonical database path on a shared local filesystem on one machine.
 Keep the [lock directory](sqlite.md#projector-leadership) writable and leave
 its files in place, even after a crash. The lock protects leadership, not
-appends: [use one connection for writes](sqlite.md#use-one-connection-for-writes).
+appends. SQLite's [database write lock](sqlite.md#how-writers-share-a-file)
+serializes appends and checkpoint saves across connections.
 
 On PostgreSQL, [size the pool](postgres.md#size-it-for-what-holds-connections)
 for one dedicated session per running projector. Use direct connections or

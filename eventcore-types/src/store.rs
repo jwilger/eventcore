@@ -272,9 +272,8 @@ impl Default for StreamWrites {
 /// Errors carry meaning for the executor, which retries a command after
 /// `VersionConflict` and after nothing else. A lost race must therefore be
 /// reported as `VersionConflict` and every other failure as
-/// [`EventStoreError::StoreFailure`] with the [`Operation`] that failed. The
-/// SQLite backend reports one kind of lost race as `StoreFailure`
-/// ([#88](https://github.com/jwilger/eventcore/issues/88)).
+/// [`EventStoreError::StoreFailure`] with the [`Operation`] that failed.
+/// A lock timeout without evidence of a stale version is not a conflict.
 ///
 /// The three methods with default implementations are optional improvements:
 /// [`read_stream_after`](Self::read_stream_after) lets a store seek, and the
@@ -286,11 +285,11 @@ impl Default for StreamWrites {
 /// # Testing an implementation
 ///
 /// The `backend_contract_tests!` macro in `eventcore-testing` generates a
-/// test suite that every shipped backend passes. It covers the guarantees
-/// above sequentially. It never runs two appends at the same time
-/// ([#108](https://github.com/jwilger/eventcore/issues/108)), so guarantee 4
-/// needs a racing test of your own, and it fails a store that keeps the
-/// default snapshot methods although this trait permits them
+/// test suite that every shipped backend passes. It races single-stream and
+/// overlapping multi-stream appends against one shared store. Test separate
+/// connections or processes as well if your backend supports them. The suite
+/// fails a store that keeps the default snapshot methods although this trait
+/// permits them
 /// ([#77](https://github.com/jwilger/eventcore/issues/77)).
 ///
 /// # Examples
@@ -420,10 +419,9 @@ pub trait EventStore: Sync {
     /// arrive, so produce them incrementally. The memory and file stores
     /// capture the current length and decode one item per poll; later appends
     /// are not part of that read. For an unwritten stream, return `Ok` with a
-    /// stream that yields nothing. For a stream of more than 64 events the
-    /// SQLite backend holds its one connection until the returned stream is
-    /// drained or dropped, so every other call on that store waits meanwhile
-    /// ([#121](https://github.com/jwilger/eventcore/issues/121)).
+    /// stream that yields nothing. SQLite captures the current head in the
+    /// first query and releases its connection before yielding each page's
+    /// events, so a paused reader does not block other calls.
     ///
     /// `E` is the reader's event type, which need not be the type that wrote
     /// the events. Deserialize the stored JSON into `E` without checking

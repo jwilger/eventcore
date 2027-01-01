@@ -56,7 +56,7 @@ wraps non-conflict store errors in `CommandError::EventStoreError`.
 | `UndeclaredStream { stream_id }` | A write batch holds an event for a stream that was not registered with an expected version. Through `execute`, `handle` emitted an event to a stream the command did not declare | No | Declare the stream with `#[stream]` or discover it through a `StreamResolver` |
 | `SerializationFailed { stream_id, detail }` | An event could not be serialized for storage | No | Fix the event type's `Serialize` implementation |
 | `DeserializationFailed { stream_id, detail }` | On all four stores, `read_stream` and `read_stream_after` yield this error when stored JSON cannot decode into the requested type, not merely because the writer's Rust type or stored event type name differs. `EventReader::read_events` also returns it for a selected event it cannot decode. `read_event_results` reports that row as an `EventDecodeError` instead | No | Make the event type match the stored data, as [Evolve event schemas](../how-to/schema-evolution.md) describes |
-| `StoreFailure { operation, source }` | The backend failed: a dropped connection, an I/O error, a failed transaction. On PostgreSQL, an unexpected column type fails a global read. On SQLite, a selected event ID that is not a lowercase, hyphenated UUID fails the read. An SQLite append that loses a race between two connections also arrives here and is not retried ([#88]). The file store rejects appends on missing parents or rejected files before writing; inspect `status()`, restore the files and reopen. A failed directory flush can leave a visible transaction. An ingestion log failure stops global reads, not the committed append; fix storage and reopen. A file checkpoint with a changed or unverifiable history also fails the read; [rebuild the model and checkpoint](../how-to/file-store.md#recover-a-file-projection) | No | Inspect the source and backend logs privately. Retry at the application level only if the operation is safe to repeat |
+| `StoreFailure { operation, source }` | The backend failed: a dropped connection, an I/O error, a failed transaction. On PostgreSQL, an unexpected column type fails a global read. On SQLite, a selected event ID that is not a lowercase, hyphenated UUID fails the read. SQLite busy errors, lock timeouts and unrelated constraint violations also arrive here. The file store rejects appends on missing parents or rejected files before writing; inspect `status()`, restore the files and reopen. A failed directory flush can leave a visible transaction. An ingestion log failure stops global reads, not the committed append; fix storage and reopen. A file checkpoint with a changed or unverifiable history also fails the read; [rebuild the model and checkpoint](../how-to/file-store.md#recover-a-file-projection) | No | Inspect the source and backend logs privately. Retry at the application level only if the operation is safe to repeat |
 
 `StoreFailure` holds `operation: Operation` and
 `source: Option<Box<dyn std::error::Error + Send + Sync>>`.
@@ -273,6 +273,13 @@ by `reset_and_replay_transactional_projection`. Both enums are
 
 ## SQLite
 
+An append with events [takes the write lock](../how-to/sqlite.md#how-writers-share-a-file)
+before checking versions. If another connection has advanced a stream,
+`VersionConflict` reports the expected and actual versions. If SQLite
+cannot acquire the lock, the append returns `StoreFailure` at
+`BeginTransaction`. A caller's own timeout is different: a write already
+submitted to the blocking pool can still commit.
+
 After [migrating the event store](../how-to/sqlite.md#protect-stored-events),
 SQLite aborts direct updates, deletes and replacements of stored events.
 Before inserting, SQLite checks the event ID and stream/version pair. Even
@@ -361,6 +368,5 @@ covered in
 [#84]: https://github.com/jwilger/eventcore/issues/84
 [#85]: https://github.com/jwilger/eventcore/issues/85
 [#87]: https://github.com/jwilger/eventcore/issues/87
-[#88]: https://github.com/jwilger/eventcore/issues/88
 [#100]: https://github.com/jwilger/eventcore/issues/100
 [#115]: https://github.com/jwilger/eventcore/issues/115

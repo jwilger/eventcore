@@ -191,9 +191,10 @@ constraint or trigger rejection as `[postgres.database_error]`, not as a
 [version conflict](postgres.md#failure-modes).
 
 Alert on store errors. `EventStoreError::StoreFailure` is usually an
-infrastructure failure; on SQLite it is also how an append that lost a race
-between two connections is reported
-([#88](https://github.com/jwilger/eventcore/issues/88)). Any other
+infrastructure failure. On SQLite, keep busy errors and lock timeouts
+separate from version conflicts. After upgrading from 3.1.0, count stale
+appends across connections with [other conflicts](sqlite.md#how-writers-share-a-file),
+not as store failures. Any other
 `EventStoreError` from `execute` is a defect, most often an event that no
 longer deserializes, and repeats on every command over that stream.
 

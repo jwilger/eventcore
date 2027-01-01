@@ -134,12 +134,11 @@ preserve that cause for
 EventCore does not classify the failure as temporary or permanent, and
 `execute` does not retry it.
 
-One `StoreFailure` is a lost race in disguise. When two connections write to
-one SQLite file, the writer that loses SQLite's lock race gets `StoreFailure`
-where a version conflict would be accurate, so `execute` does not retry it, a
-known defect ([#88]). Write to a SQLite file through one store value. Retry
-only when the cause indicates a temporary problem, such as lock contention,
-and the command is safe to repeat. A missing table or grant needs repair.
+On [SQLite](../how-to/sqlite.md#how-writers-share-a-file), waiting too long
+for the write lock is a `StoreFailure`. Getting the lock and finding that
+another connection advanced a stream is a `VersionConflict`. Retry a store
+failure yourself only when the cause indicates a temporary problem and the
+command is safe to repeat. A missing table or grant needs repair.
 
 `EventStoreError` is not re-exported by the `eventcore` crate ([#64]). With
 `eventcore` alone you can match `CommandError::EventStoreError(_)` and
@@ -210,4 +209,3 @@ Restarting without fixing an incompatible payload or a permanent projector
 error will stop at the same place.
 
 [#64]: https://github.com/jwilger/eventcore/issues/64
-[#88]: https://github.com/jwilger/eventcore/issues/88

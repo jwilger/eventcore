@@ -41,5 +41,5 @@ uuid = { version = "1.23.1", features = ["serde", "v7"] }
 eventcore-testing = { path = "../eventcore-testing" }
 serde = { version = "1.0", features = ["derive"] }
 tempfile = "3"
-tokio = { version = "1.52.1", default-features = false, features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.52.1", default-features = false, features = ["macros", "rt-multi-thread", "time"] }
 wait-timeout = "0.2"

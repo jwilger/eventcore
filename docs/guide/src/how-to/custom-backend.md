@@ -95,7 +95,10 @@ connection. `execute` folds events as they arrive. For simplicity the example
 proportion to stream length. For a long-lived store, follow the shipped
 in-memory and file stores instead: record the end of the stream when the
 read opens, then fetch one payload per poll and decode it outside the lock.
-Later appends must not extend an open read.
+If the stream shares a connection with other calls, do not hold it while
+waiting for the consumer. [SQLite](sqlite.md#read-a-stream-without-holding-the-connection)
+fixes the end in the first query and releases the connection after fetching
+each bounded page. Once fixed, the end must not move with later appends.
 
 A stream that does not exist is an empty stream: return `Ok` with no items.
 If the stream cannot be opened at all, return
@@ -156,9 +159,11 @@ An implementation must do all of the following.
    `execute` retries only `VersionConflict`, so a lost race reported as
    `StoreFailure` reaches the caller as an error where a retry would have
    succeeded, and an unrelated error reported as `VersionConflict` is
-   retried to no purpose. The SQLite store still has the first problem
-   ([#88]). For a duplicate key error, check which constraint failed and
-   verify that a registered stream changed before reporting a conflict.
+   retried to no purpose. For a duplicate key error, check which constraint
+   failed and verify that a registered stream changed before reporting a
+   conflict. [SQLite](sqlite.md#how-writers-share-a-file) takes the write
+   lock before checking versions rather than inferring a conflict from a
+   busy database.
 
 `LedgerStore` satisfies all five by holding one mutex from the first check to
 the last push. The return value, `EventStreamSlice`, is a unit struct.
@@ -327,7 +332,7 @@ there.
 {{#include ../../../../eventcore-examples/tests/guide_backends/custom_backend.rs:contract_suite}}
 ```
 
-[`backend_contract_tests!`][contract-suite] expands to 32 Tokio tests on a
+[`backend_contract_tests!`][contract-suite] expands to 34 Tokio tests on a
 multi-threaded runtime, and later releases may add more. Each test calls a
 factory and expects a store to itself, so a durable backend's factory must
 return a store on fresh storage, such as a new temporary directory or a
@@ -337,14 +342,22 @@ store is asynchronous, block inside the factory with
 
 ### What passing proves
 
-A green suite shows the sequential behavior described above: ordered stream
-reads, `VersionConflict` for a stale expected version on any stream in the
-map, all-or-nothing multi-stream appends, errors for incompatible events in
+The suite checks ordered stream reads, `VersionConflict` for a stale
+expected version on any stream in the map, all-or-nothing multi-stream
+appends, errors for incompatible events in
 `read_stream` and `read_events`, paging and filtering, round trips for snapshots
 and checkpoints with no older snapshot replacing a newer one, and leadership
 that is granted once without blocking and can be acquired again after release.
 The suite also checks that an append with no events rejects a stale expected
 version and succeeds with current versions.
+
+One test appends twice in sequence and expects the second append to fail
+with a stale version. Two more tests repeatedly release writers together
+at a barrier on one shared store. One races appends to a single stream;
+the other races multi-stream batches that overlap on one stream. Exactly
+one append must succeed per race and every other writer must get
+`VersionConflict`. Only the winner's events may appear, with no partial
+writes to the losers' other streams.
 
 `read_stream_decodes_stored_json_contract` checks both full and suffix reads.
 The writer omits a required field when serializing, so reading the event as
@@ -360,21 +373,22 @@ new suite tests by hand when you upgrade.
 
 ### What passing does not prove
 
-The suite never runs two appends at the same time, a known defect ([#108]).
-Its test named `concurrent_version_conflicts` appends twice in sequence, the
-second time with a stale expected version. A store that checks the version
-and then writes without any lock, the mistake obligation 3 describes, passes
-all 32 tests. Write a racing test of your own and run it against the real
-storage:
+A barrier starts the writers together but cannot force a particular
+interleaving. Sharing one store does not guarantee separate connections:
+a mutex inside the store can hide a race between two instances. Here is a
+single-stream race you can adapt. The `LedgerStore` clones share one lock:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_backends/custom_backend.rs:racing_appends}}
 ```
 
-Exactly one writer may win, every other must get `VersionConflict` and not
-`StoreFailure`, and the stream must hold one event afterwards. Repeat the
-race, because a narrow window does not open on every run, and for a database
-backend run the writers through separate connections.
+For a database backend, give each writer a separate connection to the same
+database. Repeat both races across processes too if your backend supports
+that. Read back every affected stream to catch partial writes.
+
+**Upgrading from 3.1.0:** Rerun the macro; the old suite tested stale
+versions only in sequence ([#108]). If you call contract functions by hand,
+add both races as well as keeping the sequential check.
 
 `selected_decode_failure_contract` checks that `read_events` fails rather
 than returning an empty page. The extra test in the example calls
@@ -405,5 +419,4 @@ Last, run your application's commands and a projection on the store through
 [contract-suite]: https://docs.rs/eventcore-testing/latest/eventcore_testing/contract/index.html
 [#67]: https://github.com/jwilger/eventcore/issues/67
 [#77]: https://github.com/jwilger/eventcore/issues/77
-[#88]: https://github.com/jwilger/eventcore/issues/88
 [#108]: https://github.com/jwilger/eventcore/issues/108

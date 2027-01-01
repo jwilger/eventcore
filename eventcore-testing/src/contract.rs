@@ -64,20 +64,22 @@
 //! | `CheckpointStore` | A saved position loads back, a later save replaces it, an unknown name loads as `None`, and names are independent. |
 //! | `ProjectorCoordinator` | Leadership of a name is granted once, refused without waiting while held, independent between names, and available again after the guard is dropped. |
 //!
+//! [`test_concurrent_single_stream_appends`] and
+//! [`test_concurrent_multi_stream_appends`] release several writers together
+//! at a barrier, first on an empty stream and then at successive versions.
+//! In each round exactly one append must succeed. Every loser must report the
+//! shared stream and the correct expected and actual versions. Only the
+//! winner's events may appear, including on the writers' private streams.
+//!
 //! # What passing does not establish
 //!
 //! The macro checks page-level failures. For readers that support per-row
 //! decisions, also run [`test_positioned_decode_failure`] separately.
 //!
-//! No test runs two appends at the same time
-//! ([#108](https://github.com/jwilger/eventcore/issues/108)).
-//! [`test_concurrent_version_conflicts`] appends twice in sequence, the second
-//! time with a stale version. A store that reads the current version and then
-//! writes without holding a lock or relying on a constraint passes every test
-//! here and loses events under load. Write a test that races several appends
-//! to one stream, through separate connections for a database, and assert that
-//! exactly one succeeds, the others get `VersionConflict` and not
-//! `StoreFailure`, and the stream ends with one event.
+//! The races share one store instance. Repeated rounds sample different
+//! schedules, but cannot prove atomicity under every interleaving. If your
+//! backend supports separate handles to the same storage, also race appends
+//! through independently opened handles.
 //!
 //! The suite also does not restart the store, use a second process, interrupt
 //! an append, attempt to modify a stored event, or
@@ -105,6 +107,10 @@ use eventcore_types::{
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+mod concurrent;
+
+pub use concurrent::{test_concurrent_multi_stream_appends, test_concurrent_single_stream_appends};
 
 /// The reason a contract test failed.
 ///
@@ -477,15 +483,14 @@ where
 /// `VersionConflict`.
 ///
 /// The test appends one event to a stream at expected version 0 and then
-/// appends again, still expecting version 0. Despite the name, the two appends
-/// run one after the other: nothing here exercises the store's behavior when
-/// appends overlap ([#108](https://github.com/jwilger/eventcore/issues/108)).
-pub async fn test_concurrent_version_conflicts<F, S>(make_store: F) -> ContractTestResult
+/// appends again, still expecting version 0. The appends run in sequence;
+/// see [`test_concurrent_single_stream_appends`] for competing writers.
+pub async fn test_stale_expected_version_is_rejected<F, S>(make_store: F) -> ContractTestResult
 where
     F: Fn() -> S + Send + Sync + Clone + 'static,
     S: EventStore + Send + Sync + 'static,
 {
-    const SCENARIO: &str = "concurrent_version_conflicts";
+    const SCENARIO: &str = "stale_expected_version_is_rejected";
 
     let store = make_store();
     let stream_id = contract_stream_id(SCENARIO, "shared")?;
@@ -523,6 +528,17 @@ where
             "expected version conflict but append succeeded",
         )),
     }
+}
+
+/// Former name of [`test_stale_expected_version_is_rejected`]. The two
+/// appends are sequential, not concurrent.
+#[deprecated(note = "use test_stale_expected_version_is_rejected for this sequential check")]
+pub async fn test_concurrent_version_conflicts<F, S>(make_store: F) -> ContractTestResult
+where
+    F: Fn() -> S + Send + Sync + Clone + 'static,
+    S: EventStore + Send + Sync + 'static,
+{
+    test_stale_expected_version_is_rejected(make_store).await
 }
 
 /// Checks that an append with no events validates the whole read set and
@@ -1174,7 +1190,7 @@ where
 ///
 /// # What is generated
 ///
-/// The macro expands to `mod <suite>` containing 32 functions marked
+/// The macro expands to `mod <suite>` containing 34 functions marked
 /// `#[tokio::test(flavor = "multi_thread")]`, one per required contract.
 /// Run [`test_positioned_decode_failure`](crate::contract::test_positioned_decode_failure)
 /// separately for readers that support per-row errors. A generated test is named after the
@@ -1190,10 +1206,9 @@ where
 /// ([#77](https://github.com/jwilger/eventcore/issues/77)), calls the
 /// functions it can pass from tests of its own.
 ///
-/// The suite does not run appends concurrently
-/// ([#108](https://github.com/jwilger/eventcore/issues/108)); the
-/// [module documentation](crate::contract) lists what a green run leaves
-/// unproven.
+/// The concurrent append tests share a single `make_store()` result between
+/// tasks. The [module documentation](crate::contract) lists what a green run
+/// leaves unproven.
 ///
 /// # Compile errors
 ///
@@ -1220,8 +1235,9 @@ macro_rules! backend_contract_tests {
                 test_checkpoint_load_missing_returns_none, test_checkpoint_save_and_load,
                 test_checkpoint_update_overwrites, test_command_state_snapshot_load_missing,
                 test_command_state_snapshot_round_trip_and_monotonic,
-                test_concurrent_version_conflicts, test_conflict_preserves_atomicity,
-                test_coordination_acquire_leadership, test_coordination_independent_subscriptions,
+                test_concurrent_multi_stream_appends, test_concurrent_single_stream_appends,
+                test_conflict_preserves_atomicity, test_coordination_acquire_leadership,
+                test_coordination_independent_subscriptions,
                 test_coordination_leadership_released_on_guard_drop,
                 test_coordination_second_instance_blocked,
                 test_current_read_only_participant_allows_write,
@@ -1231,10 +1247,10 @@ macro_rules! backend_contract_tests {
                 test_read_only_participant_conflict_preserves_atomicity,
                 test_read_stream_after_excludes_reconstructed_events,
                 test_read_stream_decodes_stored_json, test_read_stream_errors_on_type_mismatch,
-                test_selected_decode_failure, test_stream_isolation,
-                test_stream_pattern_char_class, test_stream_pattern_filtering,
-                test_stream_pattern_single_char, test_stream_prefix_filtering,
-                test_stream_prefix_requires_prefix_match,
+                test_selected_decode_failure, test_stale_expected_version_is_rejected,
+                test_stream_isolation, test_stream_pattern_char_class,
+                test_stream_pattern_filtering, test_stream_pattern_single_char,
+                test_stream_prefix_filtering, test_stream_prefix_requires_prefix_match,
             };
 
             #[tokio::test(flavor = "multi_thread")]
@@ -1245,8 +1261,22 @@ macro_rules! backend_contract_tests {
             }
 
             #[tokio::test(flavor = "multi_thread")]
-            async fn concurrent_version_conflicts_contract() {
-                test_concurrent_version_conflicts($make_store)
+            async fn stale_expected_version_is_rejected_contract() {
+                test_stale_expected_version_is_rejected($make_store)
+                    .await
+                    .expect("event store contract failed");
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn concurrent_single_stream_appends_contract() {
+                test_concurrent_single_stream_appends($make_store)
+                    .await
+                    .expect("event store contract failed");
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn concurrent_multi_stream_appends_contract() {
+                test_concurrent_multi_stream_appends($make_store)
                     .await
                     .expect("event store contract failed");
             }

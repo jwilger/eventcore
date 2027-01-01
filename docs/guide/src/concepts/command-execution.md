@@ -99,13 +99,17 @@ length. A long stream costs time, but none of the four stores buffers a
 second copy of the stream for the fold. The state itself can still grow
 with the history if `apply` keeps every event.
 
-SQLite and PostgreSQL stream rows to the fold. The in-memory store keeps
-the history in memory and the file store keeps an in-process index. On
-these two backends, `read_stream` and `read_stream_after` capture the end
-of the stream when the read opens. As you poll, the store decodes one
-event at a time outside the lock.
-An append after the read opens is not part of that read, even if it happens
-before the first poll.
+PostgreSQL streams rows to the fold. On [SQLite](../how-to/sqlite.md#read-a-stream-without-holding-the-connection),
+`read_stream` and `read_stream_after` fix the last version in the first
+query, fetch at most 64 rows per page on demand and release the connection
+before yielding events. Later appends cannot extend the read.
+
+The in-memory store keeps the history in memory and the file store keeps
+an in-process index. On these two backends, `read_stream` and
+`read_stream_after` capture the end of the stream when the read opens.
+As you poll, the store decodes one event at a time outside the lock.
+An append after the read opens is not part of that read, even if it
+happens before the first poll.
 
 A command that opts into [command-state snapshots](snapshots.md) replaces
 steps 1 to 4 with a shorter reconstruction that arrives at the same state and
@@ -138,8 +142,8 @@ through `handle`:
 another event between them.
 
 EventCore folds this way because a per-stream order is the only order every
-backend supplies cheaply and identically. Reading stream by stream needs one
-indexed range scan per stream. A merged order would require every backend to
+backend supplies cheaply and identically. Each stream can be read in version
+order, a page at a time if needed. A merged order would require every backend to
 agree on a total order across streams, and the
 [positions table](streams.md#versions-and-positions) shows that they do not.
 

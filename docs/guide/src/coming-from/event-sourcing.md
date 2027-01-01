@@ -346,12 +346,14 @@ order projections deliver.
 
 [Experimental features](../experimental/overview.md) are outside the stable
 API's compatibility promise. The `backend_contract_tests!` macro in
-`eventcore-testing` runs the same 32 tests against all four backends
+`eventcore-testing` runs the same 34 tests against all four backends
 (in-memory, SQLite, PostgreSQL and file), including checks for JSON round
 trips, reads through compatible types, stale versions on empty appends and
-selected payloads that fail to decode. The suite never
-runs two appends at once, so it does not test that a backend's version check
-is atomic ([#108]).
+selected payloads that fail to decode. It also races writers on one shared
+store, both on a single stream and on overlapping sets of streams. Test
+[separate connections and processes](../how-to/custom-backend.md#what-passing-does-not-prove)
+on the backend you deploy.
+
 The contribution rules require zero surviving mutants under `cargo mutants`,
 which CI runs on release pull requests. The sources need Rust 1.88, which no crate declares as its
 `rust-version` ([#109]). Known defects are tracked as
@@ -372,5 +374,4 @@ links the issue wherever it describes the behavior.
 [#64]: https://github.com/jwilger/eventcore/issues/64
 [#67]: https://github.com/jwilger/eventcore/issues/67
 [#69]: https://github.com/jwilger/eventcore/issues/69
-[#108]: https://github.com/jwilger/eventcore/issues/108
 [#109]: https://github.com/jwilger/eventcore/issues/109

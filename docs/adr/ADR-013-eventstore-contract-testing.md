@@ -76,7 +76,12 @@ the contract helpers. (See ADR-015 for the updated crate location — the module
 lives in the `eventcore-testing` crate as `eventcore_testing::contract`.) It should export:
 
 1. **Contract Test Functions**: Reusable test functions that verify EventStore contract compliance
-2. **Version Conflict Scenarios**: Tests specifically for version checking behavior under concurrent writes
+2. **Version Conflict Scenarios**: Check stale versions sequentially and
+   race multiple writers against one store, both on a single stream and on
+   overlapping sets of streams. The original sequential check could not
+   expose a gap between comparing versions and writing (#108). Backends
+   that support independent connections must test that boundary too, as
+   SQLite does for #88.
 3. **Multi-Stream Semantics**: Tests verifying atomic version checking across multiple streams
 4. **Error Classification**: Tests verifying correct EventStoreError variants returned
 
@@ -198,7 +203,7 @@ Contract tests provide verification with **zero API complexity cost**.
 
 **Enabled Future Decisions:**
 
-- Contract test suite can expand with new scenarios (e.g., metadata preservation, concurrent multi-stream writes)
+- Contract test suite can expand with new scenarios (e.g., metadata preservation)
 - Performance benchmarks can be added to test suite for regression detection
 - Chaos testing utilities can be added for reliability verification
 - Contract tests can verify subscription behavior when EventSubscription trait added

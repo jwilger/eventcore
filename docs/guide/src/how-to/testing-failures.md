@@ -170,9 +170,12 @@ check. For a no-op or a refusal after reading multiple distinct streams,
 assert that the retry decides from the new state. A single-stream refusal
 makes no append, so it will not trigger the rival write.
 
-For a backend's own locking, run the test against that backend. On SQLite,
-expect a race lost between two connections to surface as
-`StoreFailure` ([#88](https://github.com/jwilger/eventcore/issues/88)).
+To test the backend's locking, [race real appends](custom-backend.md#what-passing-does-not-prove)
+through separate connections. On SQLite, open the same file twice and
+append one event per writer at the same expected version. Expect one
+success, one `VersionConflict` with the new version and one new event.
+Test a [lock timeout](sqlite.md#how-writers-share-a-file) separately: it
+must return `StoreFailure`, not a conflict.
 
 ## Test a projector's failure strategy
 

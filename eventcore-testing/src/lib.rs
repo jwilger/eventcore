@@ -138,9 +138,8 @@
 //!
 //! # Limits to know before relying on a green test
 //!
-//! - The backend contract suite never runs two appends at the same time, so a
-//!   store that checks versions and then writes without a lock passes it
-//!   ([#108](https://github.com/jwilger/eventcore/issues/108)). The
+//! - The backend contract suite races appends through one shared store, not
+//!   through independently opened handles to the same storage. The
 //!   [`contract`] module lists what else it leaves untested.
 //! - [`DeterministicConflictStore`] and [`ChaosEventStore`] do not forward the
 //!   snapshot methods of `EventStore`, so a command that uses command-state

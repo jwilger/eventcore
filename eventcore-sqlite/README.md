@@ -106,9 +106,15 @@ included, must agree on the `libsqlite3-sys` version.
 
 ## What to know before you deploy
 
-- Share one store for writes. An append that loses a race between connections
-  can fail with `StoreFailure`, which `execute` does not retry
-  ([#88](https://github.com/jwilger/eventcore/issues/88)).
+- SQLite serializes writers, including separate connections to the same file.
+  Unlike 3.1.0, appends with events use `BEGIN IMMEDIATE` before checking
+  versions. A stale writer gets `VersionConflict`, which `execute` retries.
+  A lock timeout is still `StoreFailure`. Timing out or dropping a call does
+  not cancel a write already submitted to the blocking pool.
+- Full and suffix reads capture the head in the first query. They fetch at
+  most 64 rows at a time and release the connection before yielding, so you
+  can pause a long read and use the store again. In 3.1.0 a paused reader
+  could block every other operation.
 - File-backed stores take an OS advisory lock per projector name across
   processes using the same canonical database path on one machine. Keep
   `<database>.eventcore-locks/` writable and its empty lock files in place.

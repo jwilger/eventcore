@@ -116,8 +116,8 @@ refusal, which tells the client a rule prevented the loan.
 `EventStoreError` (imported from `eventcore-types`, which `eventcore` does
 not re-export; [#64](https://github.com/jwilger/eventcore/issues/64)) needs
 one distinction. The example maps `StoreFailure { .. }` to 503: the store
-could not be reached or failed mid-operation, or, on SQLite, an append lost
-a race with another connection ([#88](https://github.com/jwilger/eventcore/issues/88)).
+could not be reached or failed mid-operation, for example because SQLite
+timed out waiting for the write lock.
 Record the operation and any
 [source error](observability.md#diagnose-a-store-failure) privately,
 before turning the error into a response. Never put database
@@ -140,8 +140,9 @@ conflicts on every attempt sleeps for about 150 ms in total (each delay
 varies by up to 20%), on top of five rounds of reads and five append
 attempts. If a handler has a deadline, wrap the call in
 `tokio::time::timeout`, and treat an elapsed timeout like a lost response:
-the command may or may not have committed, which is why
-[repeated requests](#make-retried-requests-harmless) must be harmless.
+the command may or may not have committed. On [SQLite](sqlite.md#read-a-stream-without-holding-the-connection),
+a write already submitted to the blocking pool can still commit after the
+deadline. Make [repeated requests](#make-retried-requests-harmless) harmless.
 
 ## Serve reads from a read model
 

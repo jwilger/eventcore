@@ -18,9 +18,11 @@
 //! - **Durability.** An append returns after SQLite has committed its
 //!   transaction. [`SqliteEventStore::new`] switches the file to write-ahead
 //!   logging and leaves SQLite's `synchronous` setting at its default.
-//! - **Share one store for writes.** An append that loses a race with another
-//!   connection can fail with [`EventStoreError::StoreFailure`], which `execute`
-//!   does not retry ([#88](https://github.com/jwilger/eventcore/issues/88)).
+//! - **Concurrent writers.** Across connections to the same file, writes
+//!   reserve the writer before checking versions. A stale append returns
+//!   [`EventStoreError::VersionConflict`]. A lock timeout is still an
+//!   [`EventStoreError::StoreFailure`]. Dropping a future does not cancel a
+//!   write already sent to the blocking pool.
 //! - **Projector leadership.** File stores exclude other store values and
 //!   processes opening the same canonical path on one machine. Each projector
 //!   takes an OS advisory lock in `<database>.eventcore-locks/`. Keep this
@@ -517,9 +519,8 @@ fn try_acquire_lock(
 /// except the constructors runs its SQL on Tokio's blocking thread pool and so
 /// needs a Tokio runtime.
 ///
-/// Database operations take turns on the connection. Share one store for
-/// writes; [projector locks](crate#what-it-guarantees) coordinate independent
-/// openers of a file but do not serialize their appends.
+/// Database operations take turns on the connection. SQLite serializes writes
+/// across connections to the same file, independently of [projector locks](crate#what-it-guarantees).
 pub struct SqliteEventStore {
     conn: Arc<Mutex<rusqlite::Connection>>,
     coordination: Coordination,
@@ -728,110 +729,78 @@ impl SqliteEventStore {
         .map_err(map_join_error_migration)?
     }
 
-    async fn read_stream_from<E: Event>(
-        &self,
-        stream_id: StreamId,
-        exclusive_version: Option<StreamVersion>,
-    ) -> Result<EventStream<E>, EventStoreError> {
+    fn read_stream_from<E: Event>(&self, stream_id: StreamId, mut after: usize) -> EventStream<E> {
         let conn = self.conn.clone();
-        let sid = stream_id.clone();
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<String, EventStoreError>>(64);
-
-        let read_task = tokio::task::spawn_blocking(move || {
-            let conn = conn.blocking_lock();
-            let sql = match exclusive_version {
-                Some(_) => {
-                    "SELECT event_data FROM eventcore_events WHERE stream_id = ?1 AND stream_version > ?2 ORDER BY stream_version ASC"
-                }
-                None => {
-                    "SELECT event_data FROM eventcore_events WHERE stream_id = ?1 ORDER BY stream_version ASC"
-                }
-            };
-            let mut stmt = match conn.prepare(sql) {
-                Ok(stmt) => stmt,
-                Err(e) => {
-                    error!(error = %e, "[sqlite.read_stream] prepare failed");
-                    let _ = tx.blocking_send(Err(EventStoreError::store_failure(
-                        Operation::ReadStream,
-                        e,
-                    )));
-                    return;
-                }
-            };
-
-            let rows = match exclusive_version {
-                Some(version) => stmt.query(params![sid.as_ref(), version.into_inner()]),
-                None => stmt.query(params![sid.as_ref()]),
-            };
-            let mut rows = match rows {
-                Ok(rows) => rows,
-                Err(e) => {
-                    error!(error = %e, "[sqlite.read_stream] query failed");
-                    let _ = tx.blocking_send(Err(EventStoreError::store_failure(
-                        Operation::ReadStream,
-                        e,
-                    )));
-                    return;
-                }
-            };
-
+        EventStream::new(async_stream::try_stream! {
+            let mut end = None;
             loop {
-                match rows.next() {
-                    Ok(Some(row)) => match row.get::<_, String>(0) {
-                        Ok(json) => {
-                            if tx.blocking_send(Ok(json)).is_err() {
-                                break;
-                            }
+                let connection = conn.clone();
+                let id = stream_id.clone();
+                // A page owns its rows. Never park a blocking worker or hold the
+                // connection while the consumer is doing something else.
+                let (head, page) = tokio::task::spawn_blocking(move || {
+                    read_page(&connection.blocking_lock(), &id, after, end)
+                }).await.map_err(|e| map_join_error(e, Operation::ReadStream))?
+                    .map_err(|e| {
+                        error!(error = %e, "[sqlite.read_stream] page read failed");
+                        EventStoreError::store_failure(Operation::ReadStream, e)
+                    })?;
+                end = Some(head);
+                if page.is_empty() {
+                    break;
+                }
+                for row in page {
+                    let (version, json) = row.map_err(|e| {
+                        error!(error = %e, "[sqlite.read_stream] row read failed");
+                        EventStoreError::store_failure(Operation::ReadStream, e)
+                    })?;
+                    after = version;
+                    yield serde_json::from_str::<E>(&json).map_err(|e| {
+                        EventStoreError::DeserializationFailed {
+                            stream_id: stream_id.clone(),
+                            detail: e.to_string(),
                         }
-                        Err(e) => {
-                            error!(error = %e, "[sqlite.read_stream] row extraction failed");
-                            let _ = tx.blocking_send(Err(EventStoreError::store_failure(
-                                Operation::ReadStream,
-                                e,
-                            )));
-                            break;
-                        }
-                    },
-                    Ok(None) => break,
-                    Err(e) => {
-                        error!(error = %e, "[sqlite.read_stream] row iteration failed");
-                        let _ = tx.blocking_send(Err(EventStoreError::store_failure(
-                            Operation::ReadStream,
-                            e,
-                        )));
-                        break;
-                    }
+                    })?;
+                }
+                if after == head {
+                    break;
                 }
             }
-        });
-
-        let stream = async_stream::stream! {
-            while let Some(item) = rx.recv().await {
-                match item {
-                    Ok(json) => match serde_json::from_str::<E>(&json) {
-                        Ok(event) => yield Ok(event),
-                        Err(e) => {
-                            yield Err(EventStoreError::DeserializationFailed {
-                                stream_id: stream_id.clone(),
-                                detail: e.to_string(),
-                            });
-                            return;
-                        }
-                    },
-                    Err(e) => {
-                        yield Err(e);
-                        return;
-                    }
-                }
-            }
-            // A closed channel can also mean the blocking reader panicked.
-            if let Err(e) = read_task.await {
-                yield Err(map_join_error(e, Operation::ReadStream));
-            }
-        };
-
-        Ok(EventStream::new(stream))
+        })
     }
+}
+
+fn stream_head(conn: &rusqlite::Connection, id: &StreamId) -> rusqlite::Result<usize> {
+    conn.query_row(
+        "SELECT COALESCE(MAX(stream_version), 0) FROM eventcore_events WHERE stream_id = ?1",
+        [id.as_ref()],
+        |row| row.get(0),
+    )
+}
+
+type StreamPage = Vec<rusqlite::Result<(usize, String)>>;
+
+fn read_page(
+    conn: &rusqlite::Connection,
+    id: &StreamId,
+    after: usize,
+    end: Option<usize>,
+) -> rusqlite::Result<(usize, StreamPage)> {
+    // The upper bound is stable across queries because events are immutable.
+    let head = match end {
+        Some(head) => head,
+        None => stream_head(conn, id)?,
+    };
+    let mut statement = conn.prepare(
+        "SELECT stream_version, event_data FROM eventcore_events
+         WHERE stream_id = ?1 AND stream_version > ?2 AND stream_version <= ?3
+         ORDER BY stream_version LIMIT 64",
+    )?;
+    let rows = statement.query_map(params![id.as_ref(), after, head], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?;
+    // Keep extraction errors at their own offset, after the valid prefix.
+    Ok((head, rows.collect()))
 }
 
 /// Stores each event as a row of `eventcore_events`, with its payload as JSON
@@ -848,7 +817,7 @@ impl EventStore for SqliteEventStore {
     /// stored JSON as `E`.
     ///
     /// A stream that was never written yields no events. The method itself
-    /// returns `Ok` once the read has been started; failures arrive as items of
+    /// returns `Ok` without starting a query; failures arrive as items of
     /// the stream, after which the stream ends. An event whose JSON does not
     /// deserialize as `E` yields [`EventStoreError::DeserializationFailed`], and
     /// a SQLite error, including a missing table, yields
@@ -856,13 +825,10 @@ impl EventStore for SqliteEventStore {
     /// An event stored as a different type
     /// is returned as `E` whenever its JSON fits, regardless of routing name.
     ///
-    /// The read holds the store's connection until the returned stream is
-    /// exhausted or dropped, with at most 64 events buffered ahead of the
-    /// consumer. Every other operation on the store waits meanwhile, so a
-    /// stream of more than 64 events that is neither polled nor dropped blocks
-    /// every other call on the store
-    /// ([#121](https://github.com/jwilger/eventcore/issues/121)). Drain or
-    /// drop the stream before calling the store again from the same task.
+    /// The first poll starts the query that fixes the last version to read.
+    /// Await the first item or end of stream to know the cutoff is established.
+    /// The reader fetches up to 64 rows at a time and releases the connection
+    /// before yielding. A paused stream does not block other calls.
     #[instrument(name = "sqlite.read_stream", skip(self))]
     async fn read_stream<E: Event>(
         &self,
@@ -873,7 +839,7 @@ impl EventStore for SqliteEventStore {
             "[sqlite.read_stream] reading events from sqlite"
         );
 
-        self.read_stream_from(stream_id, None).await
+        Ok(self.read_stream_from(stream_id, 0))
     }
 
     /// Returns the events of one stream whose version is greater than
@@ -887,19 +853,18 @@ impl EventStore for SqliteEventStore {
         stream_id: StreamId,
         exclusive_version: StreamVersion,
     ) -> Result<EventStream<E>, EventStoreError> {
-        self.read_stream_from(stream_id, Some(exclusive_version))
-            .await
+        Ok(self.read_stream_from(stream_id, exclusive_version.into_inner()))
     }
 
     /// Appends every event in `writes` in one SQLite transaction, or none of
     /// them.
     ///
-    /// Inside the transaction the store compares each registered stream's
-    /// current version with the expected one, then inserts the events with
+    /// `BEGIN IMMEDIATE` reserves the writer before the store compares each
+    /// stream's current version with the expected one. It inserts events with
     /// consecutive versions and a UUIDv7 each as their global position.
     ///
-    /// With no events, the same transaction checks all registered versions
-    /// against one database snapshot without inserting rows.
+    /// With no events, a deferred transaction checks all registered versions
+    /// against one database snapshot without reserving the writer.
     ///
     /// # Errors
     ///
@@ -908,10 +873,8 @@ impl EventStore for SqliteEventStore {
     /// `eventcore::execute` retries the command.
     ///
     /// [`EventStoreError::StoreFailure`] reports every other failure, among
-    /// them an unmigrated database and a full disk. It also reports an append
-    /// that lost a race with a second connection to the same file, which
-    /// surfaces as a unique-index violation or SQLite's busy error and is not
-    /// retried by `execute` ([#88](https://github.com/jwilger/eventcore/issues/88)).
+    /// them an unmigrated database, a full disk, a lock timeout or a constraint
+    /// violation with no stale version. `execute` does not retry those errors.
     #[instrument(name = "sqlite.append_events", skip(self, writes))]
     async fn append_events(
         &self,
@@ -928,23 +891,24 @@ impl EventStore for SqliteEventStore {
 
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
-            let conn = conn.blocking_lock();
-            let tx = conn.unchecked_transaction().map_err(|e| {
+            let mut conn = conn.blocking_lock();
+            // A deferred read followed by a write can fail to upgrade a stale
+            // WAL snapshot. Reserve the writer first unless this is just validation.
+            let behavior = if entries.is_empty() {
+                rusqlite::TransactionBehavior::Deferred
+            } else {
+                rusqlite::TransactionBehavior::Immediate
+            };
+            let tx = conn.transaction_with_behavior(behavior).map_err(|e| {
                 error!(error = %e, "[sqlite.append_events] begin transaction failed");
                 EventStoreError::store_failure(Operation::BeginTransaction, e)
             })?;
 
             for (stream_id, expected_version) in &expected_versions {
-                let current: usize = tx
-                    .query_row(
-                        "SELECT COALESCE(MAX(stream_version), 0) FROM eventcore_events WHERE stream_id = ?1",
-                        params![stream_id.as_ref()],
-                        |row| row.get(0),
-                    )
-                    .map_err(|e| {
-                        error!(error = %e, "[sqlite.append_events] version check failed");
-                        EventStoreError::store_failure(Operation::AppendEvents, e)
-                    })?;
+                let current = stream_head(&tx, stream_id).map_err(|e| {
+                    error!(error = %e, "[sqlite.append_events] version check failed");
+                    EventStoreError::store_failure(Operation::AppendEvents, e)
+                })?;
 
                 if current != expected_version.into_inner() {
                     warn!(
@@ -1014,6 +978,8 @@ impl EventStore for SqliteEventStore {
                 let sql = format!(
                     "INSERT INTO eventcore_events (event_id, stream_id, stream_version, event_type, event_data, metadata) VALUES {values_clause}"
                 );
+                // No other writer can change the checked versions until commit.
+                // A constraint failure here is not evidence of a competing append.
                 let _ = tx
                     .execute(&sql, params_from_iter(chunk.iter()))
                     .map_err(|e| {

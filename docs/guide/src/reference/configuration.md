@@ -246,6 +246,8 @@ configuration.
 | Fixed value | Setting |
 | --- | --- |
 | Journal mode | Write-ahead log, set by `new` and `in_memory` |
+| Append transaction | [`BEGIN IMMEDIATE`](../how-to/sqlite.md#how-writers-share-a-file) before checking versions for writes; a deferred read transaction suffices for empty validation |
+| Stream reads | [`read_stream` and `read_stream_after`](../how-to/sqlite.md#read-a-stream-without-holding-the-connection) fix the last version in the first query and fetch at most 64 rows per page on demand, releasing the connection before yielding |
 | Schema creation | Not automatic. Call `SqliteEventStore::migrate` even on a 3.1.0 file to install the [append-only triggers](../how-to/sqlite.md#protect-stored-events) |
 | Projector coordination | For a file, `SqliteEventStore` uses one [advisory lock](../how-to/sqlite.md#projector-leadership) per name in `<canonical database path>.eventcore-locks`, shared across processes on one machine. Private in-memory and temporary stores coordinate only within one store value |
 | Standalone coordinator | `SqliteProjectorCoordinator::new()` and its clones share a set in memory, independent of the store and of other calls to `new` |

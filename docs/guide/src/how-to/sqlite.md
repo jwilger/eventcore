@@ -150,30 +150,58 @@ keychain or a secret manager, not from a file next to the database or a
 constant in the source. EventCore offers no key rotation; SQLCipher's
 `PRAGMA rekey` is available through a connection of your own.
 
-## Use one connection for writes
+## How writers share a file
 
-The store owns a single connection behind an asynchronous mutex. Reads,
-appends, checkpoint saves and projection polls all take that mutex in turn,
-so even two commands on unrelated streams commit one after the other.
-Throughput is bounded by how fast one connection commits, which with the
-default `synchronous = FULL` means a sync to disk per command. A long
-operation delays the rest: a projector reading a large page of events holds
-the mutex while it reads, and commands wait. `read_stream` holds it until
-the stream it returned is drained or dropped, so a stream of more than 64
-events that you keep without polling blocks every other use of the
-connection, a known defect ([#121]).
+Share one `SqliteEventStore` between tasks when you can. Each store owns
+one connection behind a mutex. Separate connections, even in separate
+processes, can append to the same file, but SQLite allows only one writer
+at a time, even on unrelated streams. Opening more connections does not
+remove that limit. With the default `synchronous = FULL`, each write
+commit also waits for a disk sync. Projector leadership is a separate lock.
+The write lock protects stream versions; it does not guarantee that UUID
+[projection positions](../concepts/streams.md#versions-and-positions) from
+different processes sort in commit order.
 
-> **Warning:** Share one `SqliteEventStore` for writes, including checkpoint
-> saves. An append that loses a race between connections can fail on the
-> unique index or with SQLite's busy error. The store reports both as
-> `StoreFailure`, which `execute` does not retry, where a `VersionConflict`
-> would have been retried ([#88]). Projector leadership does not serialize
-> writes.
+For an append with events, `BEGIN IMMEDIATE` takes SQLite's write lock
+**before** the store compares any versions. If two connections both expect
+version 7 and the first commits one event, the second sees version 8 when
+it gets the lock. It writes nothing and returns `VersionConflict` with
+expected 7 and actual 8. `execute` can then reread and retry. An empty
+append needs only a deferred read transaction: it checks every expected
+version against one database snapshot without reserving the writer.
 
-For a database failure, follow the [source chain](observability.md#diagnose-a-store-failure)
-from `StoreFailure` to the `rusqlite::Error`. This can tell you, for example,
-that the database was busy. It does not turn the failure into a version
-conflict or change what `execute` retries.
+A busy database, a lock wait that times out or an unrelated constraint
+failure is not evidence of a stale version. These remain `StoreFailure`,
+which `execute` does not retry. Follow the [source chain](observability.md#diagnose-a-store-failure)
+to the `rusqlite::Error` to see what failed.
+
+> **Upgrading from 3.1.0:** Upgrade all writers before relying on conflict
+> retries across connections. Older writers could report a lost race as
+> `StoreFailure` ([#88]). Remove any workaround that treats every busy error
+> as a version conflict.
+
+## Read a stream without holding the connection
+
+`read_stream` and `read_stream_after` fetch pages of at most 64 rows on
+demand. The first poll starts a query that fixes the last version to read.
+An append before the query captures that version can be included; one
+after that cutoff cannot, even on a later page. Start a new read to see
+newer events.
+
+The store releases the connection before yielding any item from a page.
+You can pause after one event and await an append or a checkpoint load on
+the same store, even with more pages to read. Other calls can still wait
+while a query runs. Dropping the stream prevents further page requests.
+
+> **Upgrading from 3.1.0:** You no longer need to drain or drop a long
+> stream before using the store again ([#121]). To establish the cutoff,
+> await the first item or end of stream. A poll that returns `Pending`
+> does not give you that guarantee.
+
+Dropping or timing out a store call does **not** cancel work already sent
+to Tokio's blocking pool. A queued write can still commit after the caller
+stops waiting. Make the command [safe to repeat](web-handlers.md#make-retried-requests-harmless)
+if you plan to retry after a timeout.
 
 ## Projections and checkpoints
 

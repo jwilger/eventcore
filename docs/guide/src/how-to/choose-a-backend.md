@@ -17,8 +17,8 @@ write at once, and how much of the projection machinery comes with the store.
 | Crate | `eventcore-memory` | `eventcore-sqlite` | `eventcore-postgres` | `eventcore-fs` |
 | Reached through `eventcore` | no, add the crate | feature `sqlite`, as `eventcore::sqlite` | feature `postgres`, as `eventcore::postgres` | no, add the crate |
 | Events survive a restart | no | yes, in one database file | yes, in a database server | yes, one file per transaction |
-| Writers | one process | use one connection | many processes | one process per directory; clones merge through git |
-| How writes are ordered | one mutex | one connection behind a mutex | a transaction holding one advisory lock per stream | one append lock, plus an exclusive lock on the directory |
+| Writers | one process | multiple connections or processes on one machine | many processes | one process per directory; clones merge through git |
+| How writes are ordered | one mutex | `BEGIN IMMEDIATE` takes the database write lock before version checks | a transaction holding one advisory lock per stream | one append lock, plus an exclusive lock on the directory |
 | Checkpoints and projector leadership | on the store | on the store | on the store | separate types |
 | One projector leader across processes | no | yes, for one database path on one machine | yes, in one database with dedicated sessions | yes, on one machine |
 | Command-state snapshots | yes, lost at exit | yes | yes | yes, local to one clone |
@@ -67,11 +67,10 @@ connection. There is no server to run, and optional SQLCipher encryption
 protects the file at rest.
 
 Choose it for a desktop or command-line application, an embedded device, or a
-single-instance service. Reads and writes take the same connection mutex, so
-commands on unrelated streams still commit one at a time: rarely the limit
-for a single-user application, always the limit for a busy server. Share one
-store value for writes: [projector locks do not prevent races between
-writers](sqlite.md#use-one-connection-for-writes).
+single-instance service. SQLite [serializes writes across connections](sqlite.md#how-writers-share-a-file)
+even on unrelated streams. Share one store between tasks to avoid competing
+for that lock. [Stream reads](sqlite.md#read-a-stream-without-holding-the-connection)
+release the connection before yielding each page's events.
 
 ## PostgreSQL
 
@@ -137,8 +136,9 @@ case-sensitively. If a model built by a direct `EventReader` caller could
 include unwanted streams because `_` or `%` acted as wildcards, or SQLite
 ignored ASCII case, rebuild it. `run_projection` never filters by prefix.
 
-The suite does not test durability across a restart or leadership across
-processes; the table at the top of this guide records those differences.
+The suite races appends on one shared store. It does not test independent
+connections to the same database, durability across a restart or leadership
+across processes; the table above records those differences.
 
 If none of the four fits, [Write an event store backend](custom-backend.md)
 shows how to build your own and hold it to the same suite.

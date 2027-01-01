@@ -96,12 +96,11 @@ The version check works as it did in memory. Even when `ReserveCopy` finds
 [nothing to reserve](06-automations.md#a-command-that-is-safe-to-repeat),
 SQLite checks the copy's version before reporting success.
 
-[Use one connection for writes](../how-to/sqlite.md#use-one-connection-for-writes).
-Open the file once and share the `SqliteEventStore`, as the desk below does.
-Two connections writing to the same file can race in a way the store reports
-as `EventStoreError::StoreFailure`, which `execute` does not retry, where a
-version conflict would have been retried
-([#88](https://github.com/jwilger/eventcore/issues/88)).
+The desk below opens the file once and shares the `SqliteEventStore`.
+[Separate connections](../how-to/sqlite.md#how-writers-share-a-file) can
+write to the same file, but only one at a time. After 3.1.0, a writer that
+gets the lock and finds a stale version reports `VersionConflict`, so
+`execute` can retry. A lock timeout is still a `StoreFailure`.
 
 [Projector leadership](../how-to/sqlite.md#projector-leadership) is separate.
 On one machine, a file lock stops two processes opening the same canonical
@@ -146,10 +145,9 @@ Start `src/tables.rs` with the file and its schema:
 {{#include ../../../../eventcore-examples/tests/library/tables.rs:tables}}
 ```
 
-The tables have a file of their own because a second connection to the
-events file would compete with the store for SQLite's write lock, which is
-the race described above. The cost is that checkpoint and read model are in
-two files that must be kept, backed up and deleted together.
+The tables have a file of their own so updating them does not compete with
+appends for SQLite's write lock. The cost is that checkpoint and read model
+are in two files that must be kept, backed up and deleted together.
 
 The projector turns each event into one or two statements. Add to
 `src/tables.rs`:

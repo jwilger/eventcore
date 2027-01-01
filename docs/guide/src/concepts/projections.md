@@ -331,8 +331,11 @@ that order means is set by the backend, as the
 in-memory and SQLite stores, written through one store value, it is the order
 in which the store accepted the events, so events of one stream arrive in
 version order and the events of one command arrive in the order `handle`
-returned them. On the file store it is the order in which this clone first saw
-each event. After a git merge that can differ from stream order and from
+returned them. SQLite [serializes appends](../how-to/sqlite.md#how-writers-share-a-file)
+across processes, but each process generates its own UUIDs. Do not assume
+that a later commit from another process sorts after the checkpoint.
+
+On the file store it is the order in which this clone first saw each event. After a git merge that can differ from stream order and from
 another clone's delivery order. A store open during the merge sees the new
 files only after reopening ([#80]). An additive merge gives previously
 unseen events new positions. A checkout that removes transactions can leave
@@ -344,8 +347,8 @@ changes fork status without advancing a projector's position.
 has the details.
 
 No backend promises that position order matches any order in the business
-beyond that. Two commands on unrelated streams are ordered by whichever
-append reached the store first. A projector that joins facts from different
+beyond that. Two commands on unrelated streams can appear in either order.
+A projector that joins facts from different
 streams, such as an open-loans read model that takes a loan from `LoanOpened`
 in a member's stream and a title from `CopyAcquired` in a copy's stream,
 should cope with either arriving first.

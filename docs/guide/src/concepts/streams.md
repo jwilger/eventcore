@@ -85,7 +85,7 @@ What a position orders depends on the backend:
 | Backend | What the position is | What its order means |
 | --- | --- | --- |
 | `eventcore-memory` | The event's UUIDv7 ID, generated during the append | The order in which events were appended |
-| `eventcore-sqlite` | The same | The order in which events were appended through one store value |
+| `eventcore-sqlite` | The same | Append order through one store value. The [write lock](../how-to/sqlite.md#how-writers-share-a-file) does not guarantee UUID order across processes |
 | `eventcore-postgres` | The same, generated in the application process that writes, before its transaction commits | The order in which IDs were generated, by each writing process's clock. It is not commit order |
 | `eventcore-fs` | A clone-local sequence number and a fingerprint of the visible event IDs through that number | The order in which this clone first saw each event; another clone of the same history numbers them differently |
 

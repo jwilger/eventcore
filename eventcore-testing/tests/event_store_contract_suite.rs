@@ -24,6 +24,22 @@ backend_contract_tests! {
 }
 
 #[tokio::test]
+#[expect(deprecated, reason = "exercise the original public helper name")]
+async fn original_conflict_helper_still_runs_the_sequential_check() {
+    // Given a store that rejects even the first append,
+    let factory =
+        || eventcore_testing::DeterministicConflictStore::new(InMemoryEventStore::new(), 1);
+    // When callers use the old or the new name,
+    let original = eventcore_testing::test_concurrent_version_conflicts(factory).await;
+    let renamed = eventcore_testing::test_stale_expected_version_is_rejected(factory).await;
+    // Then both report the same failure of the initial, uncontested write.
+    assert_eq!(
+        original.expect_err("initial append").to_string(),
+        renamed.expect_err("initial append").to_string(),
+    );
+}
+
+#[tokio::test]
 async fn positioned_decode_failure() {
     test_positioned_decode_failure(InMemoryEventStore::new)
         .await

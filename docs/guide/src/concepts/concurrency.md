@@ -60,11 +60,11 @@ this stream to be at version 12". If a decision must depend on what the user
 saw, send what they saw as a field of the command and compare it with the
 state in `handle`.
 
-On SQLite one kind of lost race is not reported as a conflict. When two
-processes, or two store values in one process, write to the same file, the
-writer that loses SQLite's own lock race receives a store failure, which
-`execute` does not retry, a known defect ([#88]).
-[Errors](errors.md#eventstoreerror) gives the workaround.
+On [SQLite](../how-to/sqlite.md#how-writers-share-a-file), an append with
+events takes the database write lock before checking versions. A second
+connection that gets the lock after the first commits sees the new versions.
+A stale expectation triggers the usual retry. If the lock wait itself times
+out, the result is `StoreFailure`, which `execute` does not retry.
 
 With the default policy a contended command may run `handle` five times and
 discard all but the last result, so your code has to be safe to run again;
@@ -232,13 +232,14 @@ involved.
 
 **Timeouts or cancellation.** `execute` runs until it succeeds or fails. You
 may wrap it in a timeout, but dropping the future during the append leaves the
-outcome unknown to the caller: the events may or may not have been stored. An
-[idempotent](#idempotency) command makes the retry safe.
+outcome unknown to the caller. On SQLite a write submitted to the blocking
+pool can still commit after the timeout. An [idempotent](#idempotency)
+command makes the retry safe.
 
-**An order among concurrent commands.** When two commands race, whichever
-append reaches the store first wins. There is no queue and no priority.
+**An order among concurrent commands.** When two commands race to advance
+the same version, the first to commit wins. EventCore does not guarantee
+that this is the first caller.
 
 [#63]: https://github.com/jwilger/eventcore/issues/63
 [#70]: https://github.com/jwilger/eventcore/issues/70
-[#88]: https://github.com/jwilger/eventcore/issues/88
 [#93]: https://github.com/jwilger/eventcore/issues/93

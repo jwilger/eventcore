@@ -36,7 +36,7 @@ Per-backend streaming behavior:
 | Backend    | Read strategy                                                                                                                            |
 | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
 | PostgreSQL | Lazy `sqlx` `query(...).fetch(&pool)` over a cloned pool — rows pulled incrementally (real win)                                          |
-| SQLite     | `spawn_blocking` reads rows and sends them over a bounded `tokio::sync::mpsc` channel (backpressure); the async stream deserializes each |
+| SQLite     | First query captures the head; each `spawn_blocking` fetches up to 64 rows by version and unlocks before yielding events                 |
 | In-Memory  | Capture the stream length at open, then decode one shared JSON payload per poll outside the mutex                                        |
 | File       | Capture the length in the current index at open, then decode one indexed payload per poll outside the read lock                          |
 
@@ -75,7 +75,7 @@ A per-row/per-event decode failure is yielded as `EventStoreError::Deserializati
 - `from_connection` constructor on `SqliteEventStore` and `SqliteCheckpointStore`
   for bring-your-own-connection setups
 - WAL journaling mode for better read concurrency (applied to crate-built connections)
-- Manual version checking (no trigger-based validation)
+- `BEGIN IMMEDIATE` before comparing versions for writes, including across connections. Validation-only batches use a read transaction. Lock timeouts are not version conflicts.
 - File-backed event stores take a nonblocking OS lock per projector in
   `<canonical database path>.eventcore-locks/` (see the [SQLite guide](../docs/guide/src/how-to/sqlite.md#projector-leadership)). In-memory and
   temporary stores keep a local set. The standalone `SqliteProjectorCoordinator`
