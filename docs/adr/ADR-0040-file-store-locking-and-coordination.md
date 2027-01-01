@@ -219,8 +219,12 @@ checkpoint store and the coordinator so the two never disagree.
 - **Store lock does not protect against external file tampering.** The
   `<root>/.lock` guards against concurrent _EventCore_ writers; it does not stop
   a user editing `events/` by hand or a `git merge` rewriting files out from
-  under a running store. Those are addressed separately by merge mode's
-  read-time fsck and dangling-transaction handling (ADR-0046), not by this lock.
+  under a running store. Quiesce commands and projectors before merging, then
+  reopen or await `FileEventStore::refresh` and inspect `status` before resuming.
+  Refresh holds the append mutex and directory lock through the blocking rescan
+  (including integrity and dangling checks, ADR-0046) and index replacement.
+  This orders it with writes even if the caller stops waiting. It does not make
+  Git operations atomic or automatically notice changes between scans.
 - **Advisory-lock portability caveats.** OS advisory locks behave differently
   across platforms and especially over network filesystems (NFS `flock`
   semantics are notoriously unreliable). `fs4` abstracts the common cases, but

@@ -172,12 +172,24 @@ valid if it had seen the other desk's changes.
 
 ### Prepare the directory
 
-**Merge while no store is open on the directory.** The store reads `events/`
-once, when it opens. Files that a `git pull` or `git merge` adds afterwards
-are invisible to it: it misses new forks and goes on accepting commands
-against the history it loaded
-([#80](https://github.com/jwilger/eventcore/issues/80)). In a long-running
-process, drop the store and open it again when the working tree changes.
+**Pause commands and projections and let in-flight work finish before
+merging.** The store lock excludes other writers using EventCore, not Git.
+After `git pull` or `git merge` finishes, open the store or, if it is already
+open, call `refresh` (new after 3.1.0). Here another desk has lent a copy
+without conflicting with a local loan:
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_backends/file_store.rs:refresh}}
+```
+
+`refresh` rescans every transaction file, preserving local ingestion order
+and assigning new positions to previously unseen events. It replaces the
+index for every clone of the handle without giving up the directory lock.
+Neither reads nor appends rescan on their own. During a refresh, new reads
+that need the index fail and writes wait. If the scan fails, the index stays
+unavailable for both; repair the problem and refresh again. A
+successful scan can still report forks or incomplete history. Check the
+status rather than assuming the merge was clean.
 
 Leave `.eventcore/snapshots/` in place. When a command loads a local
 [command-state snapshot](../concepts/snapshots.md), the store checks that
@@ -189,7 +201,7 @@ manual invalidation after every history change.
 
 ### Detect forks
 
-Open the store after the merge and ask for its status.
+After opening or refreshing, ask for the store's status.
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_backends/file_store.rs:detect}}
@@ -198,7 +210,7 @@ Open the store after the merge and ask for its status.
 [`status`][status] returns a snapshot of the loaded history. Inspect
 `dangling()` for missing parents and `integrity_failures()` for files whose
 events no longer match their hash. If either list is nonempty, restore the
-missing or damaged files and reopen before making decisions. The surviving
+missing or damaged files and refresh or reopen before making decisions. The surviving
 events are readable for diagnosis, but `append_events` returns `StoreFailure`
 and `reconcile` returns `Corrupted` before calling the resolver until the
 history is complete.
@@ -290,8 +302,8 @@ empty acknowledgements do not write a stream.
 
 ### A startup sequence that works
 
-1. Close every store on the directory, then merge.
-2. Open the store and call `status()`. Stop on an error, missing parents or
+1. Stop work on the directory, wait for ongoing operations and merge.
+2. Open or refresh the store and call `status()`. Stop on an error, missing parents or
    integrity failures. Investigate unexpected `replica_conflicts()`.
 3. Review `forks()` and settle them on one clone. Check `unresolved_streams()`
    and take a fresh status before resuming work that depends on those streams.
@@ -426,7 +438,7 @@ serving new positions. If it cannot persist this order after a commit, the
 append still succeeds. Stream reads and writes continue, but global reads
 return `StoreFailure` with `Operation::ReadEvents` rather than let a
 projector save an unstable position. Check the I/O error logged at commit,
-repair storage and reopen. Opening keeps complete assignments, repairs an
+repair storage and refresh or reopen. Either keeps complete assignments, repairs an
 unterminated final record and assigns positions to missing events. A
 malformed complete record, repeated event ID or sequence that does not
 count up from one fails `open` with `Corrupted`. Restore a
@@ -494,21 +506,22 @@ same histories. A fork that used to look settled may therefore reappear.
    normally and leave uncertain cases `Unresolvable`. Never delete events
    or edit old headers to mark a decision.
 4. Recheck `status()` and share the new transaction files with the other
-   clones. Once they reopen with the marker, they see the same decision.
+   clones. Once they refresh or reopen with the marker, they see the same decision.
 
 ## Limits
 
-The index is built by reading every file in `events/` at open and lives in
-memory, so startup time and memory grow with the total number of events, and
+Opening and refreshing both read every file in `events/` into memory.
+Scan time and memory grow with the total number of events, and
 the repository grows by a file per transaction. For reads and appends the
 store suits histories in the thousands or tens of thousands of commands.
 
 `read_stream` and `read_stream_after` do not make a second copy of that
 history. Each read stops at the end of the stream as it stood when the read
-opened, excluding later appends. The store decodes one event at a time as
-you poll, outside the index lock.
+opened, excluding later appends. Readers opened before a refresh keep the
+previous index in memory until dropped. The store decodes one event at a
+time as you poll, outside the index lock.
 
-The store indexes forks, missing parents and replica warnings at open and
+The store indexes forks, missing parents and replica warnings on each scan and
 updates the index on local writes. Repeated `status()` and `detect_forks()`
 calls and a `reconcile` with no forks no longer compare every pair of a
 replica's transactions. For each actual fork, `reconcile` still walks the

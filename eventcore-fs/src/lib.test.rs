@@ -128,7 +128,7 @@ async fn a_poisoned_index_reports_read_stream_at_open_and_during_replay() {
         .await
         .expect("stream");
 
-    let index = Arc::clone(&store.shared.index);
+    let index = store.current_index().expect("index");
     assert!(
         std::thread::spawn(move || {
             let _writer = index.write().expect("index");
@@ -172,6 +172,47 @@ fn cancelled_append_still_publishes_before_retry() {
         worker.await.expect("worker");
         assert!(matches!(retry.await, Err(EventStoreError::VersionConflict { actual, .. }) if actual == StreamVersion::new(1)));
         assert_eq!(transaction_files(&dir.path().join("events")).len(), 1);
+    });
+}
+
+#[test]
+fn cancelled_refresh_excludes_stale_reads_and_publishes_before_the_next_append() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .expect("runtime");
+    let dir = TempDir::new().expect("root");
+    let remote = TempDir::new().expect("remote");
+    let store = FileEventStore::open(dir.path()).expect("open");
+    let writer = store.clone();
+    let events = dir.path().join("events");
+    runtime.block_on(async {
+        let stale = first_write();
+        let other = FileEventStore::open(remote.path()).expect("other");
+        let _ = other.append_events(first_write()).await.expect("remote write");
+        for file in transaction_files(&remote.path().join("events")) {
+            let _ = fs::copy(&file, events.join(file.file_name().expect("name"))).expect("merge");
+        }
+
+        // Do not let the refresh worker start until the caller has gone away.
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let worker = tokio::task::spawn_blocking(move || { let _ = wait.recv(); });
+        let mut refresh = Box::pin(store.refresh());
+        assert!(futures::poll!(&mut refresh).is_pending());
+        drop(refresh);
+        assert!(writer.status().is_err(), "disable stale index before dispatch");
+        assert!(writer.shared.append_lock.try_lock().is_err());
+        let mut write = Box::pin(writer.append_events(stale));
+        assert!(futures::poll!(&mut write).is_pending());
+        drop(release);
+        worker.await.expect("worker");
+        assert!(matches!(write.await, Err(EventStoreError::VersionConflict { stream_id, expected, actual })
+            if stream_id == stream("account") && expected == StreamVersion::new(0) && actual == StreamVersion::new(1)));
+        assert_eq!(transaction_files(&events).len(), 1);
+        append_one(&writer, &stream("account"), 1, "second").await;
+        assert_eq!(transaction_files(&events).len(), 2);
+        store.refresh().await.expect("rescan");
+        assert!(store.status().expect("status").is_clean());
     });
 }
 
@@ -240,12 +281,18 @@ async fn an_ingestion_failure_does_not_undo_a_committed_append_or_issue_unstable
             .await
             .is_err()
     );
+    store.refresh().await.expect("recover without reopening");
+    let recovered = store
+        .read_events::<TestEvent>(EventFilter::all(), page)
+        .await
+        .expect("reassigned positions");
     drop(store);
     let reopened = FileEventStore::open(dir.path()).expect("recover");
     let events = reopened
         .read_events::<TestEvent>(EventFilter::all(), page)
         .await
         .expect("positions");
+    assert_eq!(events, recovered);
     assert_eq!(
         events
             .into_iter()

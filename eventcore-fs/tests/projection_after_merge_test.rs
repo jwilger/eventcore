@@ -262,8 +262,8 @@ async fn live_projection_does_not_miss_a_merge_introduced_earlier_event() {
     }
 
     // A's live projection consumes everything it currently has.
+    let a = FileEventStore::open(dir_a.path()).expect("reopen a for projection");
     let cursor = {
-        let a = FileEventStore::open(dir_a.path()).expect("reopen a for projection");
         let (seen, cursor) = drain(&a, None).await;
         assert_eq!(
             seen,
@@ -276,8 +276,11 @@ async fn live_projection_does_not_miss_a_merge_introduced_earlier_event() {
     // The merge: B's files arrive at A, and A reconciles the fork, appending a
     // compensation event as a new head.
     union_events(dir_b.path(), dir_a.path());
+    a.refresh().await.expect("ingest remote");
+    a.refresh().await.expect("rescan unchanged files");
+    assert_eq!(a.status().expect("status").forks().len(), 1);
+    assert_eq!(a.detect_forks().expect("forks").len(), 1);
     {
-        let a = FileEventStore::open(dir_a.path()).expect("reopen merged a");
         let _ = a
             .reconcile::<Note, _>(|context| {
                 ResolutionOutcome::Resolve(vec![Note {
@@ -294,8 +297,12 @@ async fn live_projection_does_not_miss_a_merge_introduced_earlier_event() {
     // but its local-ingestion position is larger, so the projection must still
     // observe it — and must not reprocess already-seen events.
     {
-        let a = FileEventStore::open(dir_a.path()).expect("reopen a for second poll");
-        let (more, _) = drain(&a, cursor).await;
+        assert_eq!(a.topology_generation().expect("joined both tips"), 1);
+        let (more, after) = drain(&a, cursor).await;
+        assert_eq!(more, ["from-B", "merged"]);
+        drop(a);
+        let reopened = FileEventStore::open(dir_a.path()).expect("reopen");
+        assert!(drain(&reopened, after).await.0.is_empty());
         assert!(
             more.contains(&"from-B".to_string()),
             "the merge-introduced earlier event must not be missed, saw {more:?}"

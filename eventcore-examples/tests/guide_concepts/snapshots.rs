@@ -168,7 +168,6 @@ async fn a_merge_that_moves_a_hold_into_a_cached_prefix_replays_the_copy_in_full
         snapshot_version(&store, &copy).await,
         Some(StreamVersion::new(101))
     );
-    drop(store);
 
     // When a concurrent root transaction arrives, it precedes the loans in
     // canonical order even if its timestamp is later than the snapshot.
@@ -191,7 +190,7 @@ async fn a_merge_that_moves_a_hold_into_a_cached_prefix_replays_the_copy_in_full
         )
         .expect("merge");
     }
-    let store = FileEventStore::open(local.path()).expect("merged");
+    store.refresh().await.expect("refresh merged history");
     let _ = execute(&store, reserve(), RetryPolicy::new())
         .await
         .expect("reserve");

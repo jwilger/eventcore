@@ -66,6 +66,41 @@ fn transaction_id_of(path: &Path) -> TransactionId {
 }
 
 #[tokio::test]
+async fn failed_refresh_blocks_stale_decisions_until_the_merge_is_repaired() {
+    // Given a malformed incoming file and a second handle to the old index
+    let dir = TempDir::new().expect("root");
+    let store = FileEventStore::open(dir.path()).expect("open");
+    let handle = store.clone();
+    let id = StreamId::try_new("account").expect("stream");
+    append(&store, &id, 0, "opened").await;
+    let bad = dir.path().join("events/bad.jsonl");
+    std::fs::write(&bad, "not a transaction\n").expect("incomplete file");
+
+    // When the refresh fails, the caller gets the cause, not a cached success
+    assert!(
+        matches!(store.refresh().await, Err(FsEventStoreError::Corrupted { path, .. }) if path == bad)
+    );
+    assert!(handle.status().is_err());
+    assert!(handle.read_stream::<Note>(id.clone()).await.is_err());
+    let stale = StreamWrites::new()
+        .register_stream(id.clone(), StreamVersion::new(1))
+        .expect("expected");
+    assert!(matches!(
+        handle.append_events(stale).await,
+        Err(EventStoreError::StoreFailure {
+            operation: Operation::AppendEvents,
+            ..
+        })
+    ));
+
+    // Then a successful rescan lets every handle use the store again
+    std::fs::remove_file(bad).expect("repair");
+    handle.refresh().await.expect("refresh");
+    append(&store, &id, 1, "recovered").await;
+    assert!(store.status().expect("status").is_clean());
+}
+
+#[tokio::test]
 async fn open_reports_a_parent_cycle_instead_of_returning_partial_history() {
     // Given one valid root and a second transaction with a circular parent link
     let dir = TempDir::new().expect("temp dir");
@@ -252,10 +287,14 @@ async fn a_transaction_referencing_an_absent_parent_is_reported_as_dangling() {
         notes.iter().any(|note| note.text == "second"),
         "the dangling transaction's events are not silently dropped"
     );
-    // Then completing the merge and reopening restores normal appends.
-    drop(store);
+    // Then a refresh restores normal appends without changing an existing reader.
+    let old = store
+        .read_stream::<Note>(account.clone())
+        .await
+        .expect("old reader");
     std::fs::rename(missing, &files[0]).expect("complete merge");
-    let store = FileEventStore::open(dir.path()).expect("complete history");
+    store.refresh().await.expect("complete history");
+    assert_eq!(collect_events(old).await.expect("original view"), notes);
     append(&store, &account, 2, "third").await;
     assert!(store.status().expect("status").is_clean());
 }

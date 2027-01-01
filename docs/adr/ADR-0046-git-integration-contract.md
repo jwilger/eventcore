@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. [ADR-0053](ADR-0053-explicit-file-store-decisions.md) clarifies partial merges: open and diagnostic reads remain available, but restore missing or rejected files and reopen before appending or reconciling.
+Accepted. [ADR-0053](ADR-0053-explicit-file-store-decisions.md) clarifies partial merges: open and diagnostic reads remain available, but restore missing or rejected files and refresh or reopen before appending or reconciling.
 
 ## Date
 
@@ -71,7 +71,7 @@ This protection has an explicit, documented limitation. A union merge is safe on
 
 ### 4. Read-time integrity (`fsck`) and partial-merge robustness
 
-The store treats the set of files present in `events/` as authoritative at read time. It does not assume the file set matches what it last wrote, and it never crashes or silently drops data because of an unexpected file set. Two read-time mechanisms enforce this:
+The store treats the set of files present in `events/` as authoritative at scan time (open or explicit `refresh`, not each read). It does not assume the file set matches what it last wrote, and it never crashes or silently drops data because of an unexpected file set. Two read-time mechanisms enforce this:
 
 **Content-hash fsck against the header anchor.** When loading each transaction file, the store recomputes a content hash over the file's event payload and compares it against the integrity anchor recorded in the transaction header. A mismatch means the file was edited after it was written — exactly the illegal-edit case that `merge=union` (§3) would otherwise mask. Such a file is **rejected**, surfaced through `status()`, and excluded from the linearized history, rather than being parsed as if it were trustworthy. This closes the gap left by the union merge driver: an edit a union would hide becomes a hard, visible integrity failure.
 

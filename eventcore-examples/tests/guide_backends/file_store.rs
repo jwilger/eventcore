@@ -331,7 +331,7 @@ async fn two_clones_that_lend_the_same_copy_fork_and_reconcile() -> Result<(), B
 }
 
 #[tokio::test]
-async fn merged_files_are_seen_only_after_reopening() -> Result<(), Box<dyn Error>> {
+async fn a_refresh_makes_a_merged_loan_visible_to_every_handle() -> Result<(), Box<dyn Error>> {
     let main_desk = tempfile::tempdir()?;
     let bookmobile = tempfile::tempdir()?;
     {
@@ -348,13 +348,18 @@ async fn merged_files_are_seen_only_after_reopening() -> Result<(), Box<dyn Erro
     let open_during_merge = FileEventStore::open(main_desk.path())?;
     merge_events(bookmobile.path(), main_desk.path())?;
 
-    // Then: it still lends the copy, because it read `events/` when it opened
-    lend(&open_during_merge, "7", "12").await?;
-    drop(open_during_merge);
+    // When: the application refreshes before resuming commands
+    let store = open_during_merge.clone();
+    // ANCHOR: refresh
+    store.refresh().await?;
+    assert!(store.status()?.is_clean());
+    // ANCHOR_END: refresh
 
-    // And: the double loan shows up as a fork the next time the root is opened
-    let reopened = FileEventStore::open(main_desk.path())?;
-    assert_eq!(reopened.detect_forks()?.len(), 1);
+    // Then: the original handle rejects a second loan without writing a fork
+    let before = transaction_files(main_desk.path())?;
+    assert!(lend(&open_during_merge, "7", "12").await.is_err());
+    assert_eq!(transaction_files(main_desk.path())?, before);
+    assert!(open_during_merge.detect_forks()?.is_empty());
     Ok(())
 }
 

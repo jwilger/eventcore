@@ -212,8 +212,8 @@ save. A command replays in full and can save a replacement even at lower
 versions. A new event *after* the saved prefix only requires normal catch-up.
 
 Files written by EventCore 3.1.0 lack these fingerprints and are ignored.
-[Close the store before merging](../how-to/file-store.md#prepare-the-directory)
-so it builds the index from the new history when it reopens.
+[Pause work before merging](../how-to/file-store.md#prepare-the-directory),
+then refresh or reopen the store to check snapshots against the new history.
 
 ## What must not go in a snapshot
 

@@ -64,7 +64,7 @@ in a stream has version 1, the next has version 2, and the version of the
 stream as a whole is the number of events in it, with 0 for a stream that does
 not exist yet. The store assigns versions at append time with no gaps, and
 they are what optimistic concurrency compares. A file store recomputes
-versions from the transaction history on open. A git merge can insert an
+versions from the transaction history on open or refresh. A git merge can insert an
 event earlier in the stream, changing the versions of later events.
 Application code rarely handles a version directly: the type,
 [`StreamVersion`](https://docs.rs/eventcore-types/latest/eventcore_types/struct.StreamVersion.html),

@@ -21,7 +21,8 @@ pub enum FsyncPolicy {
     ///
     /// A directory flush error after rename means the write is already
     /// visible but durability is uncertain. A separate failure persisting
-    /// ingestion order blocks projection reads until reopen, not the commit.
+    /// ingestion order blocks projection reads until refresh or reopen, not
+    /// the commit.
     /// Snapshots and checkpoints also flush the file and its directory.
     #[default]
     Full,

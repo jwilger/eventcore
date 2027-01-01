@@ -337,7 +337,7 @@ that a later commit from another process sorts after the checkpoint.
 
 On the file store it is the order in which this clone first saw each event. After a git merge that can differ from stream order and from
 another clone's delivery order. A store open during the merge sees the new
-files only after reopening ([#80]). An additive merge gives previously
+files only after `refresh().await` or reopening. An additive merge gives previously
 unseen events new positions. A checkout that removes transactions can leave
 stale data or cause a resumed projector to skip a restored event. Rebuild
 from scratch when switching histories, or use separate working directories
@@ -427,5 +427,4 @@ after the append, on its own schedule.
 [#64]: https://github.com/jwilger/eventcore/issues/64
 [#67]: https://github.com/jwilger/eventcore/issues/67
 [#74]: https://github.com/jwilger/eventcore/issues/74
-[#80]: https://github.com/jwilger/eventcore/issues/80
 [#96]: https://github.com/jwilger/eventcore/issues/96

@@ -71,7 +71,8 @@ impl Fork {
 /// This happens when a merge brought in only part of the other clone's files.
 /// The store still opens and treats the missing link as absent. The transaction
 /// stops being reported once the missing files are present and the store is
-/// opened again. Listed by [`StoreStatus::dangling`].
+/// [refreshed](crate::FileEventStore::refresh) or reopened. Listed by
+/// [`StoreStatus::dangling`].
 #[derive(Debug, Clone)]
 pub struct DanglingTransaction {
     pub(crate) transaction_id: TransactionId,
@@ -145,9 +146,8 @@ impl ReplicaConflict {
 /// [`FileEventStore::status`](crate::FileEventStore::status).
 ///
 /// The value is a snapshot taken when `status` was called. It covers the
-/// transaction files present when the store was opened and everything that
-/// store has written since; files that git added to `events/` while the store
-/// was open are not included ([#80](https://github.com/jwilger/eventcore/issues/80)).
+/// last open or [`refresh`](crate::FileEventStore::refresh) and subsequent
+/// local writes. Calling `status` does not rescan the directory.
 #[derive(Debug, Clone)]
 pub struct StoreStatus {
     pub(crate) forks: Vec<Fork>,

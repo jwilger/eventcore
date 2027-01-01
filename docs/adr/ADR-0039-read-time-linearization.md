@@ -173,9 +173,12 @@ the optimistic-concurrency contract while also tolerating merge divergence.
 
 The linearization result lives in an in-memory index behind `Arc<RwLock<…>>` —
 the DAG of transactions, per-stream event lists, and the global linear order with
-each event's computed `(StreamPosition, StreamVersion)`. In Layer 1 this index is
-**rebuilt from scratch on every `open()`** (simple and always correct). It is a
-read model in the CQRS sense and shares no code with the write path.
+each event's computed `(StreamPosition, StreamVersion)`. The store rebuilds it
+from scratch on **open or explicit refresh**, not on every read or append.
+Local writes extend the active index. A refresh replaces the index shared by all
+handles; streams already being read retain their original index and end offset.
+This avoids mixing two canonical orders in one read. An unsuccessful scan
+disables the stale index until a successful rescan (ADR-0040).
 
 The canonical index is **fully reconstructable from `events/` alone**. The
 separate local ingestion order in `index/` is not. Rebuilding it can invalidate

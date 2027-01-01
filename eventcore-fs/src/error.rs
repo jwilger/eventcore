@@ -39,7 +39,7 @@ pub enum FsEventStoreError {
     /// Raised when a transaction file, the replica identity or the ingestion
     /// log does not parse. A cycle or a repeated transaction or event ID names
     /// the `events/` directory. Restore the intended files from git or a backup.
-    /// Opening repairs a torn final line of `index/ingestion.log` but rejects
+    /// Opening or refreshing repairs a torn final line of `index/ingestion.log` but rejects
     /// malformed records, repeated event IDs and sequences that do not count
     /// up from one. Restore a matching log or rebuild the index. If that
     /// changes a checkpoint's history, the reader rejects it; replay into an
@@ -49,7 +49,8 @@ pub enum FsEventStoreError {
     ///
     /// `reconcile` rejects histories with missing parents or rejected files
     /// before calling the resolver. Inspect `status`, restore the files and
-    /// reopen. It also reports this error when a branch event does not deserialize
+    /// refresh or reopen. An index is unavailable during a refresh or after a failed
+    /// scan. This error also occurs when a branch event does not deserialize
     /// as the fork resolver's event type ([#84](https://github.com/jwilger/eventcore/issues/84)), and the merge
     /// methods report it for a poisoned internal lock. In those cases no file
     /// is damaged and `path` names the file being read or the store root.
