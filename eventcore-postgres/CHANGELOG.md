@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v1.0.1
 
 ## [Unreleased]
 
+## [3.1.1](https://github.com/jwilger/eventcore/compare/eventcore-postgres-v3.1.0...eventcore-postgres-v3.1.1) - 2027-01-01
+
+### Documentation
+
+- rewrite the API documentation for every crate
+- retire the old manual and point the READMEs at the guide
+
 ## [3.1.0](https://github.com/jwilger/eventcore/compare/eventcore-postgres-v3.0.0...eventcore-postgres-v3.1.0) - 2026-12-31
 
 ### Dependencies
