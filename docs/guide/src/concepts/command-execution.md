@@ -192,8 +192,11 @@ field for this reason: the caller reads the clock once, and the due date is
 computed from the value it passes in.
 
 The logic is testable without a store. `handle(apply(apply(State::default(),
-&e1), &e2))` is an ordinary expression. [Testing](../tutorial/07-testing.md)
-shows both that style and the store-backed style.
+&e1), &e2))` is an ordinary expression. To test a refusal, use
+`command.handle(state).expect_err("the loan limit applies")`. This works
+when your event type implements `Debug`: after 3.1.0, `NewEvents<E>` derives
+`Debug` when `E` does. `Event` itself does not require it.
+[Testing](../tutorial/07-testing.md) shows both direct and store-backed tests.
 
 Work with side effects therefore lives outside the command. Gather inputs
 before calling `execute`, and react to recorded events afterwards, from an

@@ -189,8 +189,8 @@
 //! The module re-exports the identifier, selection and envelope types it uses
 //! from `eventcore-types`, and SQLx's [`Transaction`] and [`Postgres`], which
 //! appear in the signatures of `apply` and `reset`. To write SQL against the
-//! transaction you still need `sqlx` 0.8 as a dependency of your own
-//! ([#85](https://github.com/jwilger/eventcore/issues/85)); a different major version would not accept the type.
+//! transaction, depend on `sqlx` 0.8 for its query functions. Other release
+//! lines may not accept the same transaction type.
 //!
 //! The guide chapter
 //! [Project transactionally in PostgreSQL](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres-transactional-projections.md)

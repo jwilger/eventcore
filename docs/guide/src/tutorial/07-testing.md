@@ -36,7 +36,10 @@ first test:
 
 The Given is a list of events, folded with the command's own `apply` from
 `State::default()`, and the When is `handle`. No store, no runtime and no
-`async` are involved, so this is an ordinary `#[test]`.
+`async` are involved, so this is an ordinary `#[test]`. You can call
+`expect_err` or `unwrap_err` directly on the result of `handle`: after
+3.1.0, `NewEvents<E>` implements `Debug` whenever `E` does. `LibraryEvent`
+derives it, so a failed assertion can print the unexpected events.
 
 The three loans in the Given name copies 1, 2 and 3 without acquiring those
 copies or recording their `CopyLent` events. A specification lists the facts
@@ -49,11 +52,6 @@ For a specification that succeeds, convert the returned `NewEvents` into a
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/library/testing_test.rs:pure_allowed}}
 ```
-
-`NewEvents` does not implement `Debug`
-([#76](https://github.com/jwilger/eventcore/issues/76)), which is why the
-refused test takes the error with `.err()` before unwrapping it: `expect_err`
-on the result of `handle` does not compile.
 
 A read model can be tested the same way, because its fold is a plain method
 too. The Given is a list of events and the Then is what the read model
@@ -78,15 +76,15 @@ Add the testing crate as a development dependency. The dependency sections of
 ```toml
 [dependencies]
 chrono = { version = "0.4", features = ["serde"] }
-eventcore = "3.1"
-eventcore-types = "3.1"
+eventcore = { git = "https://github.com/jwilger/eventcore", branch = "main" }
+eventcore-types = { git = "https://github.com/jwilger/eventcore", branch = "main" }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
-eventcore-memory = "3.1"
-eventcore-testing = "3.1"
+eventcore-memory = { git = "https://github.com/jwilger/eventcore", branch = "main" }
+eventcore-testing = { git = "https://github.com/jwilger/eventcore", branch = "main" }
 ```
 
 [`TestScenario`](https://docs.rs/eventcore-testing/latest/eventcore_testing/struct.TestScenario.html)

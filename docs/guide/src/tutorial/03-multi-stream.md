@@ -23,8 +23,10 @@ A command that depends on two streams marks two fields. Start
 The streams a command reads are its
 [consistency boundary](../concepts/streams.md#the-consistency-boundary): when
 the command writes, the store checks that none of them has changed since it
-was read. If two marked fields hold the same `StreamId`, the stream is read
-once.
+was read. If two marked fields hold the same `StreamId`, the derive lists
+that stream only once. If you build the list yourself instead,
+`StreamDeclarations::try_from_streams` rejects duplicates and empty lists.
+Import `StreamDeclarations` and `StreamDeclarationsError` from `eventcore`.
 
 `today` is the third input. `handle` has no clock, so the caller supplies the
 date and the decision computes the due date from it.
@@ -177,8 +179,9 @@ To watch this happen, a test has to put one desk's write inside the gap
 between another desk's read and its write. Nothing in `eventcore-testing`
 does that, so the tutorial writes a small store of its own. An event store is
 any type that implements the `EventStore` trait, and a wrapper can forward to
-a real store while doing something extra on the way. Put this one in
-`src/racing_store.rs`:
+a real store while doing something extra on the way. The trait and the types
+in its signatures, including `StreamWrites` and `EventStreamSlice`, all come
+from `eventcore`. Put this wrapper in `src/racing_store.rs`:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/library/racing_store.rs:racing_store}}

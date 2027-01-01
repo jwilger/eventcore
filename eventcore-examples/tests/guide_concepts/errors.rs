@@ -1,6 +1,6 @@
 //! Examples for `concepts/errors.md`.
 
-use eventcore::{CommandError, RetryPolicy, execute};
+use eventcore::{BusinessRuleMessage, CommandError, RetryPolicy, execute};
 use eventcore_memory::InMemoryEventStore;
 
 use crate::domain::{JoinLibrary, LOAN_LIMIT, LendCopy, LibraryError, LibraryEvent};
@@ -65,8 +65,13 @@ async fn a_string_business_error_carries_only_its_message() {
 
     // Then the command is refused with that message, but there is no domain
     // value to match on
-    assert!(matches!(error, CommandError::BusinessRuleViolation(_)));
-    assert_eq!(error.to_string(), "a member needs a name");
+    let CommandError::BusinessRuleViolation(source) = &error else {
+        panic!("expected a refusal");
+    };
+    let message = source
+        .downcast_ref::<BusinessRuleMessage>()
+        .expect("text refusal");
+    assert_eq!(message.as_str(), "a member needs a name");
     assert_eq!(refusal(&error), None);
 }
 // ANCHOR_END: string_error

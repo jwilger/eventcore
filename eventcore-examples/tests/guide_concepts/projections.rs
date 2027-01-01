@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use chrono::NaiveDate;
 use eventcore::{
-    FailureContext, FailureStrategy, ProjectionConfig, ProjectionError, Projector, StreamId,
-    StreamPosition, run_projection,
+    FailureContext, FailureStrategy, ProjectionConfig, ProjectionError, Projector, RetryCount,
+    StreamId, StreamPosition, run_projection,
 };
 use eventcore_memory::InMemoryEventStore;
 
@@ -101,11 +101,13 @@ impl Projector for CatalogProjector {
     }
 
     fn on_error(&mut self, ctx: FailureContext<'_, Self::Error>) -> FailureStrategy {
-        // The runner does not report this error to anyone else (see "When
-        // `apply` fails"), so a real projector logs it here.
+        // Record individual retries or skips here. The runner reports fatal
+        // failures and exhausted retries to its caller.
         match ctx.error {
             // An outage passes: try the same event again, a few times.
-            CatalogError::Unavailable if ctx.retry_count.into_inner() < 3 => FailureStrategy::Retry,
+            CatalogError::Unavailable if ctx.retry_count < RetryCount::new(3) => {
+                FailureStrategy::Retry
+            }
             CatalogError::Unavailable => FailureStrategy::Fatal,
             // A bad event stays bad: the choice is to stop or to move past it.
             CatalogError::Untitled(_) => self.on_untitled,

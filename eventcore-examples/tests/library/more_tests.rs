@@ -5,11 +5,11 @@ use std::sync::{Arc, Mutex};
 
 use chrono::NaiveDate;
 use eventcore::{
-    Command, CommandError, CommandLogic, NewEvents, ProjectionConfig, StreamId, run_projection,
+    Command, CommandError, CommandLogic, EventStoreError, NewEvents, ProjectionConfig, StreamId,
+    run_projection,
 };
 use eventcore_memory::InMemoryEventStore;
 use eventcore_testing::EventCollector;
-use eventcore_types::EventStoreError;
 
 use crate::automation::{CopiesAwaitingReservation, reserve_returned_copies};
 use crate::desk::Desk;

@@ -230,18 +230,13 @@ pub enum ProjectionError {
 /// The page size of 1,000 events and the selection of events by type name
 /// are fixed and cannot be configured.
 ///
-/// Three setters take value types that this crate does not re-export
-/// ([#64](https://github.com/jwilger/eventcore/issues/64)), so calling them
-/// needs a direct dependency on `eventcore-types`.
-///
 /// # Examples
 ///
 /// ```
 /// use std::num::NonZeroU32;
 /// use std::time::Duration;
 ///
-/// use eventcore::ProjectionConfig;
-/// use eventcore_types::{MaxConsecutiveFailures, MaxRetryAttempts};
+/// use eventcore::{MaxConsecutiveFailures, MaxRetryAttempts, ProjectionConfig};
 ///
 /// // Drain all available pages, then return.
 /// let batch = ProjectionConfig::default();

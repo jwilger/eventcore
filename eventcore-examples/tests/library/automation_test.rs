@@ -4,9 +4,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use eventcore::{ProjectionConfig, StreamId, run_projection};
+use eventcore::{EventStore, ProjectionConfig, StreamId, run_projection};
 use eventcore_memory::InMemoryEventStore;
-use eventcore_types::EventStore;
 
 use crate::automation::{
     CopiesAwaitingReservation, CopiesAwaitingReservationProjector, reserve_returned_copies,

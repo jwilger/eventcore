@@ -59,29 +59,28 @@ forward its rows to an idempotent consumer.
 
 ## Dependencies
 
-The API is part of the `postgres` feature. You write the read-model SQL
-with SQLx, so SQLx is a direct dependency. `tokio-util` supplies the
-cancellation token of a continuous run, and `eventcore-types` supplies the
-prefix and pattern types of a stream filter and the `BatchSize` argument of
-`with_batch_size`, none of which `eventcore` re-exports ([#64]).
+Enable `postgres` for the runner. Import `StreamPrefix` and `StreamPattern`
+for stream filters and `BatchSize` for `with_batch_size` from `eventcore`.
+`tokio-util` supplies the cancellation token of a continuous run. Use the
+same Git revision for every EventCore crate and commit `Cargo.lock`.
 
 ```toml
 [dependencies]
-eventcore = { version = "3.1", features = ["postgres"] }
-eventcore-types = "3.1"
+eventcore = { git = "https://github.com/jwilger/eventcore", branch = "main", features = ["postgres"] }
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio-rustls", "postgres"] }
 tokio-util = "0.7"
 ```
 
-The `3.1` requirement admits 3.1.0, which treats every `COMMIT` error as
-indeterminate and checks for cancellation only between polls. This chapter
-describes development after 3.1.0. See the
+This chapter describes development after 3.1.0. That release treated every
+`COMMIT` error as indeterminate and checked for cancellation only between
+polls. See the
 [upgrade notes](../reference/errors.md#transactionalprojectionerror) if you
 match on projection errors.
 
-Keep `sqlx` on the 0.8 line EventCore uses. The transaction your projector
-receives is EventCore's `sqlx::Transaction`, and a different major version of
-SQLx in your crate would not accept it ([#85]).
+`eventcore::postgres` re-exports `Transaction`, `Postgres`, `Pool`, `PgPool`,
+`Error` and `MigrateError`. You still need `sqlx` for `sqlx::query` and the
+other functions that execute your read-model SQL. Keep it on the 0.8 line
+so the queries accept the transaction the runner passes to `apply`.
 
 ## The two sides
 
@@ -535,5 +534,3 @@ which is why the examples apply `?` to them.
 [reset-and-replay]: https://docs.rs/eventcore-postgres/latest/eventcore_postgres/projections/fn.reset_and_replay_transactional_projection.html
 [reset-only]: https://docs.rs/eventcore-postgres/latest/eventcore_postgres/projections/fn.reset_transactional_projection.html
 [error]: https://docs.rs/eventcore-postgres/latest/eventcore_postgres/projections/enum.TransactionalProjectionError.html
-[#64]: https://github.com/jwilger/eventcore/issues/64
-[#85]: https://github.com/jwilger/eventcore/issues/85

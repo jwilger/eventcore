@@ -9,16 +9,13 @@ use std::time::Duration;
 
 use chrono::NaiveDate;
 use eventcore::{
-    BackoffStrategy, CommandError, DelayMilliseconds, Event, EventStream, FailureContext,
-    FailureStrategy, ProjectionConfig, ProjectionError, Projector, RetryPolicy, StreamId,
-    StreamPosition, execute, run_projection,
+    BackoffStrategy, CommandError, CommandStateSnapshot, CommandStateSnapshotId, DelayMilliseconds,
+    Event, EventStore, EventStoreError, EventStream, EventStreamSlice, FailureContext,
+    FailureStrategy, MaxRetryAttempts, Operation, ProjectionConfig, ProjectionError, Projector,
+    RetryPolicy, StreamId, StreamPosition, StreamVersion, StreamWrites, execute, run_projection,
 };
 use eventcore_memory::InMemoryEventStore;
 use eventcore_testing::{ChaosConfig, ChaosEventStore, DeterministicConflictStore};
-use eventcore_types::{
-    CommandStateSnapshot, CommandStateSnapshotId, EventStore, EventStoreError, EventStreamSlice,
-    MaxRetryAttempts, Operation, StreamVersion, StreamWrites,
-};
 use tokio::sync::Barrier;
 
 use crate::library::{AcquireCopy, LibraryError, LibraryEvent};

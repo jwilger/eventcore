@@ -25,27 +25,25 @@ cargo new --lib lending-library
 cd lending-library
 ```
 
-Then give `Cargo.toml` these dependency sections:
+This tutorial uses the development version **after 3.1.0**. Use the same Git
+source for every EventCore crate, including those added in later chapters.
+Commit `Cargo.lock` to keep them at the same revision as you work through
+the book. Give `Cargo.toml` these dependency sections:
 
 ```toml
 [dependencies]
-eventcore = "3.1"
-eventcore-types = "3.1"
+eventcore = { git = "https://github.com/jwilger/eventcore", branch = "main" }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
-eventcore-memory = "3.1"
+eventcore-memory = { git = "https://github.com/jwilger/eventcore", branch = "main" }
 ```
 
 `eventcore` is the crate your application code uses. `eventcore-memory`
 provides an event store that keeps everything in memory. It is a development
 dependency because the tutorial uses it only in tests;
 [A durable store](08-durable-store.md) adds one that writes to disk.
-`eventcore-types` holds the traits that event stores implement. `eventcore`
-does not re-export them, a known defect
-([#64](https://github.com/jwilger/eventcore/issues/64)), so you need this crate
-whenever your code names one, which this chapter does to read a stream back.
 
 EventCore is asynchronous and runs on Tokio. It waits between retries on
 Tokio's timer, which is why the runtime needs the `time` feature. The
@@ -139,10 +137,10 @@ On success `execute` returns an
 [`ExecutionResponse`](https://docs.rs/eventcore/latest/eventcore/struct.ExecutionResponse.html),
 whose `attempts` method reports how many attempts the command took.
 
-The second half of the test looks at what was stored. `read_stream` is a method
-of the `EventStore` trait from `eventcore-types`, and its type parameter says
-what to decode the stream's events as. It returns an asynchronous stream of
-events, oldest first, which
+The second half of the test looks at what was stored. Import
+`eventcore::EventStore` to bring the trait's `read_stream` method into scope.
+Its type parameter says what to decode the stream's events as. It returns an
+asynchronous stream of events, oldest first, which
 [`collect_events`](https://docs.rs/eventcore/latest/eventcore/fn.collect_events.html)
 gathers into a `Vec`. Application code does not normally read streams this way,
 because `execute` reads them for commands and projections read them for

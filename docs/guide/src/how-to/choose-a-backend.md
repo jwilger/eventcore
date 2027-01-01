@@ -10,6 +10,10 @@ All four implement [`EventStore`][event-store] and
 any of them. They differ in where the events live, how many processes may
 write at once, and how much of the projection machinery comes with the store.
 
+After 3.1.0, import `eventcore::EventStore` to read a single stream. For
+direct reads across streams, add `eventcore-types` from the same revision
+and import `eventcore_types::EventReader`.
+
 ## The four backends at a glance
 
 | | In-memory | SQLite | PostgreSQL | File store |
@@ -146,7 +150,7 @@ across processes; the table above records those differences.
 If none of the four fits, [Write an event store backend](custom-backend.md)
 shows how to build your own and hold it to the same suite.
 
-[event-store]: https://docs.rs/eventcore-types/latest/eventcore_types/trait.EventStore.html
+[event-store]: custom-backend.md#implement-eventstore
 [event-reader]: https://docs.rs/eventcore-types/latest/eventcore_types/trait.EventReader.html
 [run-projection]: https://docs.rs/eventcore/latest/eventcore/fn.run_projection.html
 [memory-store]: https://docs.rs/eventcore-memory/latest/eventcore_memory/struct.InMemoryEventStore.html

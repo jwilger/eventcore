@@ -68,11 +68,11 @@ only text. `JoinLibrary` refuses a blank name this way:
 {{#include ../../../../eventcore-examples/tests/guide_concepts/errors.rs:string_error}}
 ```
 
-Use a typed error for any rule a caller might treat differently from another:
-to choose an HTTP status, to translate a message, to offer a specific next
-step. Keep strings for rules that can only ever be shown or logged. Matching
-on message text is fragile, and the type that wraps the string is an
-implementation detail.
+To borrow that text without formatting the error, downcast the boxed source
+to `eventcore::BusinessRuleMessage` and call `as_str()`. Keep strings for
+rules whose messages you only show or log. If a caller needs to choose an
+HTTP status, translate the message or offer a specific next step, use a
+typed domain error rather than matching on text.
 
 If the command read just one stream, `execute` returns the refusal without
 checking the version again. After reading more than one distinct stream,
@@ -105,7 +105,7 @@ refusal (`P0002`) is a version conflict.
 ## `EventStoreError`
 
 This variant wraps the backend-level error type,
-[`eventcore_types::EventStoreError`](https://docs.rs/eventcore-types/latest/eventcore_types/enum.EventStoreError.html).
+[`eventcore::EventStoreError`](../reference/errors.md#eventstoreerror).
 `execute` does not retry any of its causes. Through `execute` you can meet:
 
 - `StoreFailure { operation, .. }`: the store could not complete a read, an
@@ -140,11 +140,11 @@ another connection advanced a stream is a `VersionConflict`. Retry a store
 failure yourself only when the cause indicates a temporary problem and the
 command is safe to repeat. A missing table or grant needs repair.
 
-`EventStoreError` is not re-exported by the `eventcore` crate ([#64]). With
-`eventcore` alone you can match `CommandError::EventStoreError(_)` and
-inspect the source chain. To match on the
-[inner variants and operations](../reference/errors.md#eventstoreerror),
-add `eventcore-types` as a dependency. Return a generic failure to the user.
+Import `CommandError`, `EventStoreError` and `Operation` from `eventcore`
+to match the inner variant and the step that failed. For example,
+`Operation::ReadStream` identifies a stream read, while
+`Operation::CommitTransaction` identifies the commit. Keep those details
+in your logs and return a generic failure to the user.
 
 A `StoreFailure` while committing events can leave the outcome unknown,
 because the store may have committed before the connection was lost. If you
@@ -215,5 +215,3 @@ A terminal decode or `apply` failure does not checkpoint that row. Fix the
 cause before restarting. During a [rebuild](projections.md#rebuilding-a-read-model)
 with `from_beginning()`, failure before the first save leaves the **old**
 checkpoint intact. A default restart could skip the failed row.
-
-[#64]: https://github.com/jwilger/eventcore/issues/64

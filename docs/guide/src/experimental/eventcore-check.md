@@ -65,11 +65,12 @@ The kind fixes the shape of a scenario:
 
 ## Check a model from the command line
 
-The binary is built only with the `experimental-teml` feature. Pin the version,
-because the output format and the checks are experimental:
+The binary is built only with the `experimental-teml` feature. The output
+format and checks are experimental, so install it from the root of an
+EventCore checkout at the [revision you use for tests](overview.md#the-rule):
 
 ```sh
-cargo install eventcore-check --version 3.1.0 --features experimental-teml --locked
+cargo install --path eventcore-check --features experimental-teml --locked
 ```
 
 ```text
@@ -157,13 +158,14 @@ In Rust, `Workflow::check()` returns the findings of the plain CLI,
 
 ## Bind the application in a test
 
-Add the crate as a dev-dependency, with `schemars` for the schema derives it
-needs. `experimental-check` in place of `experimental-teml` leaves out the YAML
-reader and everything in `eventcore_check::teml`.
+Add `eventcore-check` as a dev-dependency from the same source as `eventcore`,
+with `schemars` for the schema derives. `experimental-check` in place of
+`experimental-teml` leaves out the YAML reader and everything in
+`eventcore_check::teml`.
 
 ```toml
 [dev-dependencies]
-eventcore-check = { version = "=3.1.0", features = ["experimental-teml"] }
+eventcore-check = { git = "https://github.com/jwilger/eventcore", branch = "main", features = ["experimental-teml"] }
 schemars = "1.2"
 ```
 
@@ -185,7 +187,9 @@ generates for your types, and rejects shapes it does not recognise:
 - A command's refusals are one enum that implements `std::error::Error` (for
   example with `thiserror`) and derives `Serialize` and `JsonSchema`, returned
   through `CommandError::BusinessRuleViolation`. The checker recognises a
-  refusal by downcasting to this type, never by its message.
+  refusal by downcasting to this type, never by its message. A string passed
+  to `require!` produces an `eventcore::BusinessRuleMessage`, not a variant of
+  your refusal enum.
 - Fields are strings, booleans, integers, lists of those, and `Option`s of
   those. A string with JSON Schema format `uuid`, `date` or `date-time` is the
   TEML type `g`, `date` or `dt`, and every Rust integer type is `int`.

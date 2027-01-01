@@ -7,7 +7,6 @@ use std::convert::Infallible;
 use std::error::Error;
 use std::time::Duration;
 
-use eventcore::postgres::PostgresEventStore;
 use eventcore::postgres::projections::{
     AfterCommit, DeliveryPosition, DeliverySourceId, EventTypeName, Postgres,
     PostgresProjectionConfig, PostgresProjectionReset, PostgresProjectionSource,
@@ -18,9 +17,8 @@ use eventcore::postgres::projections::{
     reset_and_replay_transactional_projection, reset_transactional_projection,
     run_transactional_projection,
 };
-use eventcore::{Event, RetryPolicy, StreamId, execute};
-use eventcore_types::StreamPrefix;
-use sqlx::PgPool;
+use eventcore::postgres::{PgPool, PostgresEventStore};
+use eventcore::{Event, RetryPolicy, StreamId, StreamPrefix, execute};
 use sqlx::postgres::PgPoolOptions;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;

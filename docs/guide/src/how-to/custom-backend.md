@@ -15,20 +15,30 @@ a transaction where this one has a lock.
 ## Dependencies
 
 A backend depends on `eventcore-types`, which holds the traits and the types
-in their signatures, and does not need `eventcore`.
+in their signatures, and does not need `eventcore`. Applications can import
+`EventStore` from `eventcore`; it is the same trait. Use the same revision
+for the backend, the application and the contract suite. These examples
+use the development branch after 3.1.0.
 
 ```toml
 [dependencies]
-eventcore-types = "3.1"
+eventcore-types = { git = "https://github.com/jwilger/eventcore", branch = "main" }
 futures = "0.3"
 serde_json = "1"
 thiserror = "2"
 uuid = "1"
 
 [dev-dependencies]
-eventcore-testing = "3.1"
+eventcore-testing = { git = "https://github.com/jwilger/eventcore", branch = "main" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 ```
+
+If you validate configuration or identifiers in a backend, import the
+constructor errors alongside their types from `eventcore_types`:
+`StreamIdError`, `StreamPrefixError`, `StreamPatternError`,
+`CommandStateSnapshotIdError` and `BackoffMultiplierError`. Applications can
+import the same errors from `eventcore` and propagate them without first
+turning them into strings.
 
 ## The four traits
 
@@ -133,9 +143,9 @@ receives a [`StreamWrites`][stream-writes], which gives you:
 
 - `expected_versions()` maps every stream in the command's
   [consistency boundary](../concepts/streams.md#the-consistency-boundary) to
-  the version the command saw, including streams it read and did not write.
-- `into_entries()` yields the events to write, in the order the command
-  emitted them, each with its `stream_id`, its `event_type` name and its
+  the `StreamVersion` the command saw, including streams it read and did not write.
+- `into_entries()` returns a `Vec<StreamWriteEntry>` in the order the command
+  emitted the events, each with its `stream_id`, its `event_type` name and its
   payload in `event_data`, a `serde_json` raw value whose `get()` returns
   the JSON text.
 

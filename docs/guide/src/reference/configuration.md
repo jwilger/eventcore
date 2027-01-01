@@ -107,10 +107,9 @@ retry range. As before, the runner takes whole milliseconds from the base,
 truncates the scaled result to whole milliseconds and then caps it. A zero
 base stays zero regardless of the multiplier or retry count.
 
-`MaxConsecutiveFailures`, `MaxRetryAttempts` and `BackoffMultiplier` are not
-re-exported by `eventcore`, so setting any of the three needs a direct
-dependency on `eventcore-types`
-([#64](https://github.com/jwilger/eventcore/issues/64)).
+Import `MaxConsecutiveFailures`, `MaxRetryAttempts` and `BackoffMultiplier`
+from `eventcore` for the setters above. `FailureContext::retry_count` uses
+`eventcore::RetryCount`, not `MaxRetryAttempts`.
 
 ### Fixed values in `run_projection`
 
@@ -127,28 +126,29 @@ None of these can be configured.
 
 ### Value types
 
-These types are defined in
-[`eventcore-types`](https://docs.rs/eventcore-types/3.1.0/eventcore_types/).
-`new` accepts every value of the inner type, and `try_new` returns an error
-for an invalid one.
+`eventcore-types` defines these types. The last column shows the
+[development exports](crates.md#exports-of-eventcore) after 3.1.0. `new`
+accepts every value of the inner type, and `try_new` returns an error for an
+invalid one.
 
 | Type | Inner type | Constructor | Valid values | Re-exported by `eventcore` |
 | --- | --- | --- | --- | --- |
-| `BatchSize` | `usize` | `new` | Any | No |
+| `BatchSize` | `usize` | `new` | Any | Yes |
 | `MaxRetries` | `u32` | `new` | Any | No |
-| `MaxRetryAttempts` | `u32` | `new` | Any | No |
-| `MaxConsecutiveFailures` | `NonZeroU32` | `new` | 1 or more | No |
-| `BackoffMultiplier` | `f64` | `try_new` | Finite and at least 1.0 | No |
-| `RetryCount` | `u32` | `new` | Any | No |
-| `StreamVersion` | `usize` | `new` | Any | No |
+| `MaxRetryAttempts` | `u32` | `new` | Any | Yes |
+| `MaxConsecutiveFailures` | `NonZeroU32` | `new` | 1 or more | Yes |
+| `BackoffMultiplier` | `f64` | `try_new` | Finite and at least 1.0 | Yes |
+| `RetryCount` | `u32` | `new` | Any | Yes |
+| `StreamVersion` | `usize` | `new` | Any | Yes |
 | `DelayMilliseconds` | `u64` | `new` | Any | Yes |
 | `AttemptNumber` | `NonZeroU32` | `new` | 1 or more | Yes |
 | `StreamPosition` | `Uuid` | `new` | Any | Yes |
 | `DeliveryPosition` | `NonZeroU64` | `new` | 1 or more | By `eventcore_postgres::projections` |
 | `PersistedEventId` | `Uuid` | `new` | Any | By `eventcore_postgres::projections` |
 
-The error type that `BackoffMultiplier::try_new` returns is exported by no
-crate ([#75](https://github.com/jwilger/eventcore/issues/75)).
+`BackoffMultiplier::try_new` returns `eventcore::BackoffMultiplierError`
+on failure. `BatchSize` configures the PostgreSQL transactional runner,
+not the fixed page size in `run_projection`.
 
 ### Identifier types
 
@@ -158,15 +158,15 @@ equals `"a"` and a whitespace-only string is rejected as empty.
 | Type | Constructor | Valid values | Re-exported by `eventcore` |
 | --- | --- | --- | --- |
 | `StreamId` | `try_new` | Not empty, at most 255 characters, none of `*`, `?`, `[`, `]` | Yes |
-| `StreamPrefix` | `try_new` | Same as `StreamId`. `EventFilter::prefix` matches literally and case-sensitively, including `_` and `%` | No |
-| `StreamPattern` | `try_new` | Not empty, at most 255 characters, a valid glob pattern | No |
+| `StreamPrefix` | `try_new` | Same as `StreamId`. `EventFilter::prefix` matches literally and case-sensitively, including `_` and `%` | Yes |
+| `StreamPattern` | `try_new` | Not empty, at most 255 characters, a valid glob pattern | Yes |
 | `CommandStateSnapshotId` | `try_new` | Not empty, at most 255 characters | Yes |
 | `ProjectorName`, `DeliverySourceId`, `ProjectionSelectionId`, `EventTypeName` | `try_new` | Not empty. No length limit | By `eventcore_postgres::projections` |
 
-The first four constructors return `nutype` error types that no crate exports,
-so you can handle the error but not name its type
-([#75](https://github.com/jwilger/eventcore/issues/75)). Those in the last row
-return `DeliveryIdentityError`.
+Import the first four [constructor errors](errors.md#constructor-errors-of-value-types)
+from `eventcore` or `eventcore_types`: `StreamIdError`, `StreamPrefixError`,
+`StreamPatternError` and `CommandStateSnapshotIdError`, respectively. The
+constructors in the last row return `DeliveryIdentityError`.
 
 ## PostgreSQL
 
@@ -192,8 +192,11 @@ No PostgreSQL constructor runs migrations. Put the target schema first in
 | `PostgresProjectionSource` | Defaults; also takes a `DeliverySourceId` | Yes; also takes a `DeliverySourceId` | Ignores `PostgresConfig` | `migrate` after the event-store migrations |
 | `PostgresProjectionStore` | Defaults | Not available | Ignores `PostgresConfig` | `migrate` |
 
-`from_pool` takes an `sqlx` pool, a type `eventcore-postgres` does not
-re-export ([#85](https://github.com/jwilger/eventcore/issues/85)).
+Each `from_pool` takes a `PgPool`, the SQLx alias for `Pool<Postgres>`.
+Import these types from `eventcore::postgres` or `eventcore_postgres`.
+[Running your own queries](crates.md#postgresql-imports) still requires a
+direct dependency on SQLx 0.8.
+
 See [upgrading from 3.1.0](../how-to/postgres.md#upgrade-a-310-database) for the
 ledger change and the removal of automatic checkpoint migrations. On current
 schemas, startup checks need `USAGE` on the schema and `SELECT` on the
@@ -235,6 +238,8 @@ poll and retry waits, not in-flight SQL or after-commit actions.
 [The cancelled outcome](../how-to/postgres-transactional-projections.md#run-continuously)
 counts only committed applications and skips.
 
+Import `BatchSize`, `StreamPrefix` and `StreamPattern` from `eventcore` and
+the selection types from `eventcore::postgres::projections`.
 `ProjectionSelection::try_new(id, stream_filter, event_types)` takes a
 `ProjectionSelectionId`, a `ProjectionStreamFilter` (`All`, `Prefix(StreamPrefix)`
 or `Pattern(StreamPattern)`) and at least one `EventTypeName`, with no

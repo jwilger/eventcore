@@ -1,8 +1,9 @@
 // ANCHOR: support
 //! Helpers shared by the library's tests.
 
-use eventcore::{CommandError, CommandLogic, RetryPolicy, StreamId, collect_events, execute};
-use eventcore_types::EventStore;
+use eventcore::{
+    CommandError, CommandLogic, EventStore, RetryPolicy, StreamId, collect_events, execute,
+};
 
 use crate::events::LibraryEvent;
 

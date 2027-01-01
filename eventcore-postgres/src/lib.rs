@@ -104,10 +104,10 @@
 //! [`PostgresProjectionStore`] also have `with_config(url, config)`.
 //! [`PostgresProjectionSource`] takes its
 //! [`DeliverySourceId`](projections::DeliverySourceId) as a further argument to
-//! all three. `sqlx`
-//! types appear in these signatures and are not re-exported
-//! ([#85](https://github.com/jwilger/eventcore/issues/85)), so add `sqlx` 0.8 to your own dependencies to build a
-//! pool.
+//! all three. This API exposes SQLx 0.8 types. Import [`Pool`], [`PgPool`],
+//! [`Postgres`], [`Transaction`], [`Error`](enum@Error) and [`MigrateError`]
+//! from this crate or `eventcore::postgres`. Add `sqlx` 0.8 directly for
+//! query functions or advanced pool options.
 //!
 //! # Schema and migrations
 //!
@@ -237,11 +237,13 @@ use nutype::nutype;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sqlx::types::Json;
+pub use sqlx_core::migrate::MigrateError;
 use sqlx_facade::{
-    Connection, Executor, PgConnection, Pool, Postgres, QueryBuilder, Row, Transaction,
+    Connection, Executor, PgConnection, QueryBuilder, Row,
     postgres::{PgPoolOptions, PgRow},
     query, query_scalar,
 };
+pub use sqlx_facade::{Error, PgPool, Pool, Postgres, Transaction};
 use thiserror::Error;
 use tracing::{error, info, instrument, warn};
 use uuid::Uuid;
@@ -271,7 +273,7 @@ pub enum PostgresEventStoreError {
     /// failed; the source error carries SQLx's detail. Fail startup or try
     /// again after a delay.
     #[error("failed to create postgres connection pool")]
-    ConnectionFailed(#[source] sqlx::Error),
+    ConnectionFailed(#[source] Error),
 }
 
 /// Upper limit on the connections a pool opens, at least 1.
@@ -435,8 +437,8 @@ impl PostgresEventStore {
     ///
     /// Use this for pool options [`PostgresConfig`] does not cover, or to share
     /// one pool between EventCore and your own queries. The pool is used as it
-    /// is and no connection is made here. `sqlx` is not re-exported
-    /// ([#85](https://github.com/jwilger/eventcore/issues/85)); depend on the same 0.8 line yourself.
+    /// is and no connection is made here. Use [`PgPool`] for default settings
+    /// or add SQLx 0.8 for `PgPoolOptions`.
     ///
     /// # Examples
     ///
@@ -469,7 +471,7 @@ impl PostgresEventStore {
     ///
     /// Returns the `sqlx::Error` if no connection can be acquired or the query
     /// fails.
-    pub async fn try_ping(&self) -> Result<(), sqlx::Error> {
+    pub async fn try_ping(&self) -> Result<(), Error> {
         let _ = query("SELECT 1").execute(&self.pool).await?;
         Ok(())
     }
@@ -501,7 +503,7 @@ impl PostgresEventStore {
     /// checksum, or an unsuccessful legacy migration. If other event-store
     /// tables survive without `eventcore_events`, restore the complete store
     /// instead of initializing an empty log alongside old checkpoints.
-    pub async fn try_migrate(&self) -> Result<(), sqlx::migrate::MigrateError> {
+    pub async fn try_migrate(&self) -> Result<(), MigrateError> {
         migration::migrate(&self.pool).await
     }
 
@@ -872,7 +874,7 @@ impl EventStore for PostgresEventStore {
 fn decode_snapshot(
     row: &PgRow,
     snapshot_id: &CommandStateSnapshotId,
-) -> Result<Option<CommandStateSnapshot>, sqlx::Error> {
+) -> Result<Option<CommandStateSnapshot>, Error> {
     // Check every SQL column before interpreting the JSON. A schema or driver
     // error must not turn into permission to overwrite a valid snapshot.
     let Json(state): Json<&RawValue> = row.try_get("state")?;
@@ -896,7 +898,7 @@ async fn save_checkpoint<'c>(
     executor: impl Executor<'c, Database = Postgres>,
     name: &str,
     position: StreamPosition,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), Error> {
     let _ = query(
         "INSERT INTO eventcore_subscription_versions (subscription_name, last_position, updated_at)
          VALUES ($1, $2, NOW())
@@ -1236,7 +1238,7 @@ fn is_version_rejection(
     }
 }
 
-fn map_sqlx_error(error: sqlx::Error, operation: Operation) -> EventStoreError {
+fn map_sqlx_error(error: Error, operation: Operation) -> EventStoreError {
     error!(
         error = %error,
         operation = %operation,
@@ -1255,13 +1257,13 @@ pub enum PostgresCheckpointError {
     ///
     /// Check the connection string and that the server is reachable.
     #[error("failed to create postgres connection pool")]
-    ConnectionFailed(#[source] sqlx::Error),
+    ConnectionFailed(#[source] Error),
 
     /// A checkpoint query failed. A missing
     /// `eventcore_subscription_versions` table means the migrations have not
     /// run.
     #[error("database operation failed: {0}")]
-    DatabaseError(#[source] sqlx::Error),
+    DatabaseError(#[source] Error),
 }
 
 /// Checkpoint storage in PostgreSQL, separate from the event store.
@@ -1320,7 +1322,7 @@ impl PostgresCheckpointStore {
     /// # Errors
     ///
     /// Returns the same migration errors as [`PostgresEventStore::try_migrate`].
-    pub async fn try_migrate(&self) -> Result<(), sqlx::migrate::MigrateError> {
+    pub async fn try_migrate(&self) -> Result<(), MigrateError> {
         migration::migrate(&self.pool).await
     }
 
@@ -1405,7 +1407,7 @@ pub enum CoordinationError {
     /// or locking, unlocking or closing the session failed. Read the source error; an exhausted pool
     /// means it is too small for the projectors the process runs.
     #[error("database operation failed: {0}")]
-    DatabaseError(#[source] sqlx::Error),
+    DatabaseError(#[source] Error),
 }
 
 /// Proof of leadership for one projector name, returned by the PostgreSQL
@@ -1461,7 +1463,7 @@ impl CoordinationGuard {
             .await
             .map_err(CoordinationError::DatabaseError)?;
         if !unlocked {
-            return Err(CoordinationError::DatabaseError(sqlx::Error::Protocol(
+            return Err(CoordinationError::DatabaseError(Error::Protocol(
                 "session no longer held the projector lock".into(),
             )));
         }
@@ -1650,8 +1652,9 @@ impl ProjectorCoordinator for PostgresProjectorCoordinator {
         _name: &str,
         _position: StreamPosition,
     ) -> Option<Result<(), Self::Error>> {
-        Some(Err(CoordinationError::DatabaseError(sqlx::Error::Protocol(
-            "standalone projector lock cannot authorize checkpoint writes; use PostgresEventStore".into(),
+        Some(Err(CoordinationError::DatabaseError(Error::Protocol(
+            "standalone projector lock cannot authorize checkpoint writes; use PostgresEventStore"
+                .into(),
         ))))
     }
 
@@ -1715,11 +1718,9 @@ impl ProjectorCoordinator for PostgresEventStore {
                 .as_ref()
                 .is_none_or(|owner| !Arc::ptr_eq(owner, &self.checkpoint_owner))
         {
-            return Some(Err(CoordinationError::DatabaseError(
-                sqlx::Error::Protocol(
-                    "checkpoint store or name does not match projector lock".into(),
-                ),
-            )));
+            return Some(Err(CoordinationError::DatabaseError(Error::Protocol(
+                "checkpoint store or name does not match projector lock".into(),
+            ))));
         }
         Some(
             save_checkpoint(guard.session(), name, position)

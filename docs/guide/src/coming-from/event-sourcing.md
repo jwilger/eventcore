@@ -277,10 +277,12 @@ has all three.
 **Timers, a scheduler, saga state.** None. Work that depends on time is your
 scheduler issuing a command that carries the date.
 
-**Reading a stream from the facade.** `eventcore` exports no read API besides
-`execute` and `run_projection`. To read one stream directly, call
-`EventStore::read_stream` from `eventcore-types` ([#64]). The only query
-across streams is a projection.
+**A general query language.** To inspect one stream, import
+`eventcore::EventStore` and call `read_stream`. Consume the returned
+`EventStream` lazily or gather it with `eventcore::collect_events`. For
+queries across streams, build a [read model](../concepts/projections.md).
+The lower-level [global reader](../how-to/custom-backend.md#implement-eventreader)
+is a separate trait, `eventcore_types::EventReader`.
 
 ## How this relates to Dynamic Consistency Boundaries
 
@@ -346,8 +348,10 @@ gives the test for choosing between one command and an automation.
 
 **Import existing events by appending them.** There is no import tool. Write
 the history through a command that records what it is given, or through
-`EventStore::append_events` in `eventcore-types`. The store assigns new
-versions, event IDs and positions and has nowhere to put metadata, so original
+`eventcore::EventStore::append_events`. For the latter, build
+[`StreamWrites`](../how-to/custom-backend.md#append_events) with the expected
+`StreamVersion` of each stream. Both types come from `eventcore`. The store
+assigns new versions, event IDs and positions and has nowhere to put metadata, so original
 timestamps, IDs and correlation data survive only as payload fields. Import
 from one writer, one event after another: the order you append in is then the
 order projections deliver.
@@ -381,6 +385,5 @@ links the issue wherever it describes the behavior.
 [`StreamResolver`]: https://docs.rs/eventcore/latest/eventcore/trait.StreamResolver.html
 [`Event::event_type_name`]: https://docs.rs/eventcore/latest/eventcore/trait.Event.html#tymethod.event_type_name
 [`TestScenario`]: https://docs.rs/eventcore-testing/latest/eventcore_testing/struct.TestScenario.html
-[#64]: https://github.com/jwilger/eventcore/issues/64
 [#67]: https://github.com/jwilger/eventcore/issues/67
 [#109]: https://github.com/jwilger/eventcore/issues/109

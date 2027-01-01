@@ -31,11 +31,11 @@ the rest of `eventcore`, such as a binary whose one job is to run the
 migrations. The items are the same under either path. The crate defines no
 Cargo features.
 
-The backend uses [SQLx](https://docs.rs/sqlx) 0.8 on Tokio with rustls. SQLx
-types appear in its API and are not re-exported
-([#85](https://github.com/jwilger/eventcore/issues/85)), so add `sqlx` 0.8 to
-your own dependencies if you build the connection pool yourself or name a
-SQLx error type.
+The backend uses [SQLx](https://docs.rs/sqlx) 0.8 on Tokio with rustls.
+On `main` since 3.1.0, both paths re-export `Pool`, `PgPool`, `Postgres`,
+`Transaction`, `Error` and `MigrateError`. You can name a pool or match a
+startup error without depending on SQLx directly. Add `sqlx` 0.8 for query
+functions, `PgPoolOptions`, or to name these types on 3.1.0.
 
 ## Usage
 

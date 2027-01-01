@@ -47,12 +47,11 @@ IDs in one place. `EventFilter::prefix` compares literally and respects case
 on all shipped backends: `copy_` matches `copy_7`, not `Copy_7` or `copy-7`.
 A `%` in the prefix also stands for itself.
 
-The error `try_new` returns is a type that neither `eventcore` nor
-`eventcore-types` exports, a known defect ([#75]). You can display it, box it,
-or discard it with `.ok()`, but you cannot name it in a function signature or
-match on its variants to tell an empty ID from one with a reserved character.
-Until that is fixed, convert the error to your own type where you parse input,
-using its message.
+A parser can return `Result<StreamId, StreamIdError>` with both types imported
+from `eventcore`. Match `StreamIdError::NotEmptyViolated` for a blank ID,
+`LenCharMaxViolated` for a long one and `PredicateViolated` for a reserved
+character. The [constructor errors](../reference/errors.md#constructor-errors-of-value-types)
+also cover prefixes and patterns.
 
 ## Versions and positions
 
@@ -66,9 +65,9 @@ not exist yet. The store assigns versions at append time with no gaps, and
 they are what optimistic concurrency compares. A file store recomputes
 versions from the transaction history on open or refresh. A git merge can insert an
 event earlier in the stream, changing the versions of later events.
-Application code rarely handles a version directly: the type,
-[`StreamVersion`](https://docs.rs/eventcore-types/latest/eventcore_types/struct.StreamVersion.html),
-lives in `eventcore-types` and is not re-exported by `eventcore`.
+`execute` tracks versions for you. For a [direct append](../how-to/custom-backend.md#append_events),
+import `EventStore`, `StreamVersion` and `StreamWrites` from `eventcore` and
+register each stream with the version you expect.
 
 A [`StreamPosition`](https://docs.rs/eventcore/latest/eventcore/struct.StreamPosition.html),
 called a position in this book, is an event's place in the sequence a store
@@ -137,10 +136,11 @@ shelves several copies of one title in one command:
 {{#include ../../../../eventcore-examples/tests/guide_concepts/streams.rs:manual_streams}}
 ```
 
-The constructor returns an `Option` because the error type of
-`try_from_streams`, `StreamDeclarationsError`, is not re-exported by
-`eventcore` ([#64]). Add `eventcore-types` as a dependency if you want to
-return it.
+To tell an empty list from a duplicate, return
+`Result<Self, StreamDeclarationsError>` from the constructor and propagate
+`try_from_streams` failures with `?`. Import
+[`StreamDeclarationsError`](../reference/errors.md#streamdeclarationserror)
+from `eventcore`.
 
 The order of the declaration is the order in which EventCore reads the
 streams, and therefore the order in which your `apply` sees their events, as
@@ -266,9 +266,7 @@ the whole write fails before anything reaches the store:
 {{#include ../../../../eventcore-examples/tests/guide_concepts/streams.rs:undeclared_stream}}
 ```
 
-This is a programming error, returned as `CommandError::EventStoreError` and
-not retried. It usually means a `#[stream]` attribute is missing, or an
-event's `stream_id` returns a different field than the one you intended.
-
-[#64]: https://github.com/jwilger/eventcore/issues/64
-[#75]: https://github.com/jwilger/eventcore/issues/75
+This is a programming error, returned as `CommandError::EventStoreError`
+wrapping `EventStoreError::UndeclaredStream` and not retried. It usually
+means a `#[stream]` attribute is missing, or an event's `stream_id` returns
+a different field than the one you intended.

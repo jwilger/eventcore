@@ -127,10 +127,7 @@ Internal types (`PollConfig`, `EventRetryConfig`, `PollMode`) are not exposed;
 
 ```rust
 use std::time::Duration;
-use eventcore::{ProjectionConfig, run_projection};
-// MaxRetryAttempts is not re-exported from the eventcore facade; import it
-// from eventcore-types (add eventcore-types as a dependency).
-use eventcore_types::MaxRetryAttempts;
+use eventcore::{MaxRetryAttempts, ProjectionConfig, run_projection};
 
 // Batch mode with defaults
 run_projection(my_projector, &backend, ProjectionConfig::default()).await?;

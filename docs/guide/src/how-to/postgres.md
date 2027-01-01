@@ -12,17 +12,20 @@ commands.
 
 The backend lives in the `eventcore-postgres` crate. The `postgres` feature of
 `eventcore` re-exports it as `eventcore::postgres`, which keeps the two
-versions in step.
+versions in step. This guide uses the development branch after 3.1.0. Use
+the same Git revision for all EventCore crates and commit `Cargo.lock`.
 
 ```toml
 [dependencies]
-eventcore = { version = "3.1", features = ["postgres"] }
+eventcore = { git = "https://github.com/jwilger/eventcore", branch = "main", features = ["postgres"] }
 ```
 
-The backend talks to the server through [SQLx](https://docs.rs/sqlx) 0.8 on
-Tokio with rustls. SQLx types appear in its API and are not re-exported
-([#85]), so add `sqlx` as a dependency of your own if you build the
-connection pool yourself or name SQLx's error types.
+The backend uses [SQLx](https://docs.rs/sqlx/0.8) 0.8 on Tokio with rustls.
+Import `Pool`, `PgPool`, `Postgres`, `Transaction`, `Error` and `MigrateError`
+from `eventcore::postgres` (or `eventcore_postgres` if you depend on the
+backend directly). You can name the types in the backend's public API without
+adding `sqlx`. For queries or `PgPoolOptions`, add [SQLx 0.8](postgres-transactional-projections.md#dependencies)
+so your code uses the same pool and transaction types.
 
 ## Connect and migrate
 
@@ -49,19 +52,17 @@ but does not show that the migrations have run or that the role may write.
 
 `migrate()` and `ping()` call the `try_` variants and panic on an error.
 
-`try_migrate` returns `sqlx::migrate::MigrateError`, which propagates with
-`?` into a boxed error as it is. Naming the type requires `sqlx` with its
-`migrate` feature, and that does not resolve in a build that also enables
-EventCore's `sqlite` feature, because both then link a native SQLite
-library. Such a build cannot match on the error's variants ([#85]).
+`try_ping` returns `eventcore::postgres::Error` on failure, and `try_migrate`
+returns `eventcore::postgres::MigrateError`. Match migration errors directly,
+even when the application also enables `sqlite`. You do not need SQLx's
+`migrate` feature just to name the error.
 
 ## What the migrations create
 
-The development version after 3.1.0 embeds nine event-store migrations.
-The `3.1` requirement above also admits 3.1.0, which has only the first
-seven. Put the target schema first in `search_path` on **every** connection,
-both for the migration role and for the application. The following objects
-belong in that schema:
+The development version embeds nine event-store migrations. Version 3.1.0
+has only the first seven. Put the target schema first in `search_path` on
+**every** connection, both for the migration role and for the application.
+The following objects belong in that schema:
 
 | Object | Purpose |
 | --- | --- |
@@ -174,9 +175,10 @@ long an operation waits for a free connection before it fails, and
 {{#include ../../../../eventcore-examples/tests/guide_backends/postgres.rs:with_config}}
 ```
 
-For anything else SQLx can configure, build the pool yourself and pass it to
-`from_pool`. This is also how you share one pool between EventCore and your
-own queries.
+To share a pool with your own queries, pass a `PgPool` (an alias for
+`Pool<Postgres>`) to `from_pool`. The example uses
+`sqlx::postgres::PgPoolOptions` from the direct SQLx dependency. This also
+lets you configure settings beyond those in `PostgresConfig`:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_backends/postgres.rs:from_pool}}
@@ -358,9 +360,9 @@ your own.
 ## Failure modes
 
 When the store wraps a SQLx failure in `EventStoreError::StoreFailure`,
-it keeps the `sqlx::Error` as the source. To diagnose an insert failure,
+it keeps the `eventcore::postgres::Error` as the source. To diagnose an insert failure,
 follow the [source chain](observability.md#diagnose-a-store-failure),
-downcast the cause with `downcast_ref::<sqlx::Error>()` and check
+downcast the cause with `downcast_ref::<eventcore::postgres::Error>()` and check
 `as_database_error()` for a SQLSTATE and constraint name. The store also
 logs the error through `tracing` at ERROR as `[postgres.database_error]`.
 Keep both diagnostics private.
@@ -393,4 +395,3 @@ and metrics, as [Observe execution](observability.md) shows.
 [config]: https://docs.rs/eventcore-postgres/latest/eventcore_postgres/struct.PostgresConfig.html
 [run-projection]: https://docs.rs/eventcore/latest/eventcore/fn.run_projection.html
 [#67]: https://github.com/jwilger/eventcore/issues/67
-[#85]: https://github.com/jwilger/eventcore/issues/85

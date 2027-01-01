@@ -3,11 +3,10 @@
 
 // ANCHOR: imports
 use eventcore::{
-    Command, CommandError, CommandLogic, Event, NewEvents, RetryPolicy, StreamId, collect_events,
-    execute,
+    Command, CommandError, CommandLogic, Event, EventStore, NewEvents, RetryPolicy, StreamId,
+    collect_events, execute,
 };
 use eventcore_memory::InMemoryEventStore;
-use eventcore_types::EventStore;
 use serde::{Deserialize, Serialize};
 // ANCHOR_END: imports
 

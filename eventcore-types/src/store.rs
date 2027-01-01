@@ -609,10 +609,8 @@ pub trait EventStore: Sync {
 /// string is available through `Display`, `AsRef<str>`, `Deref<Target = str>`
 /// and `into_inner`.
 ///
-/// The error type that `try_new` returns is not exported from this crate or
-/// from `eventcore` ([#75](https://github.com/jwilger/eventcore/issues/75)),
-/// so it cannot be named in a signature. Convert it with `map_err`, or let
-/// `?` box it as the example does.
+/// `try_new` returns [`StreamIdError`]. Match on its variants to distinguish
+/// an empty ID, an overly long ID and one containing glob metacharacters.
 ///
 /// [`EventFilter`]: crate::EventFilter
 ///
@@ -878,9 +876,8 @@ impl std::fmt::Display for Operation {
 /// when its retries run out. It returns every other variant at once, without
 /// a retry.
 ///
-/// The `eventcore` facade does not re-export this type
-/// ([#64](https://github.com/jwilger/eventcore/issues/64)), so matching on
-/// its variants requires a direct dependency on `eventcore-types`.
+/// Applications can match on `eventcore::EventStoreError` without taking a
+/// direct dependency on `eventcore-types`.
 ///
 /// Equality compares the variant and its structured fields, ignoring the
 /// backend-specific source of a `StoreFailure`.

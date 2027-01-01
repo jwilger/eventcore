@@ -656,10 +656,8 @@ pub trait CommandLogic: CommandStreams + Send + Sync {
 /// nothing. `Vec::from` converts it back, which is how a test inspects what a
 /// command produced.
 ///
-/// `NewEvents` does not implement `Debug`, so the `Result` that `handle`
-/// returns cannot be formatted with `{:?}` or passed to `Result::unwrap_err`
-/// ([#76](https://github.com/jwilger/eventcore/issues/76)). Match on the
-/// result instead, as the example does.
+/// When the event type implements `Debug`, tests can use `unwrap_err()` or
+/// `expect_err()` on a rejected decision. Other events need not implement it.
 ///
 /// # Examples
 ///
@@ -693,6 +691,7 @@ pub trait CommandLogic: CommandStreams + Send + Sync {
 /// # Ok(())
 /// # }
 /// ```
+#[derive(Debug)]
 pub struct NewEvents<E: Event> {
     events: Vec<E>,
 }

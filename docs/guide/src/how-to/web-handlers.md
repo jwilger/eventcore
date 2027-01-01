@@ -57,10 +57,10 @@ spawned onto the tasks of a multi-threaded runtime:
 
 Convert raw strings into domain types before `execute` is involved, and
 answer 400 when the conversion fails. Stream IDs come first:
-`StreamId::try_new` enforces [the rules](../concepts/streams.md) for one. Its
-error type is not exported by any EventCore crate
-([#75](https://github.com/jwilger/eventcore/issues/75)), so the example
-formats it into a message where it occurs.
+`StreamId::try_new` enforces [the rules](../concepts/streams.md#stream-ids)
+for one. After 3.1.0, you can return `eventcore::StreamIdError` from a
+parser or include it in your own error enum. That lets the handler distinguish
+an empty ID from one containing a glob character without parsing a message.
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_howto/web_handlers.rs:parse}}
@@ -101,9 +101,10 @@ rule was raised with a typed error:
 {{#include ../../../../eventcore-examples/tests/guide_howto/library.rs:library_error}}
 ```
 
-A rule raised with a string, as in `require!(condition, "message")`, carries
-only its message and gives you nothing to downcast to. Use typed errors for
-every refusal a client must tell apart.
+For a rule raised with a string, as in `require!(condition, "message")`,
+downcast the boxed source to `eventcore::BusinessRuleMessage` and call
+`as_str()` to borrow the message. Every string refusal has that same type.
+Use a domain error enum for refusals a client must tell apart.
 
 `LendCopy` reads both the member and the copy. Before returning a refusal,
 `execute` checks both versions with an empty append. If either changed,
@@ -116,12 +117,10 @@ client did nothing wrong and the identical request may succeed a moment
 later. Some APIs answer 409; if you do, keep it distinct from the 409 of a
 refusal, which tells the client a rule prevented the loan.
 
-`EventStoreError` (imported from `eventcore-types`, which `eventcore` does
-not re-export; [#64](https://github.com/jwilger/eventcore/issues/64)) needs
-one distinction. The example maps `StoreFailure { .. }` to 503: the store
-could not be reached or failed mid-operation, for example because SQLite
-timed out waiting for the write lock.
-Record the operation and any
+Import `EventStoreError` from `eventcore` to match the error inside
+`CommandError::EventStoreError`. The example maps `StoreFailure { .. }` to
+503: the store could not be reached or failed mid-operation, for example
+because SQLite timed out waiting for the write lock. Record the operation and any
 [source error](observability.md#diagnose-a-store-failure) privately,
 before turning the error into a response. Never put database
 messages or the error's `Debug` output in the response. A 503 does not mean
@@ -205,10 +204,9 @@ accepted and not yet visible.
 
 When the answer is the state of one stream, the handler can read that stream
 from the store and fold it, and the result is as current as the read. The
-read goes through
-[`EventStore::read_stream`](https://docs.rs/eventcore-types/latest/eventcore_types/trait.EventStore.html#tymethod.read_stream)
-from `eventcore-types` and replays the whole stream on every request, so keep
-it for short streams.
+read goes through [`EventStore::read_stream`](../tutorial/01-first-command.md#execute-it-and-read-the-stream-back).
+Bring `eventcore::EventStore` into scope. This replays the whole stream on
+every request, so keep it for short streams.
 
 Or leave it to the client: return 201, document that reads are eventually
 consistent, and have the client update its own display from the response.

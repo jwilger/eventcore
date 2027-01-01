@@ -130,11 +130,10 @@ with `ProjectionError::Failed`. A successful read resets the count. The same
 settings govern [checkpoint saves](#checkpoints-and-the-delivery-guarantee),
 with a separate count for each save.
 
-The setters for `max_consecutive_poll_failures`, `event_retry_max_attempts`
-and `event_retry_backoff_multiplier` take the types `MaxConsecutiveFailures`,
-`MaxRetryAttempts` and `BackoffMultiplier`, which `eventcore` does not
-re-export ([#64]), so changing those three settings requires a direct
-dependency on `eventcore-types`.
+Import the [configuration values](../reference/configuration.md#value-types)
+from `eventcore`: `MaxConsecutiveFailures` for `max_consecutive_poll_failures`,
+`MaxRetryAttempts` for `event_retry_max_attempts` and `BackoffMultiplier` for
+`event_retry_backoff_multiplier`.
 
 ## Which events a projector receives
 
@@ -241,8 +240,10 @@ shows one way to live with it.
 
 When `apply` returns an error, the runner calls `on_error` with a
 [`FailureContext`](https://docs.rs/eventcore/latest/eventcore/struct.FailureContext.html)
-holding a reference to the error, the event's position, and a retry count that
-is 0 on the first failure of this event. The projector answers with a
+holding a reference to the error, the event's position and a retry count.
+`ctx.retry_count` is `eventcore::RetryCount`, so you can compare it directly
+with `RetryCount::new(3)`. It starts at zero on the first failure of each
+event. The projector answers with a
 [`FailureStrategy`](https://docs.rs/eventcore/latest/eventcore/enum.FailureStrategy.html).
 
 `Fatal`, the default, ends the run with `ProjectionError::Failed` without
@@ -455,5 +456,4 @@ is a standby. No backend-neutral way exists to update a read model in the same
 transaction as the command that recorded the event: every projection runs
 after the append, on its own schedule.
 
-[#64]: https://github.com/jwilger/eventcore/issues/64
 [#67]: https://github.com/jwilger/eventcore/issues/67

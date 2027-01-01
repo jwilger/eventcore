@@ -15,10 +15,9 @@
 //!   ([`EventStore`], [`EventReader`], [`CheckpointStore`],
 //!   [`ProjectorCoordinator`]) are documented here as its specification, and a
 //!   backend needs nothing from `eventcore`.
-//! - You need an item the facade does not re-export
-//!   ([#64](https://github.com/jwilger/eventcore/issues/64)), such as
-//!   [`EventStoreError`] to match on the cause of a store failure, or
-//!   [`MaxRetryAttempts`] to configure a projection.
+//! - You need a projection backend trait such as [`EventReader`] in a
+//!   generic bound. For direct stream reads, error handling and projector
+//!   configuration, `eventcore` re-exports the application vocabulary.
 //!
 //! The crate has no Cargo features.
 //!
@@ -149,18 +148,22 @@ pub use command::{
 };
 pub use errors::{BusinessRuleMessage, CommandError};
 pub use projection::{
-    AttemptNumber, BackoffMultiplier, BatchSize, CheckpointStore, DecodeFailureStrategy,
-    DelayMilliseconds, EventDecodeError, EventFilter, EventPage, EventRead, EventReader,
-    FailureContext, FailureStrategy, MaxConsecutiveFailures, MaxRetries, MaxRetryAttempts,
-    Projector, ProjectorCoordinator, RetryCount, StreamPosition,
+    AttemptNumber, BackoffMultiplier, BackoffMultiplierError, BatchSize, CheckpointStore,
+    DecodeFailureStrategy, DelayMilliseconds, EventDecodeError, EventFilter, EventPage, EventRead,
+    EventReader, FailureContext, FailureStrategy, MaxConsecutiveFailures, MaxRetries,
+    MaxRetryAttempts, Projector, ProjectorCoordinator, RetryCount, StreamPosition,
 };
 pub use projection_delivery::{
     DeliveryIdentityError, DeliveryPosition, DeliverySourceId, DeliveryUpperBound, EventTypeName,
     PersistedEventEnvelope, PersistedEventId, ProjectionSelection, ProjectionSelectionError,
     ProjectionSelectionId, ProjectionSource, ProjectionStreamFilter, ProjectorName,
 };
-pub use snapshot::{CommandStateReplayCheckpoint, CommandStateSnapshot, CommandStateSnapshotId};
+pub use snapshot::{
+    CommandStateReplayCheckpoint, CommandStateSnapshot, CommandStateSnapshotId,
+    CommandStateSnapshotIdError,
+};
 pub use store::{
-    EventStore, EventStoreError, EventStream, EventStreamSlice, Operation, StreamId, StreamPattern,
-    StreamPrefix, StreamVersion, StreamWriteEntry, StreamWrites, collect_events,
+    EventStore, EventStoreError, EventStream, EventStreamSlice, Operation, StreamId, StreamIdError,
+    StreamPattern, StreamPatternError, StreamPrefix, StreamPrefixError, StreamVersion,
+    StreamWriteEntry, StreamWrites, collect_events,
 };

@@ -22,9 +22,12 @@ fixes what that means:
 3. **It ships in ordinary releases.** Experimental APIs are published in the
    same `X.Y.Z` versions as everything else, with no prerelease channel.
 
-Declaring one of these APIs stable requires a new ADR. Until then, pin the
-exact EventCore version (`=3.1.0`) in any project that enables an experimental
-flag, and read the changelog before you upgrade.
+Declaring one of these APIs stable requires a new ADR. Until then, pin an
+exact release or Git revision and review changes before upgrading. The
+examples use the development branch after 3.1.0. Use the same Git source for
+every EventCore dependency and commit `Cargo.lock` to pin the revision.
+Mixing Git and crates.io copies can give you two incompatible `CommandLogic`
+traits even when the version numbers match.
 
 ## The experimental features
 

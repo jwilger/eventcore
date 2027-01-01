@@ -38,6 +38,14 @@ projected. Until then every pass of the loop issues the command again.
 
 ## The to-do list
 
+This is the first chapter where the library names the three traits a store
+needs to run a projection. Add this line under `[dependencies]` in
+`Cargo.toml`, using the same source as `eventcore`:
+
+```toml
+eventcore-types = { git = "https://github.com/jwilger/eventcore", branch = "main" }
+```
+
 Start `src/automation.rs` with the read model:
 
 ```rust,ignore
@@ -111,11 +119,12 @@ the projection continuously on a separate task and check the list on a timer.
 Each command goes through `execute` with a retry policy like any other, so a
 desk lending the same copy at the same moment is handled by the version check.
 
-The `where` clause is what `run_projection` asks of a store, beyond
-`EventStore`: the ability to read events across streams, to keep checkpoints,
-and to grant leadership. Every store in this book provides all three. The
-traits come from `eventcore-types`, like `EventStore`
-([#64](https://github.com/jwilger/eventcore/issues/64)).
+The `where` clause names the traits the pass needs. `eventcore::EventStore`
+lets it execute commands. For `run_projection`, import `EventReader`,
+`CheckpointStore` and `ProjectorCoordinator` from `eventcore_types` to read
+across streams, keep checkpoints and grant leadership. You only need those
+imports because the pass is generic over the store; calling `run_projection`
+with a concrete store does not require them.
 
 ## Test it
 

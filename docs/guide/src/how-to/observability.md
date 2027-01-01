@@ -122,6 +122,7 @@ written: an empty append checks versions without recording an event.
 
 ## Diagnose a store failure
 
+Import `EventStoreError` and `Operation` from `eventcore`.
 Match `EventStoreError::StoreFailure { operation, .. }` and use the
 [operation's display name](../reference/errors.md#eventstoreerror) as a
 metric label. For example, `read_stream` identifies a single-stream read,
@@ -132,8 +133,9 @@ If `err` is a `CommandError::EventStoreError`, bring `std::error::Error`
 into scope. `err.source()` gives you the store error;
 `err.source().and_then(|store| store.source())` gives you the cause, if
 present. For example, if PostgreSQL denies permission to insert an event,
-you can inspect the `sqlx::Error` even without a tracing subscriber. The
-store error's `Display` says only `append_events operation failed`.
+you can downcast the cause to `eventcore::postgres::Error` without a direct
+SQLx dependency or a tracing subscriber. The store error's `Display` says
+only `append_events operation failed`.
 Keep source chains and `Debug` output in restricted diagnostics:
 they can contain database details, paths or application data. Do not send
 them to clients or use them as metric labels.
@@ -228,7 +230,9 @@ projector's checkpoint, through
 [`CheckpointStore::load`](https://docs.rs/eventcore-types/latest/eventcore_types/trait.CheckpointStore.html),
 and the events after a position, through
 [`EventReader::read_events`](https://docs.rs/eventcore-types/latest/eventcore_types/trait.EventReader.html).
-Both traits are in `eventcore-types`, so add that crate as a dependency.
+Add `eventcore-types` from the same revision as `eventcore` for these two
+traits and for `EventFilter` and `EventPage`. Import `BatchSize` from
+`eventcore`.
 
 On the shipped stores, `read_events` fails the page with
 `EventStoreError::DeserializationFailed` if even one selected event does

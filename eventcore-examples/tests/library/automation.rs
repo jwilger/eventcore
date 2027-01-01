@@ -6,10 +6,10 @@ use std::fmt::Display;
 use std::time::Duration;
 
 use eventcore::{
-    CommandError, ProjectionConfig, ProjectionError, Projector, RetryPolicy, StreamId,
+    CommandError, EventStore, ProjectionConfig, ProjectionError, Projector, RetryPolicy, StreamId,
     StreamPosition, execute, run_projection,
 };
-use eventcore_types::{CheckpointStore, EventReader, EventStore, ProjectorCoordinator};
+use eventcore_types::{CheckpointStore, EventReader, ProjectorCoordinator};
 
 use crate::events::LibraryEvent;
 use crate::projections::{ReadModelPoisoned, Shared};

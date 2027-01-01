@@ -21,13 +21,13 @@ EventCore splits its public API into two layers
 An application never depends on `eventcore-macros` directly: the `macros`
 feature of `eventcore` re-exports the derives.
 
-An application needs `eventcore-types` as a direct dependency when it names
-one of the items listed under
-[Types only in `eventcore-types`](#types-only-in-eventcore-types)
-([#64]). The common cases are the `EventStore` trait in a generic function
-signature, the same trait brought into scope to call `read_stream` or
-`append_events` on a store, and the value types taken by the
-[`ProjectionConfig`](configuration.md#projectionconfig) builder methods.
+Import `eventcore::EventStore` to write a generic store bound or call
+`read_stream` or `append_events` directly. The [facade](#exports-of-eventcore)
+also exports the store errors and the values that configure
+[`ProjectionConfig`](configuration.md#projectionconfig). If you added
+`eventcore-types` for these imports in 3.1.0, you can drop that dependency
+after upgrading unless you also name [backend types](#types-only-in-eventcore-types)
+such as `EventReader`.
 
 ## Workspace crates
 
@@ -79,7 +79,8 @@ guarantee, and docs.rs does not render the API they gate ([#100]).
 
 ## Exports of `eventcore`
 
-The crate root of `eventcore` exports these items and no others.
+These are the application imports at the crate root in development after
+3.1.0. No feature flag is needed unless shown.
 
 | Item | Kind | Defined in | Requires feature |
 | --- | --- | --- | --- |
@@ -98,21 +99,33 @@ The crate root of `eventcore` exports these items and no others.
 | `CommandLogic` | Trait | `eventcore-types` | |
 | `CommandStreams` | Trait | `eventcore-types` | |
 | `CommandError` | Enum | `eventcore-types` | |
+| `BusinessRuleMessage` | Struct | `eventcore-types` | |
 | `StreamDeclarations` | Struct | `eventcore-types` | |
+| `StreamDeclarationsError` | Enum | `eventcore-types` | |
 | `StreamResolver` | Trait | `eventcore-types` | |
 | `Event` | Trait | `eventcore-types` | |
 | `NewEvents` | Struct | `eventcore-types` | |
-| `StreamId` | Struct | `eventcore-types` | |
+| `EventStore` | Trait | `eventcore-types` | |
+| `EventStoreError`, `Operation` | Enums | `eventcore-types` | |
+| `StreamWrites`, `StreamWriteEntry`, `StreamVersion` | Structs | `eventcore-types` | |
+| `StreamId`, `StreamPrefix`, `StreamPattern` | Structs | `eventcore-types` | |
+| `StreamIdError`, `StreamPrefixError`, `StreamPatternError` | Enums | `eventcore-types` | |
 | `StreamPosition` | Struct | `eventcore-types` | |
 | `CommandStateSnapshot` | Struct | `eventcore-types` | |
 | `CommandStateSnapshotId` | Struct | `eventcore-types` | |
+| `CommandStateSnapshotIdError` | Enum | `eventcore-types` | |
 | `CommandStateReplayCheckpoint` | Struct | `eventcore-types` | |
 | `Projector` | Trait | `eventcore-types` | |
 | `FailureContext` | Struct | `eventcore-types` | |
 | `FailureStrategy` | Enum | `eventcore-types` | |
+| `EventDecodeError` | Struct | `eventcore-types` | |
+| `DecodeFailureStrategy` | Enum | `eventcore-types` | |
+| `BatchSize`, `MaxConsecutiveFailures`, `MaxRetryAttempts` | Structs | `eventcore-types` | |
+| `BackoffMultiplier`, `RetryCount` | Structs | `eventcore-types` | |
+| `BackoffMultiplierError` | Enum | `eventcore-types` | |
 | `AttemptNumber` | Struct | `eventcore-types` | |
 | `DelayMilliseconds` | Struct | `eventcore-types` | |
-| `EventStream` | Struct | `eventcore-types` | |
+| `EventStream`, `EventStreamSlice` | Structs | `eventcore-types` | |
 | `collect_events` | Function | `eventcore-types` | |
 | `postgres` | Module | `eventcore-postgres` | `postgres` |
 | `sqlite` | Module | `eventcore-sqlite` | `sqlite` |
@@ -127,23 +140,28 @@ The crate root of `eventcore` exports these items and no others.
 
 | Group | Items |
 | --- | --- |
-| Store traits | `EventStore`, `EventReader`, `CheckpointStore`, `ProjectorCoordinator` |
-| Store errors | `EventStoreError`, `Operation`, `StreamDeclarationsError` |
-| Writes and versions | `StreamWrites`, `StreamWriteEntry`, `StreamVersion`, `EventStreamSlice` |
-| Reading for projections | `EventFilter`, `EventPage`, `BatchSize`, `StreamPattern`, `StreamPrefix` |
-| Projection retry values | `MaxRetries`, `MaxRetryAttempts`, `MaxConsecutiveFailures`, `BackoffMultiplier`, `RetryCount` |
-| Projection delivery | `DeliveryPosition`, `DeliverySourceId`, `DeliveryUpperBound`, `DeliveryIdentityError`, `EventTypeName`, `PersistedEventEnvelope`, `PersistedEventId`, `ProjectionSelection`, `ProjectionSelectionError`, `ProjectionSelectionId`, `ProjectionSource`, `ProjectionStreamFilter`, `ProjectorName` |
-| Business rule text | `BusinessRuleMessage` |
+| Projection backend traits | `EventReader`, `CheckpointStore`, `ProjectorCoordinator` |
+| Reading for projections | `EventFilter`, `EventPage`, `EventRead` |
+| Retry limit | `MaxRetries` |
 
-`eventcore_postgres::projections` re-exports the projection delivery types, so
-code that uses
-[transactional PostgreSQL projections](../how-to/postgres-transactional-projections.md)
-can import them from `eventcore::postgres::projections`.
+## PostgreSQL imports
 
-The error types returned by `StreamId::try_new`, `StreamPrefix::try_new`,
-`StreamPattern::try_new`, `CommandStateSnapshotId::try_new`, and
-`BackoffMultiplier::try_new` are exported by no crate, so code cannot name
-them ([#75]).
+For [transactional PostgreSQL projections](../how-to/postgres-transactional-projections.md),
+import the following `eventcore-types` items from
+`eventcore::postgres::projections` or `eventcore_postgres::projections`:
+
+| Group | Items |
+| --- | --- |
+| Delivery | `DeliveryPosition`, `DeliverySourceId`, `DeliveryUpperBound`, `DeliveryIdentityError`, `EventTypeName`, `PersistedEventEnvelope`, `PersistedEventId` |
+| Selection and source | `ProjectionSelection`, `ProjectionSelectionError`, `ProjectionSelectionId`, `ProjectionSource`, `ProjectionStreamFilter`, `ProjectorName` |
+
+With the `postgres` feature, import `Pool`, `PgPool`, `Error`, `MigrateError`,
+`Postgres` and `Transaction` from `eventcore::postgres`. If you depend on
+`eventcore-postgres` directly, use `eventcore_postgres` instead. These are
+SQLx's own types. You don't need a separate dependency to name them, but to
+run queries such as `sqlx::query` against a pool or transaction, add `sqlx`
+0.8 to match the backend. `Postgres` and `Transaction` remain available under
+`projections` too.
 
 ## Modules of `eventcore-testing`
 
@@ -170,15 +188,17 @@ records the decision, and
 [`docs/RELEASE_PROCESS.md`](https://github.com/jwilger/eventcore/blob/main/docs/RELEASE_PROCESS.md)
 describes the release automation.
 
-Use the same version for every EventCore crate in your `Cargo.toml`:
+Use the same version for every EventCore crate in your `Cargo.toml`. For the
+development API described here, use one checkout rather than the published
+3.1.0 crates. For example, with the repository in `../eventcore`:
 
 ```toml
 [dependencies]
-eventcore = { version = "3.1", features = ["postgres"] }
+eventcore = { path = "../eventcore/eventcore", features = ["postgres"] }
 
 [dev-dependencies]
-eventcore-memory = "3.1"
-eventcore-testing = "3.1"
+eventcore-memory = { path = "../eventcore/eventcore-memory" }
+eventcore-testing = { path = "../eventcore/eventcore-testing" }
 ```
 
 ## Rust version
@@ -192,7 +212,5 @@ required version. The repository's `rust-toolchain.toml` selects the `stable`
 channel without pinning a release, so only the stable compiler current at each
 release is tested.
 
-[#64]: https://github.com/jwilger/eventcore/issues/64
-[#75]: https://github.com/jwilger/eventcore/issues/75
 [#100]: https://github.com/jwilger/eventcore/issues/100
 [#109]: https://github.com/jwilger/eventcore/issues/109

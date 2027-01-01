@@ -268,8 +268,9 @@ once before each retry's delay. See
 [Observe execution](../how-to/observability.md).
 
 **`NewEvents`.** The collection of events `handle` returns, built from a `Vec`
-with `.into()`. `NewEvents::default()` is the empty collection. See
-[How a command executes](../concepts/command-execution.md).
+with `.into()`. `NewEvents::default()` is the empty collection. When the event
+implements `Debug`, so does `NewEvents`, which lets a [test of `handle`](../concepts/command-execution.md#why-apply-and-handle-are-plain-functions)
+use `unwrap_err()` or `expect_err()`.
 
 **Optimistic concurrency.** Concurrency control without locks held during a
 decision: nobody waits, and each writer proves at the moment of writing that

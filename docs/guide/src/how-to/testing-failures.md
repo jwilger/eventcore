@@ -13,16 +13,15 @@ against stores you assemble.
 
 ## Set up
 
-The fault-injecting stores are in `eventcore-testing`. Store errors, the
-store trait and a projector's retry limit are in `eventcore-types`, which the
-`eventcore` crate does not re-export
-([#64](https://github.com/jwilger/eventcore/issues/64)):
+The fault-injecting stores are in `eventcore-testing`. Use the same Git
+revision for all EventCore crates as in the [tutorial](../tutorial/01-first-command.md#set-up-the-project).
+After 3.1.0 you can import `EventStore`, `EventStoreError`, `Operation` and
+the projector's `MaxRetryAttempts` directly from `eventcore`.
 
 ```toml
 [dev-dependencies]
-eventcore-testing = "3.1"
-eventcore-memory = "3.1"
-eventcore-types = "3.1"
+eventcore-testing = { git = "https://github.com/jwilger/eventcore", branch = "main" }
+eventcore-memory = { git = "https://github.com/jwilger/eventcore", branch = "main" }
 ```
 
 Give tests a retry policy with a short fixed delay. The default backs off
@@ -104,7 +103,7 @@ retry loop, not how the command responds to a change in its streams.
 
 To test that decision, let a second command commit between the first one's
 read and its append. No library type does this; build it on
-[`EventStore`](https://docs.rs/eventcore-types/latest/eventcore_types/trait.EventStore.html):
+[`eventcore::EventStore`](custom-backend.md#implement-eventstore):
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:racing_store}}

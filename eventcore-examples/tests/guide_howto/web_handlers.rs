@@ -10,12 +10,11 @@ use std::time::Duration;
 
 use chrono::NaiveDate;
 use eventcore::{
-    BackoffStrategy, CommandError, DelayMilliseconds, ProjectionConfig, RetryPolicy, StreamId,
-    execute, run_projection,
+    BackoffStrategy, CommandError, DelayMilliseconds, EventStore, EventStoreError,
+    ProjectionConfig, RetryPolicy, StreamId, execute, run_projection,
 };
 use eventcore_memory::InMemoryEventStore;
 use eventcore_testing::{ChaosConfig, ChaosEventStoreExt, DeterministicConflictStore};
-use eventcore_types::{EventStore, EventStoreError};
 
 use crate::library::{
     Availability, Catalog, CatalogProjector, LendCopy, LibraryError, LibraryEvent,

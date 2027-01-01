@@ -61,8 +61,8 @@ selected events per page and polls again immediately after every nonempty
 page, even a short one. It returns `Ok(())` on an empty page. This is not a
 snapshot: writes during the run can join the backlog, and sustained writes
 can keep the run going indefinitely. If you used to call `run_projection`
-in a loop to drain one page at a time, remove that loop. Use `EventReader`
-directly if you need to limit a job to one page.
+in a loop to drain one page at a time, remove that loop. Use
+`eventcore_types::EventReader` directly if you need to limit a job to one page.
 
 Continuous mode reads again immediately after a full page of 1,000 events.
 After 1–999 events it waits `poll_interval` (100 ms by default). After an
@@ -235,6 +235,11 @@ choice between the other two:
 `on_error` receives the error, the position and the retry count, not the
 event. Include enough context in the error to diagnose a failure, but keep
 sensitive data out of its `Debug` output.
+
+After 3.1.0, import `RetryCount` from `eventcore` to compare `ctx.retry_count`
+with a limit such as `RetryCount::new(2)`. The same crate exports
+`MaxRetryAttempts`, `BackoffMultiplier` and `MaxConsecutiveFailures` for
+[configuring retries](../reference/configuration.md#projectionconfig).
 [Test for conflicts and failures](testing-failures.md#test-a-projectors-failure-strategy)
 shows a test for each branch.
 

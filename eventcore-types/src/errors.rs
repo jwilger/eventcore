@@ -7,8 +7,8 @@ use crate::store::EventStoreError;
 ///
 /// `CommandError::from` wraps a `String` or `&str` in this type, which is what
 /// `Err("message".into())` and the string forms of the `require!` macro in the
-/// `eventcore` crate produce. It displays as the message and offers nothing
-/// else: there is no constructor and no accessor. Code that must tell one
+/// `eventcore` crate produce. Use [`Self::as_str`] to borrow the original
+/// message without formatting it. Code that must tell one
 /// refusal from another should return a typed error through
 /// [`CommandError::business_rule_violated`] and downcast to that type, not
 /// match on this type's text.
@@ -23,12 +23,20 @@ use crate::store::EventStoreError;
 /// let CommandError::BusinessRuleViolation(source) = &error else {
 ///     unreachable!("a string converts into a business rule violation");
 /// };
-/// assert!(source.downcast_ref::<BusinessRuleMessage>().is_some());
+/// let message = source.downcast_ref::<BusinessRuleMessage>().unwrap();
+/// assert_eq!(message.as_str(), "the copy is not on the shelf");
 /// assert_eq!(error.to_string(), "the copy is not on the shelf");
 /// ```
 #[derive(Debug, Error)]
 #[error("{0}")]
 pub struct BusinessRuleMessage(String);
+
+impl BusinessRuleMessage {
+    /// Borrows the message supplied when the command refused the request.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 /// Why a command did not complete.
 ///

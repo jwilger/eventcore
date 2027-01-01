@@ -10,11 +10,13 @@ runtime.
 ## Enable the backend
 
 The backend is the `eventcore-sqlite` crate. The `sqlite` feature of
-`eventcore` re-exports it as `eventcore::sqlite`.
+`eventcore` re-exports it as `eventcore::sqlite`. This guide uses the
+development branch after 3.1.0. Use the same Git revision for all EventCore
+crates and commit `Cargo.lock`.
 
 ```toml
 [dependencies]
-eventcore = { version = "3.1", features = ["sqlite"] }
+eventcore = { git = "https://github.com/jwilger/eventcore", branch = "main", features = ["sqlite"] }
 ```
 
 The crate compiles SQLite from source and links it statically, so the target
@@ -55,8 +57,8 @@ to that table after SQLite assigns the row ID. Reusing an occupied ID aborts
 the whole statement. Do not clear the table or omit it from a backup.
 Checkpoints and snapshots remain writable.
 
-**Upgrading from 3.1.0:** The `3.1` requirement above also admits 3.1.0,
-which did not install these triggers. Run the new `SqliteEventStore::migrate`
+**Upgrading from 3.1.0:** That release did not install these triggers.
+Run the new `SqliteEventStore::migrate`
 even if the tables already exist. Migrating just the checkpoint store is not
 enough. The triggers guard against accidental edits, not someone who can
 change the schema or replace the database file. Restrict file access too.
@@ -112,7 +114,7 @@ with: a second version in your build is an unrelated type, and two crates
 that each link a native SQLite library do not build together. Use the
 re-export `eventcore::sqlite::rusqlite`, as the example does, and do not add
 `rusqlite` to your `Cargo.toml`. The version is the one EventCore depends on,
-0.44 in this release, and it can change with an EventCore upgrade.
+currently 0.44, and it can change with an EventCore upgrade.
 
 ## Encrypt the database
 
@@ -184,8 +186,8 @@ to the `rusqlite::Error` to see what failed.
 
 ## Read a stream without holding the connection
 
-`read_stream` and `read_stream_after` fetch pages of at most 64 rows on
-demand. The first poll starts a query that fixes the last version to read.
+Import `eventcore::EventStore` for `read_stream` and `read_stream_after`.
+Both fetch pages of at most 64 rows on demand. The first poll starts a query that fixes the last version to read.
 An append before the query captures that version can be included; one
 after that cutoff cannot, even on a later page. Start a new read to see
 newer events.

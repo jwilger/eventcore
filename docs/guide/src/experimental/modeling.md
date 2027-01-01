@@ -34,14 +34,15 @@ reports every field that no arrow reaches.
 ## Enable the features
 
 The modeling layer is the `experimental-modeling` feature of `eventcore`, and
-the model check is `experimental-model-check`. Enable the check only for tests:
+the model check is `experimental-model-check`. [Pin the same revision](overview.md#the-rule)
+for both entries and enable the check only for tests:
 
 ```toml
 [dependencies]
-eventcore = { version = "=3.1.0", features = ["experimental-modeling"] }
+eventcore = { git = "https://github.com/jwilger/eventcore", branch = "main", features = ["experimental-modeling"] }
 
 [dev-dependencies]
-eventcore = { version = "=3.1.0", features = ["experimental-model-check"] }
+eventcore = { git = "https://github.com/jwilger/eventcore", branch = "main", features = ["experimental-model-check"] }
 ```
 
 Cargo's version 2 feature resolver keeps dev-dependency features, and so the

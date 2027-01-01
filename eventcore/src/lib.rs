@@ -147,29 +147,16 @@
 //! | [`EventStream`], [`collect_events`] | The events of one stream, read lazily or gathered into a `Vec` |
 //! | [`CommandStateSnapshotId`], [`CommandStateSnapshot`], [`CommandStateReplayCheckpoint`], [`COMMAND_STATE_SNAPSHOT_REFRESH_THRESHOLD`] | Command-state snapshots, which let a command with long streams skip most of the replay |
 //! | [`AttemptNumber`], [`DelayMilliseconds`] | Value types used by [`RetryContext`] and [`BackoffStrategy`] |
+//! | [`EventStore`], [`EventStoreError`], [`Operation`], [`StreamVersion`] | Direct stream reads, generic store bounds and store failures |
+//! | [`StreamIdError`], [`StreamDeclarationsError`], [`BusinessRuleMessage`] | Input validation and text-based command refusals |
+//! | [`MaxConsecutiveFailures`], [`MaxRetryAttempts`], [`BackoffMultiplier`], [`RetryCount`] | Projection settings and retry decisions |
 //!
-//! # What is not re-exported
-//!
-//! The traits a backend implements live in `eventcore-types` and are not
-//! re-exported here: [`eventcore_types::EventStore`],
+//! Backend authors and callers writing generic projection bounds import
 //! [`EventReader`](eventcore_types::EventReader),
 //! [`CheckpointStore`](eventcore_types::CheckpointStore) and
-//! [`ProjectorCoordinator`](eventcore_types::ProjectorCoordinator). An
-//! application that only calls [`execute`] and [`run_projection`] never names
-//! them.
-//!
-//! Some items that an application does name are missing too
-//! ([#64](https://github.com/jwilger/eventcore/issues/64)), and using them
-//! takes a direct dependency on `eventcore-types` at the same version:
-//!
-//! - [`eventcore_types::EventStore`], to write a function that is
-//!   generic over the store or to call `read_stream` on one.
-//! - [`eventcore_types::EventStoreError`], to match on the
-//!   value inside [`CommandError::EventStoreError`].
-//! - [`MaxConsecutiveFailures`](eventcore_types::MaxConsecutiveFailures),
-//!   [`MaxRetryAttempts`](eventcore_types::MaxRetryAttempts) and
-//!   [`BackoffMultiplier`](eventcore_types::BackoffMultiplier), the argument
-//!   types of three [`ProjectionConfig`] setters.
+//! [`ProjectorCoordinator`](eventcore_types::ProjectorCoordinator) from
+//! `eventcore-types`. Calling [`run_projection`] on a concrete store does
+//! not require a direct dependency on that crate.
 //!
 //! # Feature flags
 //!
@@ -204,15 +191,13 @@
 //! [`execute`] reads streams for a command, and a projector receives events
 //! from [`run_projection`], so most applications never read a stream by hand.
 //! A test or a tool that wants one stream's history calls `read_stream`, a
-//! method of the [`eventcore_types::EventStore`] trait in
-//! `eventcore-types`. It returns an [`EventStream`], which yields the events
+//! method of the [`EventStore`] trait. It returns an [`EventStream`], which yields the events
 //! in the order they were appended, and [`collect_events`] gathers one into a
 //! `Vec`.
 //!
 //! ```
-//! use eventcore::{StreamId, collect_events};
+//! use eventcore::{EventStore, StreamId, collect_events};
 //! use eventcore_memory::InMemoryEventStore;
-//! use eventcore_types::EventStore;
 //! # use eventcore::Event;
 //! # use serde::{Deserialize, Serialize};
 //! # #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,7 +214,7 @@
 //! # }
 //!
 //! # #[tokio::main]
-//! # async fn main() -> Result<(), eventcore_types::EventStoreError> {
+//! # async fn main() -> Result<(), eventcore::EventStoreError> {
 //! let store = InMemoryEventStore::new();
 //! let copy = StreamId::try_new("copy-7").expect("valid stream id");
 //!
@@ -286,14 +271,18 @@ pub mod model;
 
 // Re-export application-developer types from eventcore-types
 pub use eventcore_types::{
-    AttemptNumber, CommandError, CommandLogic, CommandStateReplayCheckpoint, CommandStateSnapshot,
-    CommandStateSnapshotId, CommandStreams, DecodeFailureStrategy, DelayMilliseconds, Event,
-    EventDecodeError, EventStream, FailureContext, FailureStrategy, NewEvents, Projector,
-    StreamDeclarations, StreamId, StreamPosition, StreamResolver, collect_events,
+    AttemptNumber, BackoffMultiplier, BackoffMultiplierError, BatchSize, BusinessRuleMessage,
+    CommandError, CommandLogic, CommandStateReplayCheckpoint, CommandStateSnapshot,
+    CommandStateSnapshotId, CommandStateSnapshotIdError, CommandStreams, DecodeFailureStrategy,
+    DelayMilliseconds, Event, EventDecodeError, EventStore, EventStoreError, EventStream,
+    EventStreamSlice, FailureContext, FailureStrategy, MaxConsecutiveFailures, MaxRetryAttempts,
+    NewEvents, Operation, Projector, RetryCount, StreamDeclarations, StreamDeclarationsError,
+    StreamId, StreamIdError, StreamPattern, StreamPatternError, StreamPosition, StreamPrefix,
+    StreamPrefixError, StreamResolver, StreamVersion, StreamWriteEntry, StreamWrites,
+    collect_events,
 };
 
-// Internal imports for types used by this crate but not re-exported
-use eventcore_types::{EventStore, EventStoreError, MaxRetries, StreamVersion, StreamWrites};
+use eventcore_types::MaxRetries;
 
 /// The number of replayed events at which [`execute`] saves a command's first
 /// command-state snapshot.

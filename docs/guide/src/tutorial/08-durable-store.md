@@ -21,15 +21,15 @@ sections of `Cargo.toml` now read:
 ```toml
 [dependencies]
 chrono = { version = "0.4", features = ["serde"] }
-eventcore = { version = "3.1", features = ["sqlite"] }
-eventcore-types = "3.1"
+eventcore = { git = "https://github.com/jwilger/eventcore", branch = "main", features = ["sqlite"] }
+eventcore-types = { git = "https://github.com/jwilger/eventcore", branch = "main" }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
-eventcore-memory = "3.1"
-eventcore-testing = "3.1"
+eventcore-memory = { git = "https://github.com/jwilger/eventcore", branch = "main" }
+eventcore-testing = { git = "https://github.com/jwilger/eventcore", branch = "main" }
 tempfile = "3"
 ```
 
@@ -46,8 +46,7 @@ starts. It creates missing tables, indexes and triggers. If you supply an
 `encryption_key` without SQLCipher, opening the store fails.
 [Run on SQLite](../how-to/sqlite.md#encrypt-the-database) explains how to enable it.
 
-The `3.1` requirement above also admits 3.1.0. Only the development version
-**after 3.1.0** installs [triggers that protect events](../how-to/sqlite.md#protect-stored-events)
+The development version **after 3.1.0** installs [triggers that protect events](../how-to/sqlite.md#protect-stored-events)
 from direct updates, deletes and replacements. Run its `migrate` even on an
 existing library database.
 
@@ -286,15 +285,15 @@ which re-exports the store as `eventcore::postgres`:
 ```toml
 [dependencies]
 chrono = { version = "0.4", features = ["serde"] }
-eventcore = { version = "3.1", features = ["postgres", "sqlite"] }
-eventcore-types = "3.1"
+eventcore = { git = "https://github.com/jwilger/eventcore", branch = "main", features = ["postgres", "sqlite"] }
+eventcore-types = { git = "https://github.com/jwilger/eventcore", branch = "main" }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
-eventcore-memory = "3.1"
-eventcore-testing = "3.1"
+eventcore-memory = { git = "https://github.com/jwilger/eventcore", branch = "main" }
+eventcore-testing = { git = "https://github.com/jwilger/eventcore", branch = "main" }
 tempfile = "3"
 ```
 
