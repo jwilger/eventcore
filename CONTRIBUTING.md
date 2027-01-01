@@ -233,6 +233,12 @@ by disconnecting a proxy. Closing the socket does not mean PostgreSQL has
 released the session's advisory lock. Before starting recovery, the fixture
 checks `pg_stat_activity` for that backend PID and fails if it does not go
 away within two seconds. Do not retry the projection to hide a busy lock.
+
+For leadership cancellation tests, route the connection through a TCP relay
+on the same current-thread runtime. A direct connection can receive a reply
+during the very first poll; the relay cannot forward the unlock until the
+test yields. This makes dropping a pending release reproducible.
+
 For a disposable Compose volume, use the [reset instructions](#postgresql-tests-fail-with-versionmissing).
 
 ### Writing Tests

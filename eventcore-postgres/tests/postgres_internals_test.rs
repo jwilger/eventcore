@@ -232,10 +232,27 @@ fn leadership_release_can_be_cancelled_outside_tokio() {
         .build()
         .unwrap();
     let (pool, release) = runtime.block_on(async {
+        // A fast server may reply during a single poll. Relay all traffic on
+        // this same thread: the relay cannot forward the unlock until we yield.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let target = common::connection_string()
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .unwrap();
+        let options = target.clone().host("127.0.0.1").port(address.port());
+        let _relay = tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut server = tokio::net::TcpStream::connect((target.get_host(), target.get_port()))
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut server)
+                .await
+                .unwrap();
+        });
         let pool = sqlx::postgres::PgPoolOptions::new()
             .min_connections(1)
             .max_connections(1)
-            .connect(&common::connection_string())
+            .connect_with(options)
             .await
             .unwrap();
         let coordinator = PostgresProjectorCoordinator::from_pool(pool.clone());
@@ -243,7 +260,7 @@ fn leadership_release_can_be_cancelled_outside_tokio() {
             .try_acquire(&format!("cancel-{}", Uuid::now_v7()))
             .await
             .unwrap();
-        // Poll once: the reactor cannot drive a server reply during this poll.
+        // Do not yield to the relay between starting release and returning.
         let mut release = Box::pin(guard.release());
         assert!(futures::poll!(&mut release).is_pending());
         (pool, release)
