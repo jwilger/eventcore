@@ -53,7 +53,10 @@ cargo nextest run --workspace
 The Compose volume persists across checkouts. If a test or commit hook reports
 `postgres migration failed: VersionMissing(8)` after switching branches, the
 local database may contain a migration that this checkout doesn't know about.
-The number is the missing migration's version.
+The number is the missing migration's version. Current checkouts validate
+`eventcore_schema_versions`; 3.1.0 used `_sqlx_migrations`. Do not edit
+these tables to suppress a mismatch. For a database you intend to upgrade,
+follow the [PostgreSQL upgrade guide](docs/guide/src/how-to/postgres.md#upgrade-a-310-database).
 
 If you need to keep the data, use the checkout that created it or point
 the tests at a separate instance with `POSTGRES_HOST` and `POSTGRES_PORT`.

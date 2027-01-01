@@ -29,7 +29,9 @@ connection pool yourself or name SQLx's error types.
 [`PostgresEventStore::new`][store] takes a connection URL, opens a pool with
 the default settings, and returns
 [`PostgresEventStoreError::ConnectionFailed`][store-error] when the server
-cannot be reached. Connecting does not touch the schema; `try_migrate` does.
+cannot be reached. No PostgreSQL constructor runs migrations. On a fresh
+schema, connect as the owner and call `try_migrate` before using the store.
+For an existing 3.1.0 installation, [upgrade the ledger first](#upgrade-a-310-database).
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_backends/postgres.rs:connect}}
@@ -55,9 +57,9 @@ library. Such a build cannot match on the error's variants ([#85]).
 
 ## What the migrations create
 
-EventCore embeds seven migrations and applies them with SQLx's migrator. They
-create these objects in the schema that is first on the connection's
-`search_path`.
+EventCore embeds seven event-store migrations. Put the target schema first
+in `search_path` on **every** connection, both for the migration role and for
+the application. The following objects belong in that schema:
 
 | Object | Purpose |
 | --- | --- |
@@ -67,7 +69,7 @@ create these objects in the schema that is first on the connection's
 | `eventcore_prevent_update_trigger`, `eventcore_prevent_delete_trigger` | Raise SQLSTATE `P0002` for any `UPDATE` or `DELETE` of an event row. |
 | `eventcore_subscription_versions`, with `eventcore_subscription_versions_updated_at_idx` | One row per projector name with its checkpoint. |
 | `eventcore_command_state_snapshots` | Stored [command-state snapshots](../concepts/snapshots.md). |
-| `_sqlx_migrations` | SQLx's ledger of applied migrations. |
+| `eventcore_schema_versions` | EventCore's ledger of applied event-store migrations: `version`, `description`, `checksum`, `applied_at`. |
 
 > **Warning:** The triggers do not stop `TRUNCATE`, a known defect ([#79]).
 > A role that owns the table or holds the `TRUNCATE` privilege can empty
@@ -82,26 +84,49 @@ when the exact integer is already in JSONB.
 
 ### When to run them
 
-`try_migrate` is idempotent: SQLx takes an advisory lock, compares the ledger
-with the embedded migrations, and applies only the missing ones. Calling it
-from every instance at startup is therefore safe when the application
-connects as the role that owns the schema. With a restricted role, run the
-migrations from a separate deploy step under the owning role and leave the
-call out of the service. A new EventCore release may add migrations, so run
-`try_migrate` after every upgrade, before the new code serves traffic.
+Run `try_migrate` as the owner on first deployment and after each upgrade,
+before serving traffic. It checks the ledger against the embedded migrations
+and applies only the missing ones. Your application can use SQLx migrations
+in the same schema: EventCore neither creates nor writes `_sqlx_migrations`.
+[Transactional projections](postgres-transactional-projections.md#the-two-sides)
+have separate migrations and a separate ledger.
 
-> **Warning:** EventCore's migrator cannot share the `_sqlx_migrations` table
-> with another SQLx migrator, a known defect ([#86]). SQLx refuses to run
-> when the ledger contains a version it does not know, so a row written by
-> your application's own `sqlx::migrate!` makes `try_migrate` fail, and
-> EventCore's rows do the same to your migrator. Give EventCore a database or
-> a schema of its own, selected through the connection's `search_path`, or
-> manage your application's schema with a tool that keeps a different ledger.
+Concurrent calls to `try_migrate` serialize on a transaction-scoped advisory
+lock. Migration transactions use `READ COMMITTED` so a waiting instance sees
+its predecessor's changes, without changing the pool's default isolation.
+EventCore logs before requesting the lock. A failed migration rolls
+back its schema and ledger changes. PostgreSQL releases the lock on commit
+or rollback, even if the connection stays in the pool.
+
+### Upgrade a 3.1.0 database
+
+1. Stop all old migrators, including services that migrate at startup, and
+   close their pools. In 3.1.0 even `PostgresCheckpointStore::new` and
+   `with_config` ran migrations. Do not mix old and new migrators. Back up
+   the database, including `_sqlx_migrations`.
+2. As the owner, put the existing EventCore schema first in `search_path`.
+   Check that both `eventcore_events` and `_sqlx_migrations` are **in that
+   schema**, not just visible farther down the path.
+3. Run the new `try_migrate`. When creating `eventcore_schema_versions`,
+   it checks legacy versions 1 through 7 against the embedded migrations.
+   It copies successful matching entries without rerunning their DDL, then
+   applies any outstanding migrations. A failed legacy entry or a checksum
+   mismatch aborts the upgrade. Verify the new ledger before starting the
+   service. If you relied on a checkpoint constructor for setup, add an
+   explicit migration step now.
+
+**The old rows remain in `_sqlx_migrations`.** Leave them there unless you
+want to repurpose that ledger for your application's SQLx migrator, which can
+reject unknown versions. In that case, compare each legacy row's version,
+description and checksum with the verified EventCore history. Manually archive
+and remove **only** the confirmed EventCore rows from `_sqlx_migrations`
+before running the application migrator. Never clear the table or delete by
+version range alone: an application migration can have the same number.
 
 ### Give the application a restricted role
 
 Run the migrations as the role that owns the schema, and connect the
-application as a different role that holds these privileges and no others.
+application as a different role. For normal operation it needs these grants:
 
 ```sql
 {{#include ../../../../eventcore-examples/tests/guide_backends/grants.sql:event_store}}
@@ -117,15 +142,20 @@ withholding `DELETE` and `TRUNCATE` closes the gap the triggers leave. The
 other two tables hold checkpoints and snapshots, which the store inserts and
 overwrites.
 
-In the `public` schema of a default installation nothing else needs a grant.
-In a schema of your own, grant `USAGE` on it as well.
+The role also needs `USAGE` on the schema, granted by default on `public`.
 [Transactional projections](postgres-transactional-projections.md#the-two-sides)
-add tables and grants of their own. A role like this cannot run
-`try_migrate`, which needs the right to create tables even when there is
-nothing left to apply ([#143](https://github.com/jwilger/eventcore/issues/143)). Do not leave the call in a service
-that connects as such a role: after the failure its pool keeps SQLx's
-advisory lock, and every other migration of that database waits until that
-pool is closed ([#142](https://github.com/jwilger/eventcore/issues/142)).
+add tables and grants of their own.
+
+If the service calls `try_migrate` at startup, grant it `SELECT` on the
+event-store ledger as well. On a current schema, `USAGE` and this grant
+suffice for the migration check, without `CREATE`:
+
+```sql
+{{#include ../../../../eventcore-examples/tests/guide_backends/grants.sql:event_store_startup}}
+```
+
+This is optional if only the deploy step calls `try_migrate`. If a migration
+is pending, run it as the owner rather than broadening the service's grants.
 
 ## Configure the pool
 
@@ -270,9 +300,10 @@ PostgreSQL may not notice the disconnect immediately, so a standby may have
 to retry.
 
 `PostgresCheckpointStore` and `PostgresProjectorCoordinator` exist for code
-that calls those traits directly. Build the checkpoint store with
-`from_pool`: its `new` and `with_config` apply every event-store migration as
-a side effect ([#90]).
+that calls those traits directly. Like `PostgresEventStore`, the checkpoint
+store only opens or accepts a pool. Its explicit `try_migrate` and `migrate`
+apply **all** event-store migrations, not just the checkpoint table. If the
+event store has already migrated the same schema, you need not do it again.
 
 ### What `run_projection` can miss here
 
@@ -320,8 +351,11 @@ the server's log second.
 | What you see | Cause | What to do |
 | --- | --- | --- |
 | `PostgresEventStoreError::ConnectionFailed` from a constructor | The server is unreachable, the URL is wrong, or authentication failed. The source error carries SQLx's detail. | Fail startup, or retry with a delay. |
-| `try_migrate` fails, naming a migration version that is missing from the resolved migrations | The `_sqlx_migrations` ledger holds a row this EventCore version does not know: a shared ledger ([#86]), or a database migrated by a newer EventCore. | Separate the ledgers, or upgrade the application. |
-| `try_migrate` fails with "permission denied for schema" | The role may not create tables. | Migrate as the owning role. |
+| `try_migrate` reports a table exists without `eventcore_events` | Other EventCore tables are present but the event log is missing. | Check `search_path`. If the restore was incomplete, restore the log and its dependent tables from a consistent backup; do not create a blank log. |
+| `try_migrate` returns `MigrateError::Dirty` | A legacy version is marked unsuccessful in `_sqlx_migrations`. | Investigate the failed migration and reconcile the schema with its history before retrying the upgrade. |
+| `try_migrate` returns `MigrateError::VersionMissing` | `eventcore_schema_versions` lists a migration this build does not know, for example after a downgrade. | Check the target schema and use a compatible EventCore version. |
+| `try_migrate` returns `MigrateError::VersionMismatch` | A recorded checksum differs from the embedded migration. | Check the deployment and migration history against your backup. Do not overwrite a checksum to force the check to pass. |
+| A migration fails with "permission denied" | The role lacks schema or ledger access, or the schema needs changes. | Check `search_path` and the [startup grants](#give-the-application-a-restricted-role). Apply pending migrations as the owner. |
 | `CommandError::EventStoreError` wrapping `StoreFailure` | Any other database error: pool timeout, lost connection, missing table, insufficient privilege, disk full. | `execute` does not retry these. Read the logged error. |
 | The same on every event insert, with "permission denied for table" in the log | The role lacks a grant, most often `UPDATE` on `eventcore_events` ([#106]). | Grant it, as [described above](#give-the-application-a-restricted-role). |
 | The same on every command, right after deployment | The migrations have not run. The log says `relation "eventcore_events" does not exist`. | Run `try_migrate`. |
@@ -342,8 +376,6 @@ and metrics, as [Observe execution](observability.md) shows.
 [#67]: https://github.com/jwilger/eventcore/issues/67
 [#79]: https://github.com/jwilger/eventcore/issues/79
 [#85]: https://github.com/jwilger/eventcore/issues/85
-[#86]: https://github.com/jwilger/eventcore/issues/86
-[#90]: https://github.com/jwilger/eventcore/issues/90
 [#95]: https://github.com/jwilger/eventcore/issues/95
 [#105]: https://github.com/jwilger/eventcore/issues/105
 [#106]: https://github.com/jwilger/eventcore/issues/106

@@ -109,10 +109,10 @@
 //!
 //! # Schema and migrations
 //!
-//! No constructor of [`PostgresEventStore`] touches the schema. Call
-//! [`PostgresEventStore::try_migrate`] at startup, or from a deploy step; it
-//! applies seven embedded migrations through SQLx's migrator and skips those
-//! already applied. They create, in the first schema on the connection's
+//! Constructors never touch the schema. Call [`PostgresEventStore::try_migrate`]
+//! or [`PostgresCheckpointStore::try_migrate`] from a deploy step. Both apply
+//! the same seven embedded migrations and skip those already applied. They
+//! create, in the first schema on the connection's
 //! `search_path`:
 //!
 //! | Object | Purpose |
@@ -122,18 +122,22 @@
 //! | `eventcore_prevent_update_trigger`, `eventcore_prevent_delete_trigger` | Refuse `UPDATE` and `DELETE` of an event row with SQLSTATE `P0002`. |
 //! | `eventcore_subscription_versions` | One checkpoint row per projector name. |
 //! | `eventcore_command_state_snapshots` | Command-state snapshots. |
-//! | `_sqlx_migrations` | SQLx's ledger of applied migrations. |
+//! | `eventcore_schema_versions` | EventCore migration versions, descriptions, checksums and application times. |
 //!
-//! The ledger cannot be shared with another SQLx migrator: a row written by
-//! your application's own `sqlx::migrate!` makes `try_migrate` fail, and the
-//! reverse ([#86](https://github.com/jwilger/eventcore/issues/86)). Give EventCore a database or schema of its own.
+//! Application SQLx migrations can use the same schema. On upgrade from 3.1.0,
+//! stop older migrators, back up the database and run `try_migrate` as the owner.
+//! With the event table present, the first migration adopts legacy versions 1–7
+//! from `_sqlx_migrations`, checking success and checksums. It leaves that table
+//! intact. Before reusing it for application migrations, archive and remove only
+//! verified EventCore rows (see [upgrade instructions](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres.md)).
 //! The transactional projection runner adds tables through
 //! [migrations of its own](projections#setup).
 //!
 //! # Required privileges
 //!
-//! Migrations need a role that may create tables. The application can then
-//! connect as a role that holds only:
+//! Install or upgrade as the schema owner. To call `try_migrate` on a current
+//! schema, grant `SELECT` on `eventcore_schema_versions` as well as schema
+//! `USAGE`. Otherwise the application needs only schema usage and these grants:
 //!
 //! ```sql
 //! GRANT SELECT, INSERT, UPDATE ON eventcore_events TO library_app;
@@ -243,6 +247,7 @@ use uuid::Uuid;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx_macros::migrate!("./migrations");
 
+mod migration;
 pub mod projections;
 pub use projections::{
     AfterCommit, BoxedProjectionError, NoopAfterCommit, PostgresProjectionConfig,
@@ -481,28 +486,22 @@ impl PostgresEventStore {
 
     /// Applies the embedded schema migrations that have not been applied yet.
     ///
-    /// SQLx takes an advisory lock, compares its `_sqlx_migrations` ledger with
-    /// the seven migrations embedded in this crate, and applies the missing
-    /// ones. Calling it from every instance at startup is therefore safe when
-    /// the application connects as a role that may create tables. A new
-    /// EventCore release may add migrations, so run it after every upgrade
-    /// before the new code serves traffic. The
-    /// [crate documentation](crate#schema-and-migrations) lists what is
-    /// created.
+    /// A transaction-scoped advisory lock serializes callers. The transaction
+    /// validates `eventcore_schema_versions` and applies missing scripts. The
+    /// lock is released on commit or rollback, not when the pool closes.
+    /// Run as the owner before serving traffic after an upgrade. With a current
+    /// ledger, schema usage and `SELECT` on the ledger suffice; no DDL runs.
+    /// See [schema and migrations](crate#schema-and-migrations) for legacy adoption.
     ///
     /// # Errors
     ///
     /// Returns SQLx's `MigrateError` if a connection cannot be acquired, a
-    /// migration fails, or the ledger does not match. The ledger mismatch
-    /// occurs when `_sqlx_migrations` holds a version this crate does not
-    /// know, which happens when it is shared with your application's own SQLx
-    /// migrator ([#86](https://github.com/jwilger/eventcore/issues/86)) or the database was migrated by a newer
-    /// EventCore. A role that may not create tables fails here even when
-    /// nothing is left to apply ([#143](https://github.com/jwilger/eventcore/issues/143)), and after such a failure the pool
-    /// keeps the advisory lock, so every other migration of that database
-    /// waits until the failing pool is closed ([#142](https://github.com/jwilger/eventcore/issues/142)).
+    /// migration fails, or the ledger contains an unknown version, a changed
+    /// checksum, or an unsuccessful legacy migration. If other event-store
+    /// tables survive without `eventcore_events`, restore the complete store
+    /// instead of initializing an empty log alongside old checkpoints.
     pub async fn try_migrate(&self) -> Result<(), sqlx::migrate::MigrateError> {
-        MIGRATOR.run(&self.pool).await
+        migration::migrate(&self.pool).await
     }
 
     /// Applies the embedded schema migrations and panics if that fails.
@@ -1245,10 +1244,7 @@ pub enum PostgresCheckpointError {
     #[error("failed to create postgres connection pool")]
     ConnectionFailed(#[source] sqlx::Error),
 
-    /// A checkpoint query failed, or a constructor of
-    /// [`PostgresCheckpointStore`] failed to apply the migrations.
-    ///
-    /// The source error says which. A missing
+    /// A checkpoint query failed. A missing
     /// `eventcore_subscription_versions` table means the migrations have not
     /// run.
     #[error("database operation failed: {0}")]
@@ -1265,45 +1261,30 @@ pub enum PostgresCheckpointError {
 /// [`PostgresEventStore`'s `EventReader` implementation](PostgresEventStore#impl-EventReader-for-PostgresEventStore),
 /// not a commit order. A clone shares the pool.
 ///
-/// Prefer [`from_pool`](Self::from_pool): `new` and `with_config` apply every
-/// event-store migration as a side effect ([#90](https://github.com/jwilger/eventcore/issues/90)).
+/// Unlike 3.1.0, no constructor runs migrations. Call [`try_migrate`](Self::try_migrate)
+/// explicitly unless a deploy step has already prepared the event store.
 #[derive(Debug, Clone)]
 pub struct PostgresCheckpointStore {
     pool: Pool<Postgres>,
 }
 
 impl PostgresCheckpointStore {
-    /// Connects with the default [`PostgresConfig`] and applies the event
-    /// store's migrations.
-    ///
-    /// See [`with_config`](Self::with_config) for what the migration step
-    /// implies.
+    /// Connects with the default [`PostgresConfig`] without migrating.
     ///
     /// # Errors
     ///
-    /// Returns [`PostgresCheckpointError::ConnectionFailed`] if the pool cannot
-    /// connect and [`PostgresCheckpointError::DatabaseError`] if the migrations
-    /// fail.
+    /// Returns [`PostgresCheckpointError::ConnectionFailed`] if the pool cannot connect.
     pub async fn new<S: Into<String>>(
         connection_string: S,
     ) -> Result<Self, PostgresCheckpointError> {
         Self::with_config(connection_string, PostgresConfig::default()).await
     }
 
-    /// Connects with the given pool settings and applies the event store's
-    /// migrations.
-    ///
-    /// The migrations are all seven of [`PostgresEventStore::try_migrate`], not
-    /// only the checkpoint table ([#90](https://github.com/jwilger/eventcore/issues/90)). The role must therefore be
-    /// allowed to create tables, and the database's `_sqlx_migrations` ledger
-    /// must belong to EventCore alone. Use [`from_pool`](Self::from_pool) to
-    /// skip this step.
+    /// Connects with the given pool settings without migrating.
     ///
     /// # Errors
     ///
-    /// Returns [`PostgresCheckpointError::ConnectionFailed`] if the pool cannot
-    /// connect and [`PostgresCheckpointError::DatabaseError`], wrapping
-    /// `sqlx::Error::Migrate`, if the migrations fail.
+    /// Returns [`PostgresCheckpointError::ConnectionFailed`] if the pool cannot connect.
     pub async fn with_config<S: Into<String>>(
         connection_string: S,
         config: PostgresConfig,
@@ -1318,18 +1299,31 @@ impl PostgresCheckpointStore {
             .await
             .map_err(PostgresCheckpointError::ConnectionFailed)?;
 
-        // Run migrations to ensure table exists
-        MIGRATOR.run(&pool).await.map_err(|e| {
-            PostgresCheckpointError::DatabaseError(sqlx::Error::Migrate(Box::new(e)))
-        })?;
-
         Ok(Self { pool })
+    }
+
+    /// Applies the full event-store schema, including the checkpoint table.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same migration errors as [`PostgresEventStore::try_migrate`].
+    pub async fn try_migrate(&self) -> Result<(), sqlx::migrate::MigrateError> {
+        migration::migrate(&self.pool).await
+    }
+
+    /// Applies the full event-store schema, including the checkpoint table.
+    ///
+    /// # Panics
+    ///
+    /// Panics on any error [`try_migrate`](Self::try_migrate) would return.
+    pub async fn migrate(&self) {
+        self.try_migrate().await.expect("postgres migration failed");
     }
 
     /// Wraps an `sqlx` pool that you built, without connecting or migrating.
     ///
-    /// The `eventcore_subscription_versions` table must already exist; it is
-    /// created by [`PostgresEventStore::try_migrate`].
+    /// Before loading or saving checkpoints, create `eventcore_subscription_versions`
+    /// with [`try_migrate`](Self::try_migrate) or [`PostgresEventStore::try_migrate`].
     pub fn from_pool(pool: Pool<Postgres>) -> Self {
         Self { pool }
     }

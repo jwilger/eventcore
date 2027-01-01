@@ -149,13 +149,17 @@ schema's older word for a projector's checkpoint.
 | --- | --- | --- | --- | --- |
 | [`PostgresEventStoreError`](https://docs.rs/eventcore-postgres/3.1.0/eventcore_postgres/enum.PostgresEventStoreError.html) | `ConnectionFailed(sqlx::Error)` | `PostgresEventStore::new` or `with_config` could not create the pool | No | Check the connection string and that the server is reachable |
 | [`PostgresCheckpointError`](https://docs.rs/eventcore-postgres/3.1.0/eventcore_postgres/enum.PostgresCheckpointError.html) | `ConnectionFailed(sqlx::Error)` | `PostgresCheckpointStore::new` or `with_config` could not create the pool | No | Check the connection string and that the server is reachable |
-| `PostgresCheckpointError` | `DatabaseError(sqlx::Error)` | A checkpoint query failed, a stored position could not be decoded as a UUID, or the constructor failed to run the EventCore migrations. The constructor runs all of them, not a checkpoint-only migration ([#90]) | No | Read the wrapped error |
+| `PostgresCheckpointError` | `DatabaseError(sqlx::Error)` | A checkpoint query failed or a stored position could not be decoded as a UUID | No | Read the wrapped error |
 | [`CoordinationError`](https://docs.rs/eventcore-postgres/3.1.0/eventcore_postgres/enum.CoordinationError.html) | `LeadershipNotAcquired { subscription_name }` | Another session holds the advisory lock for this projector | No | Treat as normal on a standby instance |
 | `CoordinationError` | `DatabaseError(sqlx::Error)` | Pool creation, connection acquisition, the lock query, a leadership ping or explicit guard release failed | No | Inspect the wrapped error. `run_projection` reports acquisition errors as `CoordinationFailed`, failed pings as `LeadershipLost` and release errors as warnings |
 
-`PostgresEventStore::migrate` and `ping` panic on failure; `try_migrate` and
-`try_ping` return the error. `eventcore-postgres` does not re-export `sqlx`,
-the crate that defines the wrapped `sqlx::Error` ([#85]).
+Neither store migrates during construction. `PostgresEventStore::try_migrate`
+and `PostgresCheckpointStore::try_migrate` both apply the full set of
+event-store migrations and return `sqlx::migrate::MigrateError` on failure,
+not a store or checkpoint error. Check [the ledger and privileges](../how-to/postgres.md#failure-modes)
+before retrying. Both stores' `migrate` methods panic on failure.
+`PostgresEventStore::try_ping` returns `sqlx::Error` on failure; `ping` panics.
+`eventcore-postgres` does not re-export `sqlx` ([#85]).
 
 ### `ProjectionConfigurationError`
 
@@ -188,8 +192,8 @@ is returned by `PostgresProjectionSource`. The enum is `#[non_exhaustive]`.
 
 [`TransactionalProjectionError`](https://docs.rs/eventcore-postgres/3.1.0/eventcore_postgres/projections/enum.TransactionalProjectionError.html)
 is returned by `run_transactional_projection` and by
-`PostgresProjectionStore::new`, `migrate`, and `progress`. Every variant ends
-the run. The enum is `#[non_exhaustive]`. Most `source` fields hold a
+`PostgresProjectionStore::new`, `migrate`, and `progress`. Any error returned
+by the runner ends the run. The enum is `#[non_exhaustive]`. Most `source` fields hold a
 [`BoxedProjectionError`](https://docs.rs/eventcore-postgres/3.1.0/eventcore_postgres/projections/type.BoxedProjectionError.html),
 an alias for `Box<dyn std::error::Error + Send + Sync + 'static>`.
 
@@ -205,7 +209,8 @@ caught up ([#87]), so no variant reports a cancelled run before then.
 | `Application { position, source }` | `apply` failed and `on_error` returned `Fatal`, which is the default | No | Fix the cause and run again. The event's transaction was rolled back |
 | `RetryExhausted { position, attempts, source }` | `on_error` asked for a retry after the `ProjectionRetryPolicy` was used up. `attempts` counts every call to `apply`, including the first | Already retried | Fix the cause and run again. The event's transaction was rolled back |
 | `Progress { position, source }` | Progress could not be loaded or advanced for the position being processed | No | Run again |
-| `ProgressStore { source }` | A progress operation outside an event transaction failed. `PostgresProjectionStore::new` also returns it when the pool cannot connect, and `migrate` when the migration fails | No | Check the connection, then run again |
+| `MigrationFailed { source }` | `PostgresProjectionStore::migrate` failed. In 3.1.0 this was `ProgressStore { source }` | No | Inspect the underlying error and [destination grants](../how-to/postgres-transactional-projections.md#the-two-sides). Apply pending migrations as the owner |
+| `ProgressStore { source }` | A progress operation outside an event transaction failed or `PostgresProjectionStore::new` could not connect | No | Check the connection, then run again |
 | `CommitIndeterminate { position, source }` | PostgreSQL did not acknowledge a commit, so the event's effect may or may not be stored | No | Check the read model and the stored progress before relying on either, then run again |
 | `SourceIdentityMismatch { projector, persisted, configured }` | Stored progress belongs to a different delivery source | No | Correct the configured source, or reset the projection |
 | `SelectionIdentityMismatch { projector, persisted, configured }` | Stored progress belongs to a different projection selection | No | Correct the selection ID, or reset the projection |
@@ -315,7 +320,6 @@ covered in
 [#85]: https://github.com/jwilger/eventcore/issues/85
 [#87]: https://github.com/jwilger/eventcore/issues/87
 [#88]: https://github.com/jwilger/eventcore/issues/88
-[#90]: https://github.com/jwilger/eventcore/issues/90
 [#95]: https://github.com/jwilger/eventcore/issues/95
 [#100]: https://github.com/jwilger/eventcore/issues/100
 [#105]: https://github.com/jwilger/eventcore/issues/105

@@ -152,17 +152,25 @@ has public fields and implements `Default`.
 | `acquire_timeout` | `Duration` | 30 s | Any |
 | `idle_timeout` | `Duration` | 600 s | Any |
 
-| Type | `new(url)` | `with_config(url, config)` | `from_pool(pool)` | Creates schema |
+No PostgreSQL constructor runs migrations. Put the target schema first in
+`search_path` for both migration and application connections.
+
+| Type | `new(url)` | `with_config(url, config)` | `from_pool(pool)` | Explicit schema setup |
 | --- | --- | --- | --- | --- |
-| `PostgresEventStore` | Defaults | Yes | Ignores `PostgresConfig` | No. Call `migrate` or `try_migrate` ([#86](https://github.com/jwilger/eventcore/issues/86)) |
-| `PostgresCheckpointStore` | Defaults | Yes | Ignores `PostgresConfig` | `new` and `with_config` run every EventCore migration as a side effect ([#90](https://github.com/jwilger/eventcore/issues/90)); `from_pool` runs none |
+| `PostgresEventStore` | Defaults | Yes | Ignores `PostgresConfig` | `try_migrate` or `migrate` |
+| `PostgresCheckpointStore` | Defaults | Yes | Ignores `PostgresConfig` | `try_migrate` or `migrate` runs the same full set of event-store migrations |
 | `PostgresProjectorCoordinator` | Defaults | Yes | Ignores `PostgresConfig` | Needs none |
-| `PostgresProjectionSource` | Defaults; also takes a `DeliverySourceId` | Yes; also takes a `DeliverySourceId` | Ignores `PostgresConfig` | No. Call its `migrate` |
-| `PostgresProjectionStore` | Defaults | Not available | Ignores `PostgresConfig` | No. Call its `migrate` |
+| `PostgresProjectionSource` | Defaults; also takes a `DeliverySourceId` | Yes; also takes a `DeliverySourceId` | Ignores `PostgresConfig` | `migrate` after the event-store migrations |
+| `PostgresProjectionStore` | Defaults | Not available | Ignores `PostgresConfig` | `migrate` |
 
 `from_pool` takes an `sqlx` pool, a type `eventcore-postgres` does not
 re-export ([#85](https://github.com/jwilger/eventcore/issues/85)).
-[Run on PostgreSQL](../how-to/postgres.md) shows the full setup.
+See [upgrading from 3.1.0](../how-to/postgres.md#upgrade-a-310-database) for the
+ledger change and the removal of automatic checkpoint migrations. On current
+schemas, startup checks need `USAGE` on the schema and `SELECT` on the
+relevant [event-store](../how-to/postgres.md#give-the-application-a-restricted-role)
+or [projection](../how-to/postgres-transactional-projections.md#the-two-sides)
+ledger, not `CREATE`.
 
 For [projector leadership](../how-to/postgres.md#projector-leadership),
 connect directly or use session pooling, never transaction pooling. The

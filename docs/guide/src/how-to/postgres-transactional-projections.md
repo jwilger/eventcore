@@ -83,7 +83,9 @@ source, [`PostgresProjectionSource`][source], reads from the database that
 holds `eventcore_events`, under a `DeliverySourceId`, a name you choose for
 this event log. The destination, [`PostgresProjectionStore`][store], is the
 database that holds your read-model tables and one row of progress per
-projector. Each side has its own migration.
+projector. Constructors only open or accept a pool. Each side has its own
+explicit migration. Put the intended schema first in `search_path` on every
+connection to that side. The source must use the event store's schema.
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_backends/postgres_projections.rs:setup}}
@@ -91,7 +93,9 @@ projector. Each side has its own migration.
 
 The example takes the steps in the order a deployment needs them:
 
-1. Apply the event store's ordinary migrations with `try_migrate`.
+1. Apply the event store's ordinary migrations with `try_migrate`. For a
+   [3.1.0 database](postgres.md#upgrade-a-310-database), migrate the legacy
+   ledger as part of this step.
 2. Apply the source migration with `source.migrate()`. Read
    [the next section](#schedule-the-source-migration) before you do this on a
    database with data in it.
@@ -99,12 +103,17 @@ The example takes the steps in the order a deployment needs them:
    the table `eventcore_projection_progress`.
 4. Create your read-model tables with whatever migration tool you use.
 
-Both projection migrations are idempotent and keep a ledger of their own,
-`eventcore_projection_schema_versions`, apart from the SQLx ledger. Each
-one issues `CREATE TABLE IF NOT EXISTS` for that ledger before it checks
-whether anything is left to apply, so it fails for a role that may not create
-tables even when the migration is already applied
-([#143](https://github.com/jwilger/eventcore/issues/143)).
+Both projection migrations are idempotent. Each records its component in
+`eventcore_projection_schema_versions` in its own schema, separate from
+`eventcore_schema_versions` and the application's SQLx ledger. Within one
+database the projection migrations serialize on a transaction-scoped advisory
+lock. Each call logs before requesting the lock and rolls back on failure.
+A destination failure does not undo a successful source migration.
+
+The source returns `PostgresProjectionSourceError::MigrationFailed` on
+migration failure. The destination now returns
+`TransactionalProjectionError::MigrationFailed { source }` rather than
+`ProgressStore { source }`. Update any startup error handling accordingly.
 
 If the application connects with the
 [restricted role](postgres.md#give-the-application-a-restricted-role), run
@@ -125,6 +134,19 @@ read-model tables.
 ```sql
 {{#include ../../../../eventcore-examples/tests/guide_backends/grants.sql:projection_destination}}
 ```
+
+If the service repeats `source.migrate()` or `destination.migrate()` at
+startup, grant `USAGE` on the schema and `SELECT` on the projection ledger
+on each side it checks. If both share a schema, grant this once:
+
+```sql
+{{#include ../../../../eventcore-examples/tests/guide_backends/grants.sql:projection_startup}}
+```
+
+Together with the [event-store startup grant](postgres.md#give-the-application-a-restricted-role),
+these let the service repeat all three migration calls on current schemas
+without `CREATE`. They do not authorize applying pending migrations or
+creating your read-model tables.
 
 The constructors that take a URL give each side its own pool, even when both
 point at the same database. A running projector pins one destination

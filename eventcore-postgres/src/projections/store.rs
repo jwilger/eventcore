@@ -103,16 +103,14 @@ impl PostgresProjectionStore {
     ///
     /// The migration is recorded in `eventcore_projection_schema_versions`,
     /// apart from the SQLx ledger, and changes nothing when already applied.
-    /// The connecting role must be allowed to create tables even then, because
-    /// the ledger table is created with `CREATE TABLE IF NOT EXISTS` before
-    /// the check ([#143](https://github.com/jwilger/eventcore/issues/143)); calling it on
-    /// every start is safe only under such a role. It does not create your
+    /// Install as the schema owner. On a current schema only `USAGE` on the
+    /// schema and `SELECT` on the ledger are needed. It does not create your
     /// read-model tables. At run time the application's role needs `SELECT`, `INSERT`,
     /// `UPDATE` and `DELETE` on the progress table.
     ///
     /// # Errors
     ///
-    /// Returns [`TransactionalProjectionError::ProgressStore`] if a statement
+    /// Returns [`TransactionalProjectionError::MigrationFailed`] if a statement
     /// fails; the transaction is rolled back.
     pub async fn migrate(&self) -> Result<(), TransactionalProjectionError> {
         run_component_migration(
@@ -122,7 +120,7 @@ impl PostgresProjectionStore {
             PROJECTION_DESTINATION_MIGRATION,
         )
         .await
-        .map_err(progress_error)
+        .map_err(|source| TransactionalProjectionError::MigrationFailed { source })
     }
 
     /// Returns the stored progress of `projector`, or `None` if it has not yet

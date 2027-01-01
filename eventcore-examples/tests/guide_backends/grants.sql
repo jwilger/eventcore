@@ -17,3 +17,11 @@ GRANT SELECT, UPDATE ON eventcore_projection_delivery_frontier TO library_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON eventcore_projection_progress TO library_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON catalog TO library_app;
 -- ANCHOR_END: projection_destination
+
+-- ANCHOR: event_store_startup
+GRANT SELECT ON eventcore_schema_versions TO library_app;
+-- ANCHOR_END: event_store_startup
+
+-- ANCHOR: projection_startup
+GRANT SELECT ON eventcore_projection_schema_versions TO library_app;
+-- ANCHOR_END: projection_startup

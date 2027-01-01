@@ -114,13 +114,19 @@ pub enum TransactionalProjectionError {
         #[source]
         source: BoxedProjectionError,
     },
+    /// The destination schema migration failed. Check privileges and the database error.
+    #[error("failed to migrate projection destination")]
+    MigrationFailed {
+        /// Original SQLx error.
+        #[source]
+        source: sqlx::Error,
+    },
     /// A progress operation outside any event's transaction failed.
     ///
     /// The run returns it when loading the stored progress at startup fails.
     /// [`PostgresProjectionStore::new`](crate::projections::PostgresProjectionStore::new)
-    /// returns it when the pool cannot connect,
-    /// [`migrate`](crate::projections::PostgresProjectionStore::migrate) when the migration
-    /// fails, and [`progress`](crate::projections::PostgresProjectionStore::progress) when the
+    /// returns it when the pool cannot connect, and
+    /// [`progress`](crate::projections::PostgresProjectionStore::progress) when the
     /// query fails or the stored row is invalid.
     #[error("transactional projection progress storage operation failed")]
     ProgressStore {

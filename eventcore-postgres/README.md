@@ -94,9 +94,19 @@ queries, build the pool yourself and pass it to
 
 ## What to know before you deploy
 
-- EventCore's migrator cannot share the `_sqlx_migrations` table with another
-  SQLx migrator ([#86](https://github.com/jwilger/eventcore/issues/86)). Give
-  EventCore a database or a schema of its own.
+- EventCore uses `eventcore_schema_versions` for event-store migrations and
+  `eventcore_projection_schema_versions` for projections. Your application's
+  SQLx migrations can use the same schema. On a current schema, startup
+  checks need schema `USAGE` and `SELECT` on the corresponding ledger, not
+  `CREATE`. Transaction-scoped advisory locks release on rollback as well as
+  commit.
+- **Upgrading from 3.1.0:** `PostgresCheckpointStore::new` and `with_config`
+  no longer migrate. Call `try_migrate` explicitly on either store as the
+  owner before serving traffic. Stop old migrators and back up first. In the
+  schema containing `eventcore_events`, EventCore adopts matching legacy
+  versions 1–7 without deleting them from `_sqlx_migrations`. Follow the
+  [upgrade steps](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres.md#upgrade-a-310-database)
+  before reusing that ledger for application migrations.
 - Triggers refuse every `UPDATE` and `DELETE` of a stored event, but not
   `TRUNCATE` ([#79](https://github.com/jwilger/eventcore/issues/79)). Connect
   the application as a role that does not own the tables and holds no

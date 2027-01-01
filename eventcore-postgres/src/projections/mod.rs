@@ -49,15 +49,12 @@
 //! pins one and reads each page of events through another.
 //!
 //! Both migrations are idempotent and record themselves in
-//! `eventcore_projection_schema_versions`, apart from the SQLx ledger the event
-//! store uses. You create the read-model tables yourself.
+//! `eventcore_projection_schema_versions`, separate from both the event-store
+//! and application ledgers. You create the read-model tables yourself.
 //!
-//! Each `migrate` issues `CREATE TABLE IF NOT EXISTS` for that ledger before it
-//! checks whether anything is left to apply, so it fails for a role that may
-//! not create tables in the schema even when the migration is already applied
-//! ([#143](https://github.com/jwilger/eventcore/issues/143)). With a restricted
-//! application role, call both from the deploy step under a role that owns the
-//! schema, not at application start.
+//! Install as the owner in a deploy step. Repeating either migration on a
+//! current schema requires only schema `USAGE` and `SELECT` on that ledger.
+//! A transaction-scoped advisory lock serializes the checks and installations.
 //!
 //! Once the migrations have run, the application role needs these grants.
 //! The source migration installs a trigger that runs as the appending role, so

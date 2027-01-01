@@ -141,12 +141,9 @@ impl PostgresProjectionSource {
     /// every event already stored, and installs a trigger on
     /// `eventcore_events` that assigns positions to new events. It is recorded
     /// in `eventcore_projection_schema_versions`, apart from the SQLx ledger,
-    /// and changes nothing when already applied. The connecting role must be
-    /// allowed to create tables even then, because the ledger table is created
-    /// with `CREATE TABLE IF NOT EXISTS` before the check
-    /// ([#143](https://github.com/jwilger/eventcore/issues/143)); calling it on every
-    /// start is safe only under such a role. The event store's own migrations
-    /// must have run first.
+    /// and changes nothing when already applied. Install as the owner after
+    /// migrating the event store. On a current schema only `USAGE` on the
+    /// schema and `SELECT` on the projection ledger are needed.
     ///
     /// Three consequences deserve planning:
     ///

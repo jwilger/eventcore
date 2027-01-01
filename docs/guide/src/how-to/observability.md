@@ -97,6 +97,12 @@ leadership.
 | `[sqlite] spawn_blocking task failed` | ERROR | `error`, `operation` |
 | `[sqlite.coordination_guard] lock poisoned, cannot release leadership` (in-memory coordination only) | ERROR | `subscription` |
 
+The PostgreSQL [event-store migrator](postgres.md#when-to-run-them) emits
+`waiting for the EventCore event-store migration lock` at INFO **before**
+requesting its transaction-scoped advisory lock. The projection migrator logs
+`waiting for the EventCore projection migration lock` with `component` at the
+same point. Neither message implies contention or a stalled startup.
+
 Reads through `read_stream_after`, which snapshot-enabled commands use, log
 nothing. Do not count appends as events written: an empty append checks
 versions without recording an event.

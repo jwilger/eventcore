@@ -16,7 +16,9 @@ use eventcore::postgres::projections::{
     DeliverySourceId, PostgresProjectionConfig, PostgresProjectionSource, PostgresProjectionStore,
     ProjectionRunOutcome, reset_and_replay_transactional_projection,
 };
-use eventcore::postgres::{MaxConnections, PostgresConfig, PostgresEventStore};
+use eventcore::postgres::{
+    MaxConnections, PostgresCheckpointStore, PostgresConfig, PostgresEventStore,
+};
 use eventcore::{
     CommandError, ProjectionConfig, ProjectionError, RetryPolicy, execute, run_projection,
 };
@@ -322,35 +324,70 @@ async fn share_the_migration_ledger(database_url: String) -> Result<(), Box<dyn 
         .await?;
     let store = PostgresEventStore::from_pool(pool.clone());
 
-    // Given: EventCore's migrations applied, and a second, idempotent call
-    store.try_migrate().await?;
-    store.try_migrate().await?;
+    // Given: an application owns SQLx's ledger, including a version numbered 1.
+    let _ = sqlx::raw_sql(
+        "CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, description TEXT NOT NULL, \
+         installed_on TIMESTAMPTZ DEFAULT NOW(), success BOOLEAN NOT NULL, checksum BYTEA NOT NULL, execution_time BIGINT NOT NULL); \
+         INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+         VALUES (1, 'create catalog', TRUE, '\\x00', 0)",
+    ).execute(&pool).await?;
 
-    // When: an application migration is recorded in the same SQLx ledger
+    // When: the two migration sets alternate in the same schema.
+    store.try_migrate().await?;
     let _ = sqlx::query(
         "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
-         VALUES (20260101000000, 'create catalog', TRUE, '\\x00', 0)",
+         VALUES (20260101000000, 'extend catalog', TRUE, '\\x01', 0)",
     )
     .execute(&pool)
     .await?;
+    store.try_migrate().await?;
 
-    // Then: EventCore's migrator no longer recognises the history
-    let error = store
-        .try_migrate()
-        .await
-        .expect_err("a foreign version in the ledger is rejected");
-    assert!(error.to_string().contains("20260101000000"));
+    // Then: the application sees only its own rows, with the original checksums.
+    let rows: Vec<(i64, Vec<u8>)> =
+        sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(rows, [(1, vec![0]), (20260101000000, vec![1])]);
+    acquire_dune(&store).await?;
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_migrator_rejects_a_ledger_it_shares_with_other_migrations() {
+async fn the_migrator_leaves_application_versions_alone() {
     let Some(database) = TestDatabase::create().await else {
         return;
     };
     let outcome = share_the_migration_ledger(database.url()).await;
     database.drop_database().await;
-    outcome.expect("a shared migration ledger is rejected");
+    outcome.expect("the migration ledgers are independent");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn constructing_a_checkpoint_store_does_not_migrate() {
+    let Some(database) = TestDatabase::create().await else {
+        return;
+    };
+    // Given: a completely empty database.
+    let pool = PgPoolOptions::new()
+        .connect(&database.url())
+        .await
+        .expect("connect");
+    // When: constructing checkpoint stores through both connection constructors.
+    let defaults = PostgresCheckpointStore::new(database.url()).await;
+    let configured =
+        PostgresCheckpointStore::with_config(database.url(), PostgresConfig::default()).await;
+    // Then: no tables or migration ledgers have appeared.
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT tablename::text FROM pg_tables WHERE schemaname = current_schema()",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("tables");
+    pool.close().await;
+    database.drop_database().await;
+    let _ = defaults.expect("default");
+    let _ = configured.expect("configured");
+    assert_eq!(tables, Vec::<String>::new());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -452,6 +489,9 @@ async fn run_as_an_application_role(
     assert!(is_store_failure(&acquire_dune(&store).await));
 
     // When: it receives the projection grants as well
+    let (projection_grants, startup_grants) = projection_grants
+        .split_once("-- ANCHOR: event_store_startup")
+        .ok_or("grants.sql has optional ledger grants")?;
     let _ = sqlx::raw_sql(projection_grants).execute(&owner).await?;
 
     // Then: commands, a projection with its checkpoint and leadership lock,
@@ -515,9 +555,19 @@ async fn run_as_an_application_role(
     assert_eq!(sqlstate(delete).as_deref(), Some("42501"));
     assert_eq!(sqlstate(truncate).as_deref(), Some("42501"));
 
-    // And: it cannot migrate, so migrations run under the owning role
-    let migrate = store.try_migrate().await;
-    assert!(migrate.is_err());
+    // Without ledger grants the constructor still connects and migration
+    // errors identify the destination and retain the permission failure.
+    let checkpoints = PostgresCheckpointStore::new(database.url_as(role, "app")).await?;
+    assert!(matches!(destination.migrate().await,
+        Err(eventcore::postgres::projections::TransactionalProjectionError::MigrationFailed { source })
+            if source.as_database_error().and_then(|error| error.code()).as_deref() == Some("42501")));
+    // And: with read-only access to the ledgers the role can check startup
+    // without CREATE, including on a connection built by the checkpoint store.
+    let _ = sqlx::raw_sql(startup_grants).execute(&owner).await?;
+    store.try_migrate().await?;
+    source.migrate().await?;
+    destination.migrate().await?;
+    checkpoints.try_migrate().await?;
     pool.close().await;
     owner.close().await;
     Ok(())

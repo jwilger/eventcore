@@ -305,13 +305,19 @@ Opening the store goes in `src/postgres_store.rs`:
 ```
 
 `PostgresEventStore::new` takes a connection URL of the form
-`postgres://user:password@host:port/database` and builds a connection pool,
-of at most ten connections by default. `try_migrate` applies the schema
-migrations bundled with the crate and skips those already applied, so it too
-belongs in application startup. It records them in sqlx's default migrations
-table, which clashes with an application that runs its own sqlx migrations in
-the same schema ([#86](https://github.com/jwilger/eventcore/issues/86)). The
-schema includes triggers that refuse any `UPDATE` or `DELETE` on stored
+`postgres://user:password@host:port/database` and builds a connection pool
+of at most ten connections by default. It does not create tables. The next
+line, `try_migrate`, applies the bundled migrations and skips those already
+applied. This example uses the database owner on a disposable server. In
+production, [apply changes as the owner](../how-to/postgres.md#when-to-run-them)
+before starting the service with a restricted role.
+
+After 3.1.0, EventCore records its migrations in `eventcore_schema_versions`,
+leaving your application's SQLx ledger alone. If you already ran the tutorial
+with 3.1.0, follow the [upgrade steps](../how-to/postgres.md#upgrade-a-310-database)
+before reusing that database.
+
+The schema includes triggers that refuse any `UPDATE` or `DELETE` on stored
 events, though not `TRUNCATE`
 ([#79](https://github.com/jwilger/eventcore/issues/79)); the SQLite store has
 no such protection at all
