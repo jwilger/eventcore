@@ -222,9 +222,10 @@ work. They go in `src/desk_test.rs`:
 {{#include ../../../../eventcore-examples/tests/library/desk_test.rs:reserves}}
 ```
 
-Both tests wait with `eventually` before asking the catalog, and a person at
-the desk is in the same position: an answer from a read model can trail the
-command that caused it by a poll interval.
+Both tests use `eventually` to wait for the expected answer from the tables.
+They check that both workers are still running on every poll, so a stopped
+worker fails the test without waiting for the timeout. The timeout is a test
+limit, not a promise about how quickly the desk answers.
 
 `cargo test` now runs thirty-one tests:
 
@@ -262,8 +263,8 @@ copy-7  Dune  reserved
 
 Nobody typed a request to reserve the copy. The automation ran in the
 background after the return, and the projector recorded its `CopyReserved`
-event in the catalog table; both happen within a fraction of a second, so a
-`catalog` typed by hand sees the result.
+event in the catalog table. The updates can take several polls. If `catalog`
+still shows the previous state, ask again after the workers catch up.
 
 Stop it with Ctrl-D and start it again. The directory `library-data` holds
 both files, so the catalog answers immediately and the events still decide:

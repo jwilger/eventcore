@@ -77,8 +77,11 @@ Add the chapter's modules to `src/lib.rs`:
 {{#include ../../../../eventcore-examples/tests/library/main.rs:lib_ch5}}
 ```
 
-One of this chapter's tests waits for work that happens on another task. The
-helper it uses goes in `src/eventually.rs`:
+One of this chapter's tests waits for work that happens on another task. It
+checks the result repeatedly and returns as soon as it is ready. The 15-second
+timeout allows for slow disk writes in later chapters and bounds the wait even
+if a check itself stalls while awaiting a result. It cannot interrupt blocking
+code. Put the helper in `src/eventually.rs`:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/library/eventually.rs:eventually}}

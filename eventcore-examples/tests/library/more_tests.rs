@@ -492,6 +492,55 @@ async fn the_same_projector_runs_on_sqlite() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn eventually_allows_a_slow_projection_to_catch_up() {
+    // Given background work that is not visible for four seconds
+    let ready = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+
+    // When polling a condition, a slow write must not exhaust a fixed attempt count
+    crate::eventually::eventually(async || tokio::time::Instant::now() >= ready).await;
+
+    // Then the successful check, not a sleep alone, completed the wait
+    assert!(tokio::time::Instant::now() >= ready);
+}
+
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "condition did not become true within 15 seconds")]
+async fn eventually_bounds_even_a_stalled_check() {
+    // Given a condition that never returns, the deadline must still end the wait
+    crate::eventually::eventually(async || {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        true
+    })
+    .await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "desk worker stopped")]
+async fn a_stopped_desk_projection_is_not_mistaken_for_a_slow_write() {
+    use eventcore_types::ProjectorCoordinator;
+
+    // Given another process already leading the desk's projector
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let store = open_sqlite(&dir.path().join("events.db"))
+        .await
+        .expect("open");
+    let _leader = store
+        .try_acquire("library-tables")
+        .await
+        .expect("leadership");
+
+    // When a second desk starts and its projector exits
+    let desk = Desk::open(dir.path()).await.expect("the desk opens");
+
+    // Then the test reports the stopped worker, not a timeout
+    crate::eventually::eventually(async || {
+        desk.assert_running();
+        false
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn the_desk_answers_input_it_cannot_use_without_executing_anything() {
     // Given a desk

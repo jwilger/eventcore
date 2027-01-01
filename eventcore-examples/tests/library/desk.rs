@@ -74,6 +74,17 @@ impl Desk {
         })
     }
 
+    /// A stopped worker cannot make further progress while the tests wait.
+    #[cfg(test)]
+    pub(crate) fn assert_running(&self) {
+        for task in &self.background {
+            assert!(
+                !task.is_finished(),
+                "desk worker stopped; check its error above"
+            );
+        }
+    }
+
     /// Stop the background work and wait for it to let go of the store.
     pub async fn close(self) {
         for task in self.background {
