@@ -61,7 +61,7 @@ run_projection(projector, &backend, config)
 
 - `try_acquire(subscription_name)` → Guard or error
 - Non-blocking (ADR-028): returns immediately, caller decides what to do on failure
-- Guard released on drop
+- `release(guard).await` before returning success or error; a release failure warns without replacing the result. Guard drop is the cancellation fallback and can take time to reach a remote server.
 
 ### Subscription Filtering (EventFilter)
 

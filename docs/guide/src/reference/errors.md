@@ -98,7 +98,9 @@ constructor enforces.
 ### `ProjectionError`
 
 [`ProjectionError`](https://docs.rs/eventcore/3.1.0/eventcore/enum.ProjectionError.html) is returned by
-`run_projection`. It is defined in `eventcore`.
+`run_projection`. It is defined in `eventcore`. A failure to release
+leadership is not a `ProjectionError`: the runner [logs a warning](../how-to/observability.md#projections)
+and returns the original result.
 
 | Variant | Occurs when | Retried | What to do |
 | --- | --- | --- | --- |
@@ -140,7 +142,7 @@ schema's older word for a projector's checkpoint.
 | [`PostgresCheckpointError`](https://docs.rs/eventcore-postgres/3.1.0/eventcore_postgres/enum.PostgresCheckpointError.html) | `ConnectionFailed(sqlx::Error)` | `PostgresCheckpointStore::new` or `with_config` could not create the pool | No | Check the connection string and that the server is reachable |
 | `PostgresCheckpointError` | `DatabaseError(sqlx::Error)` | A checkpoint query failed, a stored position could not be decoded as a UUID, or the constructor failed to run the EventCore migrations. The constructor runs all of them, not a checkpoint-only migration ([#90]) | No | Read the wrapped error |
 | [`CoordinationError`](https://docs.rs/eventcore-postgres/3.1.0/eventcore_postgres/enum.CoordinationError.html) | `LeadershipNotAcquired { subscription_name }` | Another session holds the advisory lock for this projector | No | Treat as normal on a standby instance |
-| `CoordinationError` | `DatabaseError(sqlx::Error)` | `PostgresProjectorCoordinator::new` or `with_config` could not create the pool, no connection could be acquired from the pool, or the lock query failed. Through `run_projection` all three arrive as `ProjectionError::LeadershipError` ([#94]) | No | Read the wrapped error |
+| `CoordinationError` | `DatabaseError(sqlx::Error)` | Pool creation, connection acquisition, the lock query or explicit guard release failed. `run_projection` maps `try_acquire` errors to `ProjectionError::LeadershipError` ([#94]) but only warns on release errors | No | Read the wrapped error |
 
 `PostgresEventStore::migrate` and `ping` panic on failure; `try_migrate` and
 `try_ping` return the error. `eventcore-postgres` does not re-export `sqlx`,
@@ -187,7 +189,7 @@ caught up ([#87]), so no variant reports a cancelled run before then.
 
 | Variant | Occurs when | Retried | What to do |
 | --- | --- | --- | --- |
-| `LeadershipBusy` | Another process holds this projector's leadership lock | No | Treat as normal on a standby instance |
+| `LeadershipBusy` | Another session holds the projector's [shared lock](../how-to/postgres.md#projector-leadership) in the destination database, possibly for a legacy run or a reset | No | Treat as normal on a standby instance |
 | `LeadershipLost { source }` | The runner could not obtain the leader session, acquire the lock, begin a transaction or roll back. A final release failure only logs a warning; it does not replace the run result | No | Check pool capacity and connectivity, then run again |
 | `Source { source }` | The event source could not provide a page or a high-water mark | No | Run again |
 | `Decode { position, source }` | `PostgresProjector::decode` returned an error for a selected event | No | Fix `decode` or the stored payload, then run again |
@@ -211,7 +213,7 @@ by `reset_and_replay_transactional_projection`. Both enums are
 
 | Type | Variant | Occurs when | What to do |
 | --- | --- | --- | --- |
-| `ProjectionResetError` | `Busy` | Another invocation holds this projector's leadership | Stop the running projection first |
+| `ProjectionResetError` | `Busy` | Another run (legacy or transactional) or reset holds the same name in the destination database | Stop the running projection first |
 | `ProjectionResetError` | `LeadershipLost { source }` | The leader session was lost while starting, rolling back, or releasing the reset. It can occur after the reset committed | Do not assume the reset rolled back. Check the read model and progress |
 | `ProjectionResetError` | `SourceIdentityMismatch { .. }` | Stored progress belongs to a different delivery source | Correct the configured source |
 | `ProjectionResetError` | `SelectionIdentityMismatch { .. }` | Stored progress belongs to a different selection | Correct the selection ID |

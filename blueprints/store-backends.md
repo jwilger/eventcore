@@ -56,8 +56,8 @@ A per-row/per-event decode failure is yielded as `EventStoreError::Deserializati
 - Database triggers enforce immutability (reject UPDATE/DELETE)
 - Version checking via session-level config + trigger (atomic within transaction)
 - Advisory locks (`pg_try_advisory_lock`) for distributed projector coordination
-- FNV-1a hash of subscription name for lock key
-- Guard releases lock via `pg_advisory_unlock()` on drop
+- Both runners and reset use the FNV-1a hash of `eventcore:transactional-projection:` plus the name in the same database. Stop 3.1.0 legacy processes before migrating; their key lacks the prefix.
+- Await `CoordinationGuard::release()` for a confirmed unlock. On cancellation, dropping the guard discards the session; PostgreSQL releases the lock when it detects disconnection.
 
 **Files:** `eventcore-postgres/src/lib.rs`
 

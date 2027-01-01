@@ -290,7 +290,7 @@ async fn contend_for_leadership(database_url: String) -> Result<(), Box<dyn Erro
     assert_eq!(*applied.lock().expect("counter lock"), 0);
 
     // And: once the leader lets go, the projector runs here
-    drop(leadership);
+    leadership.release().await?;
     run_projection(
         CatalogProjector::new(&catalog, &applied),
         &store,
@@ -298,10 +298,12 @@ async fn contend_for_leadership(database_url: String) -> Result<(), Box<dyn Erro
     )
     .await?;
     assert_eq!(*applied.lock().expect("counter lock"), 4);
+    // A separate session can take over as soon as the batch returns.
+    let _successor = other_process.try_acquire("catalog").await?;
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn one_process_at_a_time_leads_a_projector() {
     let Some(database) = TestDatabase::create().await else {
         return;

@@ -1080,8 +1080,9 @@ impl<T: CheckpointStore + Sync> CheckpointStore for &T {
 ///   free. `run_projection` calls it once and returns an error if it fails,
 ///   and the caller decides whether to exit, or to sleep and try again as a
 ///   standby.
-/// - **Release on drop.** Dropping the guard ends leadership, after which the
-///   name can be acquired again.
+/// - **Release.** After [`release`](Self::release) succeeds the name is
+///   available again. Dropping the guard without awaiting release must
+///   also relinquish leadership, but remote cleanup can take time.
 /// - **Release on death.** If the holder's process dies without running
 ///   `Drop`, the storage must release the lock itself, as a database session
 ///   lock or an operating-system file lock does. A row that says "taken"
@@ -1095,10 +1096,9 @@ impl<T: CheckpointStore + Sync> CheckpointStore for &T {
 /// PostgreSQL backend uses a session advisory lock that reaches every process
 /// connected to the database, and the filesystem backend an operating-system
 /// file lock that reaches every process on the same machine using the
-/// directory, and no process on another machine. On a current-thread Tokio
-/// runtime the PostgreSQL guard may still hold the lock for a moment after
-/// it is dropped, and dropping it outside a Tokio runtime can panic
-/// ([#91](https://github.com/jwilger/eventcore/issues/91)).
+/// directory, and no process on another machine. On PostgreSQL, await
+/// `release` for immediate handoff: after cancellation, PostgreSQL has to
+/// notice the session ended before another runner can acquire the name.
 ///
 /// The `backend_contract_tests!` macro in `eventcore-testing` checks the
 /// first three guarantees through a single coordinator value in one process.
@@ -1193,6 +1193,23 @@ pub trait ProjectorCoordinator {
         &self,
         subscription_name: &str,
     ) -> impl Future<Output = Result<Self::Guard, Self::Error>> + Send;
+
+    /// Relinquishes leadership before the runner returns, even on an error.
+    ///
+    /// The default drops a synchronous guard. Override this when the store
+    /// needs an acknowledgement, and forward it when wrapping a coordinator.
+    /// Cancellation can drop the guard or this future at any point.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if release could not be confirmed. `run_projection`
+    /// logs the error without changing the outcome of the run.
+    fn release(&self, guard: Self::Guard) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async move {
+            drop(guard);
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]

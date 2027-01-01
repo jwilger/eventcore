@@ -64,6 +64,16 @@ at startup, not when an event is missed. Use [transactional projections](#transa
 and [replay into an empty model](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres-transactional-projections.md#move-from-run_projection)
 instead of copying a legacy checkpoint.
 
+Stop legacy 3.1.0 runners before upgrading: they use a different advisory
+lock. Both runners now exclude each other for a given projector name when
+legacy coordination uses the transactional **destination** database and
+the leader session is alive. Losing that session does not stop legacy work
+on other connections ([#204](https://github.com/jwilger/eventcore/issues/204)).
+Use direct connections or session pooling. Checkpoints remain independent.
+If you acquire leadership yourself, await `guard.release()` for a confirmed
+handoff. Dropping the guard closes the session; a successor may have to
+retry until PostgreSQL notices the disconnect.
+
 ## Configuration
 
 `PostgresEventStore::with_config` takes a `PostgresConfig` with the three pool

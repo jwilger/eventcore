@@ -162,6 +162,12 @@ has public fields and implements `Default`.
 re-export ([#85](https://github.com/jwilger/eventcore/issues/85)).
 [Run on PostgreSQL](../how-to/postgres.md) shows the full setup.
 
+For [projector leadership](../how-to/postgres.md#projector-leadership),
+connect directly or use session pooling, never transaction pooling. The
+legacy coordinators, transactional runner and resets lock the same projector
+name only within one database. For transactional operations that database
+is the destination (`PostgresProjectionStore`), not necessarily the source.
+
 ### `PostgresProjectionConfig`
 
 [`PostgresProjectionConfig::new(selection)`](https://docs.rs/eventcore-postgres/3.1.0/eventcore_postgres/projections/struct.PostgresProjectionConfig.html)

@@ -250,9 +250,10 @@ has no counterpart. See
 
 **Leadership.** The right to run a projector under its name, which
 `run_projection` acquires through a leadership lock before it reads anything.
-A second runner for the same name gets `ProjectionError::LeadershipError`. How
-far the lock reaches depends on the backend. See
-[Projections](../concepts/projections.md#leadership).
+A competing `run_projection` gets `ProjectionError::LeadershipError`. How
+far the lock reaches depends on the [backend](../concepts/projections.md#leadership).
+On PostgreSQL the transactional runner and resets share that lock in the
+same database, but not the legacy checkpoint.
 
 **Mapping.** In the experimental modeling layer, a named function from one or
 more source fields to one target field, which the model check reads. See

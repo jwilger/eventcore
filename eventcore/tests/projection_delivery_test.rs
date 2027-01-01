@@ -223,10 +223,19 @@ impl EventReader for UnreliableSaves {
 }
 
 impl ProjectorCoordinator for UnreliableSaves {
-    type Error = <InMemoryEventStore as ProjectorCoordinator>::Error;
+    type Error = std::io::Error;
     type Guard = <InMemoryEventStore as ProjectorCoordinator>::Guard;
     async fn try_acquire(&self, name: &str) -> Result<Self::Guard, Self::Error> {
-        self.store.try_acquire(name).await
+        self.store
+            .try_acquire(name)
+            .await
+            .map_err(std::io::Error::other)
+    }
+
+    async fn release(&self, guard: Self::Guard) -> Result<(), Self::Error> {
+        tokio::task::yield_now().await;
+        drop(guard);
+        Err(std::io::Error::other("unlock acknowledgement lost"))
     }
 }
 
@@ -248,6 +257,51 @@ impl CheckpointStore for UnreliableSaves {
             .save(name, position)
             .await
             .map_err(std::io::Error::other)
+    }
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn leadership_release_is_awaited_without_replacing_success_or_failure() {
+    for failures in [0, usize::MAX] {
+        // Given a coordinator that cannot confirm the unlock,
+        let backend = UnreliableSaves {
+            store: history(false, 0, 1).await,
+            attempts: Default::default(),
+            failures,
+        };
+        // When the batch succeeds or runs out of checkpoint retries,
+        let result = run_projection(
+            Accounts::default(),
+            &backend,
+            batch().poll_failure_backoff(std::time::Duration::ZERO),
+        )
+        .await;
+        // Then the warning is already visible and the original outcome survives.
+        if failures == 0 {
+            result.expect("successful batch");
+        } else {
+            assert!(
+                result
+                    .expect_err("save failure")
+                    .to_string()
+                    .contains("checkpoint unavailable")
+            );
+        }
+        logs_assert(|lines| {
+            let warnings = lines
+                .iter()
+                .filter(|line| {
+                    line.contains("failed to release projection leadership")
+                        && line.contains("unlock acknowledgement lost")
+                })
+                .count();
+            if warnings == if failures == 0 { 1 } else { 2 } {
+                Ok(())
+            } else {
+                Err(format!("unexpected release warning count: {warnings}"))
+            }
+        });
     }
 }
 

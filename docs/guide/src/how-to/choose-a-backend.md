@@ -20,7 +20,7 @@ write at once, and how much of the projection machinery comes with the store.
 | Writers | one process | use one connection | many processes | one process per directory; clones merge through git |
 | How writes are ordered | one mutex | one connection behind a mutex | a transaction holding one advisory lock per stream | one append lock, plus an exclusive lock on the directory |
 | Checkpoints and projector leadership | on the store | on the store | on the store | separate types |
-| One projector leader across processes | no | yes, for one database path on one machine | yes | yes, on one machine |
+| One projector leader across processes | no | yes, for one database path on one machine | yes, in one database with dedicated sessions | yes, on one machine |
 | Command-state snapshots | yes, lost at exit | yes | yes | yes, local to one clone |
 | Schema setup | none | `migrate()` | `try_migrate()` | none |
 | Stored events protected from edits | not applicable | no ([#89]) | triggers refuse `UPDATE` and `DELETE`, not `TRUNCATE` ([#79]) | content hash checked on read |
@@ -70,9 +70,10 @@ writers](sqlite.md#use-one-connection-for-writes).
 
 [`PostgresEventStore`][postgres-store] is the backend for a service that runs
 as more than one process. Commands on different streams commit concurrently,
-commands on the same stream queue on an advisory lock, and projector
-leadership holds across every process connected to the database. It is also
-the only backend with
+commands on the same stream queue on an advisory lock, and
+[projector leadership](postgres.md#projector-leadership) spans processes
+using the same database over direct or session-pooled connections. It is
+also the only backend with
 [transactional projections](postgres-transactional-projections.md), which
 commit a read-model change and the projector's progress in one transaction.
 

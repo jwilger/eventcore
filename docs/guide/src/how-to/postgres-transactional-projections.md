@@ -42,10 +42,12 @@ earlier events were missed.
    the destination. Check the backfill order against your model's needs.
 2. Port `apply` to `PostgresProjector`, using the supplied transaction for
    every read-model change. Keep non-repeatable external effects out of replay.
-3. Stop the old runner on all instances before transferring ownership. The two
-   runners use different locks and progress tables. Use a new projector name
-   and empty tables, or [reset and replay](#reset-and-replay) an existing
-   transactional projection. Do not replay over the legacy model's contents.
+3. Stop all legacy instances before upgrading. The 3.1.0 legacy runner used
+   an unprefixed lock key and cannot exclude the new runner. Even where the
+   runners now [share a lock](#leadership-and-connections), they keep separate
+   progress. Use a new projector name and empty tables, or
+   [reset and replay](#reset-and-replay) an existing transactional projection.
+   Do not replay over the legacy model's contents.
 4. Run a batch from the beginning, check the rebuilt data, then switch reads
    to it and start continuous processing. The legacy UUID checkpoint stays
    unused. Batch catch-up covers the frontier at the start of that batch.
@@ -325,10 +327,10 @@ nothing to do afterwards sets `type AfterCommit = NoopAfterCommit`.
 
 ## Leadership and connections
 
-One runner at a time may project under a given name. The runner holds a
-session advisory lock, derived from the projector name, on one connection
-from the destination pool and runs every read-model transaction on that
-connection. Losing that session loses both the lock and the ability to write.
+One runner at a time may project under a given name in a destination
+database. The runner holds a session advisory lock on one connection from
+the destination pool and runs every read-model transaction on that connection.
+Losing that session loses both the lock and the ability to write.
 A failed `BEGIN` or rollback reports `LeadershipLost`; a lost commit
 acknowledgement reports `CommitIndeterminate`.
 
@@ -339,7 +341,7 @@ and returns the original result, including any counts. Do not replay a
 completed batch because of that warning. A broken connection is discarded;
 PostgreSQL may take time to notice the disconnect and release its lock.
 
-A second runner for the same name gets
+A competing transactional runner for the same name gets
 `TransactionalProjectionError::LeadershipBusy` at once, so instances that
 lose need a
 [standby loop](projections-in-production.md#run-more-than-one-instance), as
@@ -351,8 +353,11 @@ plus your own queries on that pool, and connect it directly or through a
 pooler in session mode, as for
 [`run_projection`](postgres.md#size-it-for-what-holds-connections).
 
-The lock does not exclude a legacy runner. Follow the
-[migration steps](#move-from-run_projection) before switching runners.
+The runner and both reset operations use the [same advisory key](postgres.md#projector-leadership)
+as `PostgresEventStore` and `PostgresProjectorCoordinator`. A legacy runner
+holding the same name in the destination database blocks a transactional run
+(`LeadershipBusy`) or reset (`ProjectionResetError::Busy`). Sharing only the
+source database does not coordinate them.
 
 ## Monitor progress
 
@@ -382,7 +387,8 @@ To rebuild a read model, for example after changing its schema, implement
 [`reset_and_replay_transactional_projection`][reset-and-replay] acquires
 leadership, runs your reset and deletes the progress row in one transaction,
 and then runs the projector from the first event without releasing leadership
-in between, so no other runner can project into the half-empty tables.
+in between, so no other runner using that name and lock in the destination
+can project into the half-empty tables.
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_backends/postgres_projections.rs:reset_and_replay}}

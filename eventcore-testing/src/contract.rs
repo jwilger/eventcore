@@ -2675,11 +2675,8 @@ where
     Ok(())
 }
 
-/// Checks that dropping the guard releases leadership, so that the same name
-/// can be acquired again.
-///
-/// The guard is dropped in the normal way. A process that dies without running
-/// `Drop` is outside what this test can show.
+/// Checks immediate handoff after explicit release and eventual handoff
+/// after dropping a guard. Process death without `Drop` is not simulated.
 pub async fn test_coordination_leadership_released_on_guard_drop<F, C>(
     make_coordinator: F,
 ) -> ContractTestResult
@@ -2694,30 +2691,37 @@ where
     // Given: A unique subscription name
     let subscription_name = format!("contract::{}::{}", SCENARIO, Uuid::now_v7());
 
-    // And: First instance acquires leadership, then drops the guard
-    {
-        let _first_guard = coordinator
-            .try_acquire(&subscription_name)
-            .await
-            .map_err(|_| {
-                ContractTestFailure::assertion(
-                    SCENARIO,
-                    "first instance failed to acquire leadership",
-                )
-            })?;
-        // Guard is dropped here when scope ends (simulates process exit/crash)
+    // When: The owner waits for an acknowledged release
+    let guard = coordinator
+        .try_acquire(&subscription_name)
+        .await
+        .map_err(|_| ContractTestFailure::assertion(SCENARIO, "first acquisition failed"))?;
+    coordinator
+        .release(guard)
+        .await
+        .map_err(|_| ContractTestFailure::assertion(SCENARIO, "explicit release failed"))?;
+
+    // Then: The next attempt must succeed immediately.
+    let successor = coordinator
+        .try_acquire(&subscription_name)
+        .await
+        .map_err(|_| {
+            ContractTestFailure::assertion(SCENARIO, "name still held after explicit release")
+        })?;
+
+    // And: A cancelled owner's disconnect may take time to reach a server.
+    drop(successor);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if coordinator.try_acquire(&subscription_name).await.is_ok() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(ContractTestFailure::assertion(
+                SCENARIO,
+                "name still held after guard drop",
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-
-    // When: Second instance attempts to acquire leadership after first guard dropped
-    let second_result = coordinator.try_acquire(&subscription_name).await;
-
-    // Then: Second acquisition succeeds (leadership was released)
-    if second_result.is_err() {
-        return Err(ContractTestFailure::assertion(
-            SCENARIO,
-            "expected second instance to acquire leadership after first guard dropped, but try_acquire failed - leadership should be released when guard is dropped",
-        ));
-    }
-
-    Ok(())
 }

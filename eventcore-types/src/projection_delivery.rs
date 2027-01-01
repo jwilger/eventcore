@@ -89,8 +89,9 @@ delivery_identity!(
     "The identity of a transactional projector.\n\n\
      A transactional runner stores the projector's progress and takes its leadership lock under \
      this name, as the polling runner does with \
-     [`Projector::name`](crate::Projector::name). Two projectors with the same name share \
-     progress and exclude each other."
+     [`Projector::name`](crate::Projector::name). Transactional runners using the same name \
+     and progress table share progress. PostgreSQL legacy and transactional runners share \
+     the leadership lock in the same destination database, but not progress."
 );
 delivery_identity!(
     ProjectionSelectionId,

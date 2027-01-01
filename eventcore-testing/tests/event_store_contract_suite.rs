@@ -6,12 +6,12 @@
 use eventcore_memory::InMemoryEventStore;
 use eventcore_testing::contract::{
     backend_contract_tests, test_command_state_snapshot_round_trip_and_monotonic,
-    test_empty_append_validates_versions, test_positioned_decode_failure,
-    test_selected_decode_failure,
+    test_coordination_leadership_released_on_guard_drop, test_empty_append_validates_versions,
+    test_positioned_decode_failure, test_selected_decode_failure,
 };
 use eventcore_types::{
     Event, EventFilter, EventPage, EventReader, EventStore, EventStoreError, EventStream,
-    EventStreamSlice, StreamId, StreamPosition, StreamWrites,
+    EventStreamSlice, ProjectorCoordinator, StreamId, StreamPosition, StreamWrites,
 };
 
 backend_contract_tests! {
@@ -26,6 +26,32 @@ async fn positioned_decode_failure() {
     test_positioned_decode_failure(InMemoryEventStore::new)
         .await
         .expect("positioned decode failure");
+}
+
+struct DelayedDisconnect(std::sync::atomic::AtomicUsize);
+
+impl ProjectorCoordinator for DelayedDisconnect {
+    type Guard = ();
+    type Error = std::io::Error;
+
+    async fn try_acquire(&self, _: &str) -> Result<Self::Guard, Self::Error> {
+        // First two attempts model immediate, acknowledged handoff. On the
+        // third, the server has not noticed an unacknowledged disconnect.
+        if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2 {
+            return Err(std::io::Error::other("still held"));
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn coordination_contract_allows_a_delayed_disconnect() {
+    // Given a backend that briefly retains the lock after cancellation,
+    let factory = || DelayedDisconnect(Default::default());
+    // When checking release, only explicit handoff must be immediate.
+    test_coordination_leadership_released_on_guard_drop(factory)
+        .await
+        .expect("the next retry should acquire leadership");
 }
 
 struct ReversedConflict(InMemoryEventStore);

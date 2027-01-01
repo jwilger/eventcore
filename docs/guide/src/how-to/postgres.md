@@ -194,8 +194,7 @@ until it sees an empty page. With sustained writes that may never happen.
 ```
 
 The checkpoint is a row in `eventcore_subscription_versions` keyed by the
-projector's name. Leadership is exclusive across every process connected to
-the database, and a runner that finds the lock taken returns
+projector's name. A legacy runner that finds the name locked returns
 `ProjectionError::LeadershipError` at once.
 
 ```rust,ignore
@@ -203,8 +202,8 @@ the database, and a runner that finds the lock taken returns
 ```
 
 The same error comes back, after `acquire_timeout`, when the pool had no
-connection to take the lock on, and the two cases cannot be told apart
-([#94]). When several instances each start every projector, all but one get
+connection to take the lock on. The variant does not distinguish these
+cases ([#94]). When several instances each start every projector, all but one get
 this error and must try again later, or the projector stops for good when the
 leader exits;
 [Run projections in production](projections-in-production.md#run-more-than-one-instance)
@@ -212,10 +211,40 @@ shows the standby loop. If the leader crashes, PostgreSQL releases the lock
 when it ends the dead session, which after a network partition depends on the
 server's TCP keepalive settings.
 
-Run projections on a multi-threaded Tokio runtime, where the lock is released
-before `run_projection` returns. On a current-thread runtime the release is
-only scheduled, so a runner that retries immediately may find its own
-previous lock still held ([#91]).
+### Projector leadership
+
+`PostgresEventStore` and `PostgresProjectorCoordinator` use the same session
+advisory lock as the transactional runner and its reset operations. The
+single `bigint` key is the 64-bit FNV-1a hash of the UTF-8 string formed by
+prefixing the projector name with `eventcore:transactional-projection:`.
+Same-name runners exclude one another only in the same database. The
+transactional runner locks its **destination**, so sharing just the event
+source is not enough. Use a direct connection or a
+[session-mode pooler](#size-it-for-what-holds-connections).
+
+The lock prevents a second acquisition only while the owning session lives.
+The legacy runner reads and saves checkpoints on other connections, so it
+can keep working if its leadership session dies and another runner takes
+its place ([#204](https://github.com/jwilger/eventcore/issues/204)). The
+transactional runner writes through the lock-owning session instead.
+
+**Stop all old legacy runners before upgrading.** In 3.1.0 they hashed the
+name without the prefix, so an old and a new runner could both take
+leadership. The transactional key has not changed. Sharing a lock does not
+share progress: [switching runners still requires replay](postgres-transactional-projections.md#move-from-run_projection).
+
+After acquiring leadership, `run_projection` awaits release before returning
+success or failure, even on a current-thread Tokio runtime. If you acquired
+the guard yourself, call `guard.release().await` to unlock explicitly and
+close its connection. A release error goes to the caller of
+`CoordinationGuard::release`; `run_projection` [logs a warning](observability.md#projections)
+and returns the original result.
+
+Cancelling the run or simply dropping the guard discards the connection
+synchronously instead of returning it to the pool. The guard spawns no
+unlock task and is safe to drop even when no Tokio runtime is running.
+PostgreSQL may not notice the disconnect immediately, so a standby may have
+to retry.
 
 `PostgresCheckpointStore` and `PostgresProjectorCoordinator` exist for code
 that calls those traits directly. Build the checkpoint store with
@@ -274,7 +303,7 @@ the server's log second.
 | The same on every event insert, with "permission denied for table" in the log | The role lacks a grant, most often `UPDATE` on `eventcore_events` ([#106]). | Grant it, as [described above](#give-the-application-a-restricted-role). |
 | The same on every command, right after deployment | The migrations have not run. The log says `relation "eventcore_events" does not exist`. | Run `try_migrate`. |
 | `CommandError::ConcurrencyError` on every execution of a command | A trigger or unique index of your own on `eventcore_events` refused the row. The store reports every SQLSTATE `23505` and `P0001` as `VersionConflict`, which `execute` retries until the policy is exhausted, a known defect ([#105]). | Read the `error` field of the logged `[postgres.version_conflict]` warning, which holds the database's message. |
-| `ProjectionError::LeadershipError` | Another runner leads this projector, or the pool had no connection to give. | Retry later; check pool size. |
+| `ProjectionError::LeadershipError` | Another session holds the lock, the pool was exhausted, or the lock request failed. | Retry later; check the message, connectivity and pool size. |
 | Commands time out while projectors run | Projectors hold their leadership connections and the pool is exhausted. | Raise `max_connections` or give projectors their own pool. |
 | SQLSTATE `P0002` from your own SQL | Something tried to `UPDATE` or `DELETE` an event. | Record a compensating event instead. |
 
@@ -290,7 +319,6 @@ and metrics, as [Observe execution](observability.md) shows.
 [#85]: https://github.com/jwilger/eventcore/issues/85
 [#86]: https://github.com/jwilger/eventcore/issues/86
 [#90]: https://github.com/jwilger/eventcore/issues/90
-[#91]: https://github.com/jwilger/eventcore/issues/91
 [#94]: https://github.com/jwilger/eventcore/issues/94
 [#95]: https://github.com/jwilger/eventcore/issues/95
 [#105]: https://github.com/jwilger/eventcore/issues/105

@@ -66,7 +66,18 @@ EventCore defines a ProjectorCoordinator trait as a fundamental part of the proj
 - No partition assignment or work distribution within a projector
 - No automatic failover orchestration (applications handle restarting projectors)
 - No monitoring or metrics (those are application concerns)
-- No leader handoff protocol (guard drop is sufficient)
+- No election protocol beyond acquiring the lock.
+
+**Release and handoff clarification (#91, #147).** Guard drop is crash and
+cancellation fallback, not confirmation of a remote unlock. `run_projection`
+awaits `ProjectorCoordinator::release` on both success and failure; cleanup
+errors warn without replacing the run result. The default drops a synchronous
+guard. PostgreSQL explicitly unlocks and closes the owning session; fallback
+discards the session without returning it to the pool. Both PostgreSQL
+runners and reset now use the transactional runner's namespaced key in the
+destination database. This prevents overlap there, not sequential processing
+from independent checkpoints. Stop pre-change legacy processes before
+upgrading; see [migration guidance](../guide/src/how-to/postgres-transactional-projections.md#move-from-run_projection).
 
 ## Rationale
 

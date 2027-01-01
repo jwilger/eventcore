@@ -54,6 +54,7 @@ and none of the three events, a known defect
 | WARN | `Poll failure reading events` | `projector`, `error`, `consecutive_failures`, `max_failures` | A read from the store failed |
 | WARN | `Retrying checkpoint save` | `projector`, `position`, `error`, `retry` | The runner will retry the save, not `apply` |
 | ERROR | `Checkpoint save retries exhausted` | `projector`, `position`, `error` | The runner stops without processing the next event |
+| WARN | `failed to release projection leadership` | `error` (display text) | The coordinator's `release` failed. The runner returns the original success or error |
 
 With `PostgresEventStore` the runner logs `run_projection on PostgreSQL is
 deprecated` at WARN with `projector` once per call, before acquiring leadership.
@@ -92,7 +93,6 @@ leadership.
 | `[<b>.append_events] appending events to <b>` | INFO | `stream_count`, `event_count` |
 | `[<b>.version_conflict] optimistic concurrency check failed` | WARN | `stream`, `expected`, `actual`; on PostgreSQL, `error` alone when the database reports the conflict |
 | `[postgres.database_error] database operation failed` | ERROR | `error`, `operation` |
-| `failed to release advisory lock on drop` (PostgreSQL) | WARN | `lock_key`, `error` |
 | `[sqlite.<operation>] ... failed`, one per failed database step | ERROR | `error` |
 | `[sqlite] spawn_blocking task failed` | ERROR | `error`, `operation` |
 | `[sqlite.coordination_guard] lock poisoned, cannot release leadership` (in-memory coordination only) | ERROR | `subscription` |

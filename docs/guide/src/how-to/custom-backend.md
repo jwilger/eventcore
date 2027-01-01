@@ -241,16 +241,24 @@ the run; a restart resumes from whatever `load` returns.
 {{#include ../../../../eventcore-examples/tests/guide_backends/custom_backend.rs:coordinator}}
 ```
 
-`try_acquire` either grants leadership of a projector name and returns a
-guard, or returns an error because another holder has it. It must not wait:
-the runner calls it once and gives up with
-`ProjectionError::LeadershipError` if it fails.
+`try_acquire` returns a guard or an error. Do not wait for another holder to
+let go. The runner tries once and maps both contention and a failed lock
+request to `ProjectionError::LeadershipError` ([#94]).
 
-Leadership ends when the guard is dropped. Release in `Drop`, and design for
-the case where `Drop` never runs because the process was killed: the storage
-system itself must release the lock, as it does a database session lock or
-an operating-system file lock. A row in a table that says "taken" stays
-taken after a crash.
+After acquiring leadership, `run_projection` awaits `backend.release(guard)`
+before returning either success or failure. The default implementation drops
+the guard synchronously, which is enough for `LedgerStore`. Override
+`ProjectorCoordinator::release` if unlocking takes asynchronous work. Return
+any error to the runner: it [logs a warning](observability.md#projections)
+without changing the run result. Forward `release` as well as `try_acquire`
+if you wrap such a coordinator.
+
+Cancellation can drop the guard without finishing `release`. Make `Drop`
+safe without a runtime or a spawned task. For example, [PostgreSQL](postgres.md#projector-leadership)
+discards the session rather than recycling a connection that may still hold
+the lock. The server can take time to notice. A killed process may never run
+`Drop`, so the storage system must also release the lock on its own. A row
+in a table that says "taken" stays taken after a crash.
 
 `LedgerStore`'s coordinator, like the in-memory store's, knows only about
 runners that share the same store value. If several processes can reach your
@@ -286,7 +294,7 @@ reads, `VersionConflict` for a stale expected version on any stream in the
 map, all-or-nothing multi-stream appends, errors for incompatible events in
 `read_stream` and `read_events`, paging and filtering, round trips for snapshots
 and checkpoints with no older snapshot replacing a newer one, and leadership
-that is granted once without blocking and released when the guard drops.
+that is granted once without blocking and can be acquired again after release.
 The suite also checks that an append with no events rejects a stale expected
 version and succeeds with current versions.
 
@@ -346,6 +354,7 @@ Last, run your application's commands and a projection on the store through
 [#67]: https://github.com/jwilger/eventcore/issues/67
 [#77]: https://github.com/jwilger/eventcore/issues/77
 [#88]: https://github.com/jwilger/eventcore/issues/88
+[#94]: https://github.com/jwilger/eventcore/issues/94
 [#95]: https://github.com/jwilger/eventcore/issues/95
 [#105]: https://github.com/jwilger/eventcore/issues/105
 [#107]: https://github.com/jwilger/eventcore/issues/107

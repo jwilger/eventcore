@@ -234,7 +234,8 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sqlx::types::Json;
 use sqlx_facade::{
-    Pool, Postgres, QueryBuilder, Row, Transaction, postgres::PgPoolOptions, query, query_scalar,
+    Connection, PgConnection, Pool, Postgres, QueryBuilder, Row, Transaction,
+    postgres::PgPoolOptions, query, query_scalar,
 };
 use thiserror::Error;
 use tracing::{error, info, instrument, warn};
@@ -1363,16 +1364,17 @@ impl CheckpointStore for PostgresCheckpointStore {
 /// Error returned by the PostgreSQL [`ProjectorCoordinator`] implementations
 /// and by the constructors of [`PostgresProjectorCoordinator`].
 ///
-/// `eventcore::run_projection` reports both variants as
-/// `ProjectionError::LeadershipError`, so through it a busy lock and a failed
-/// lock request cannot be told apart ([#94](https://github.com/jwilger/eventcore/issues/94)).
+/// On acquisition `eventcore::run_projection` reports both variants as
+/// `ProjectionError::LeadershipError`, so a busy lock and a failed request
+/// cannot be told apart ([#94](https://github.com/jwilger/eventcore/issues/94)).
+/// On release the runner logs a warning and preserves the run result.
 #[derive(Debug, Error)]
 pub enum CoordinationError {
     /// Another database session holds the advisory lock for
     /// `subscription_name`, so that projector is already running somewhere.
     ///
     /// This is the normal result on a standby instance. Try again later; the
-    /// lock frees when the leader's guard is dropped or its session ends.
+    /// lock frees when PostgreSQL unlocks it or ends the owning session.
     #[error(
         "leadership not acquired for subscription '{subscription_name}': another instance holds the lock"
     )]
@@ -1381,11 +1383,11 @@ pub enum CoordinationError {
         subscription_name: String,
     },
 
-    /// The lock could not be requested.
+    /// A database operation failed during setup, acquisition or release.
     ///
     /// [`PostgresProjectorCoordinator::new`] or `with_config` could not open
     /// its pool, no connection became free within the pool's acquire timeout,
-    /// or the lock query failed. Read the source error; an exhausted pool
+    /// or locking, unlocking or closing the session failed. Read the source error; an exhausted pool
     /// means it is too small for the projectors the process runs.
     #[error("database operation failed: {0}")]
     DatabaseError(#[source] sqlx::Error),
@@ -1399,23 +1401,15 @@ pub enum CoordinationError {
 /// that took it or when that session ends. The connection stays out of the
 /// pool for as long as the guard lives.
 ///
-/// Dropping the guard unlocks on that connection and returns it to the pool.
-/// How promptly depends on the Tokio runtime:
-///
-/// - On a multi-threaded runtime the unlock completes before `drop` returns.
-/// - On a current-thread runtime the unlock is only spawned as a task, so an
-///   immediate `try_acquire` for the same name can still find the lock held,
-///   and a task that never runs leaves it held until the connection closes.
-/// - Outside any Tokio runtime, `drop` panics.
-///
-/// The last two are tracked as [#91](https://github.com/jwilger/eventcore/issues/91). If the process dies, PostgreSQL
-/// releases the lock when it ends the dead session, which after a network
-/// partition depends on the server's TCP keepalive settings.
+/// Await [`release`](Self::release) for a confirmed handoff. `run_projection`
+/// does so before returning. Dropping the guard instead discards its session,
+/// even outside Tokio. PostgreSQL then releases the lock when it detects the
+/// disconnect, which can take time after a network partition. Returning a
+/// locked session to the pool would **not** release its lock.
 pub struct CoordinationGuard {
     lock_key: i64,
-    /// The actual connection that holds the advisory lock.
-    /// Must be Option so we can take ownership in Drop.
     connection: Option<sqlx::pool::PoolConnection<Postgres>>,
+    runtime: tokio::runtime::Handle,
 }
 
 impl std::fmt::Debug for CoordinationGuard {
@@ -1426,57 +1420,51 @@ impl std::fmt::Debug for CoordinationGuard {
     }
 }
 
+impl CoordinationGuard {
+    /// Unlocks on the owning session, then closes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoordinationError::DatabaseError`] if PostgreSQL cannot
+    /// confirm the unlock or the connection fails to close.
+    pub async fn release(mut self) -> Result<(), CoordinationError> {
+        let Some(connection) = self.connection.as_mut() else {
+            return Ok(());
+        };
+        let unlocked: bool = query_scalar("SELECT pg_advisory_unlock($1)")
+            .bind(self.lock_key)
+            .fetch_one(&mut **connection)
+            .await
+            .map_err(CoordinationError::DatabaseError)?;
+        if !unlocked {
+            return Err(CoordinationError::DatabaseError(sqlx::Error::Protocol(
+                "session no longer held the projector lock".into(),
+            )));
+        }
+        if let Some(connection) = self.detach() {
+            connection
+                .close()
+                .await
+                .map_err(CoordinationError::DatabaseError)?;
+        }
+        Ok(())
+    }
+
+    // SQLx can spawn pool maintenance when even an emptied PoolConnection
+    // drops (min_connections > 0). Dispose of the wrapper under its runtime
+    // before awaiting close: cancellation may drop that future anywhere.
+    fn detach(&mut self) -> Option<PgConnection> {
+        let _context = self.runtime.enter();
+        self.connection
+            .take()
+            .map(sqlx::pool::PoolConnection::detach)
+    }
+}
+
 impl Drop for CoordinationGuard {
     fn drop(&mut self) {
-        // Take ownership of the connection - we need the same connection that acquired the lock
-        if let Some(mut connection) = self.connection.take() {
-            let lock_key = self.lock_key;
-
-            // Check runtime flavor to determine the appropriate unlock strategy.
-            // block_in_place panics on single-threaded runtimes, so we must check first.
-            let handle = tokio::runtime::Handle::current();
-            let is_multi_thread =
-                handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread;
-
-            if is_multi_thread {
-                // Multi-threaded runtime: use block_in_place for synchronous unlock
-                tokio::task::block_in_place(|| {
-                    handle.block_on(async {
-                        // Unlock on the SAME connection that acquired the lock
-                        if let Err(e) = query("SELECT pg_advisory_unlock($1)")
-                            .bind(lock_key)
-                            .execute(&mut *connection)
-                            .await
-                        {
-                            warn!(
-                                lock_key = lock_key,
-                                error = %e,
-                                "failed to release advisory lock on drop"
-                            );
-                        }
-                        // Connection is returned to pool when dropped here
-                    });
-                });
-            } else {
-                // Single-threaded runtime: spawn a task for async unlock.
-                // Note: This task may not execute before process shutdown. In that case,
-                // the advisory lock is released when the PostgreSQL session ends (the
-                // connection closes). See struct-level documentation for details.
-                drop(tokio::spawn(async move {
-                    if let Err(e) = query("SELECT pg_advisory_unlock($1)")
-                        .bind(lock_key)
-                        .execute(&mut *connection)
-                        .await
-                    {
-                        warn!(
-                            lock_key = lock_key,
-                            error = %e,
-                            "failed to release advisory lock on drop (async)"
-                        );
-                    }
-                }));
-            }
-        }
+        // An interrupted lock query must never recycle a possibly locked session.
+        drop(self.detach());
     }
 }
 
@@ -1489,9 +1477,15 @@ impl Drop for CoordinationGuard {
 /// clone shares the pool.
 ///
 /// Leadership is exclusive across every process connected to the same database.
-/// The lock key is a 64-bit FNV-1a hash of the projector name, in the
-/// single-`bigint` advisory lock key space; an application that takes advisory
-/// locks of its own in the same database should use the two-integer form, which
+/// The lock key is the transactional runner's 64-bit FNV-1a hash of
+/// `eventcore:transactional-projection:` followed by the projector name.
+/// Stop 3.1.0 legacy runners before upgrading: they omit this prefix. Locks
+/// are shared with transactional runs and resets on the same destination
+/// database, not their progress. The legacy runner uses other connections
+/// for reads and checkpoints. Losing the lock session does not by itself
+/// stop that work ([#204](https://github.com/jwilger/eventcore/issues/204)).
+/// Keys use the single-`bigint` advisory lock
+/// space; an application taking its own locks should use the two-integer form, which
 /// cannot collide with it.
 #[derive(Debug, Clone)]
 pub struct PostgresProjectorCoordinator {
@@ -1546,7 +1540,7 @@ impl PostgresProjectorCoordinator {
     }
 }
 
-/// Compute a stable FNV-1a hash of the subscription name to derive an advisory lock key.
+/// Preserve the original transactional runner's namespace and key on upgrade.
 ///
 /// This uses the FNV-1a algorithm (64-bit) which produces deterministic output
 /// across Rust versions, unlike `DefaultHasher` which is explicitly not stable.
@@ -1555,8 +1549,11 @@ fn advisory_lock_key(subscription_name: &str) -> i64 {
     const FNV_PRIME: u64 = 0x00000100000001B3;
 
     let mut hash = FNV_OFFSET_BASIS;
-    for byte in subscription_name.as_bytes() {
-        hash ^= *byte as u64;
+    for byte in b"eventcore:transactional-projection:"
+        .iter()
+        .chain(subscription_name.as_bytes())
+    {
+        hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(FNV_PRIME);
     }
     hash as i64
@@ -1573,27 +1570,26 @@ async fn try_acquire_advisory_lock(
     // Acquire a dedicated connection from the pool.
     // This connection MUST be kept for the lifetime of the guard because
     // PostgreSQL advisory locks are session-scoped.
-    let mut connection = pool
+    let connection = pool
         .acquire()
         .await
         .map_err(CoordinationError::DatabaseError)?;
-
-    // Attempt to acquire advisory lock (non-blocking) on this specific connection
-    let row = query("SELECT pg_try_advisory_lock($1)")
+    // Protect the session before submitting the query: cancellation can
+    // happen after PostgreSQL grants the lock but before we see its answer.
+    let mut guard = CoordinationGuard {
+        lock_key,
+        connection: Some(connection),
+        runtime: tokio::runtime::Handle::current(),
+    };
+    let acquired: bool = query_scalar("SELECT pg_try_advisory_lock($1)")
         .bind(lock_key)
-        .fetch_one(&mut *connection)
+        .fetch_one(guard.connection.as_deref_mut().expect("just acquired"))
         .await
         .map_err(CoordinationError::DatabaseError)?;
 
-    let acquired: bool = row.get(0);
-
     if acquired {
-        Ok(CoordinationGuard {
-            lock_key,
-            connection: Some(connection),
-        })
+        Ok(guard)
     } else {
-        // Lock not acquired - connection will be returned to pool here
         Err(CoordinationError::LeadershipNotAcquired {
             subscription_name: subscription_name.to_string(),
         })
@@ -1621,6 +1617,10 @@ impl ProjectorCoordinator for PostgresProjectorCoordinator {
     async fn try_acquire(&self, subscription_name: &str) -> Result<Self::Guard, Self::Error> {
         try_acquire_advisory_lock(&self.pool, subscription_name).await
     }
+
+    async fn release(&self, guard: Self::Guard) -> Result<(), Self::Error> {
+        guard.release().await
+    }
 }
 
 /// Grants leadership for a projector name to one database session at a time,
@@ -1646,6 +1646,10 @@ impl ProjectorCoordinator for PostgresEventStore {
     /// could be acquired or the query failed.
     async fn try_acquire(&self, subscription_name: &str) -> Result<Self::Guard, Self::Error> {
         try_acquire_advisory_lock(&self.pool, subscription_name).await
+    }
+
+    async fn release(&self, guard: Self::Guard) -> Result<(), Self::Error> {
+        guard.release().await
     }
 }
 

@@ -297,7 +297,7 @@ How far the lock reaches depends on the backend:
 | `eventcore-memory` | A table inside the store value | Runners sharing that store value |
 | `eventcore-sqlite` | An advisory file lock per name for a database file | All store values and processes using the same canonical database path on a shared local filesystem on one machine |
 | `eventcore-sqlite` (private in-memory or temporary database) | A set inside the store value | Runners sharing that store value |
-| `eventcore-postgres` | A session advisory lock keyed by a hash of the name | Every process connected to the database. It is released when the run ends or its connection closes |
+| `eventcore-postgres` | A session advisory lock keyed by a hash of the prefixed name | Runners and resets using the same database (the destination for transactional projections) and a direct or session-pooled connection |
 | `eventcore-fs` | An operating-system file lock in the coordinator's directory | Every process on the same machine using that directory. Processes on other machines are not excluded |
 
 On SQLite the guard unlocks on drop. After process death, the operating
@@ -305,13 +305,16 @@ system may take time to release the lock. It excludes another runner of the same
 another writer. [Run on SQLite](../how-to/sqlite.md#projector-leadership)
 explains where the lock files live and how to upgrade existing runners.
 
-On PostgreSQL the release at the end of a run is unreliable on a
-current-thread Tokio runtime, a known defect ([#91]). The guard hands the
-unlock to a spawned task there, so `run_projection` can return while the lock
-is still held, and an immediate restart can be turned away. Use the
-multi-thread runtime for processes that run projectors.
-[Run projections in production](../how-to/projections-in-production.md#run-more-than-one-instance)
-covers deployment patterns.
+On PostgreSQL the two runners [share a lock](../how-to/postgres.md#projector-leadership),
+not a checkpoint. Stop old legacy runners before upgrading: in 3.1.0 they
+used a different key. Switching to the transactional runner still requires
+[replay](../how-to/postgres-transactional-projections.md#move-from-run_projection).
+
+After acquiring leadership, `run_projection` awaits release on both success
+and failure. A release error logs a warning without changing the result.
+[Cancelling the run](../how-to/projections-in-production.md#shut-down-gracefully)
+instead drops the guard. On PostgreSQL that discards the session, and the
+server may take time to free the lock.
 
 ## Ordering and the PostgreSQL caveat
 
@@ -415,6 +418,5 @@ after the append, on its own schedule.
 [#67]: https://github.com/jwilger/eventcore/issues/67
 [#74]: https://github.com/jwilger/eventcore/issues/74
 [#80]: https://github.com/jwilger/eventcore/issues/80
-[#91]: https://github.com/jwilger/eventcore/issues/91
 [#94]: https://github.com/jwilger/eventcore/issues/94
 [#96]: https://github.com/jwilger/eventcore/issues/96

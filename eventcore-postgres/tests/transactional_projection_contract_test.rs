@@ -46,7 +46,8 @@ use eventcore_testing::{
 use eventcore_types::{
     AttemptNumber, BatchSize, DeliveryPosition, DeliverySourceId, DeliveryUpperBound, Event,
     EventStore, EventTypeName, PersistedEventEnvelope, ProjectionSelection, ProjectionSelectionId,
-    ProjectionSource, ProjectionStreamFilter, ProjectorName, StreamId, StreamVersion, StreamWrites,
+    ProjectionSource, ProjectionStreamFilter, ProjectorCoordinator, ProjectorName, StreamId,
+    StreamVersion, StreamWrites,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{Pool, Postgres, Transaction, postgres::PgPoolOptions, query, query_scalar};
@@ -1886,6 +1887,35 @@ async fn source_identity_mismatch_stops_before_application_code() {
 async fn selection_identity_mismatch_stops_before_application_code() {
     assert_fixture_contract(|fixture| Box::pin(selection_identity_mismatch_contract(fixture)))
         .await;
+}
+
+#[tokio::test]
+async fn legacy_leader_excludes_the_transactional_runner_in_the_same_database() {
+    assert_fixture_contract(|fixture| {
+        Box::pin(async move {
+            // Given a legacy projector leading this name,
+            let _guard = fixture
+                .event_store
+                .try_acquire(fixture.projector_name.as_ref())
+                .await
+                .expect("legacy leadership");
+            // When the transactional runner starts under that name,
+            let outcome = run_transactional_projection(
+                fixture.projector(None, None),
+                &fixture.source,
+                &fixture.store,
+                PostgresProjectionConfig::new(fixture.selection.clone()),
+            )
+            .await;
+            // Then it must not start a second independent read model.
+            assert!(
+                matches!(outcome, Err(TransactionalProjectionError::LeadershipBusy)),
+                "{outcome:?}"
+            );
+            Ok(())
+        })
+    })
+    .await;
 }
 
 #[tokio::test]

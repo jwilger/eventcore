@@ -15,7 +15,6 @@ const PROJECTION_DESTINATION_COMPONENT: &str = "projection-destination";
 const PROJECTION_DESTINATION_VERSION: i64 = 2;
 const PROJECTION_DESTINATION_MIGRATION: &str =
     include_str!("../../projection-migrations/0002_projection_destination.sql");
-const PROJECTION_LEADER_NAMESPACE: &str = "eventcore:transactional-projection:";
 
 /// How far a transactional projector has got, as stored beside its read model.
 ///
@@ -54,8 +53,9 @@ impl ProjectionProgress {
 /// lock on it and running every read-model transaction through it. Size the
 /// pool for one such connection per projector plus your own queries, and
 /// connect directly or through a pooler in session mode. The leadership lock is
-/// a session-scoped advisory lock derived from the projector name; it is not
-/// the lock `eventcore::run_projection` takes for the same name.
+/// a session-scoped advisory lock derived from the projector name. It also
+/// excludes `eventcore::run_projection` for the same name when the legacy
+/// coordinator uses this database. This does not share or convert progress.
 ///
 /// Call [`migrate`](Self::migrate) once before the first run. A clone shares
 /// the pool.
@@ -339,19 +339,7 @@ fn leadership_error(error: sqlx::Error) -> TransactionalProjectionError {
 }
 
 fn projection_lock_key(projector: &ProjectorName) -> i64 {
-    stable_fnv1a(&format!("{PROJECTION_LEADER_NAMESPACE}{projector}"))
-}
-
-fn stable_fnv1a(value: &str) -> i64 {
-    const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
-    const FNV_PRIME: u64 = 0x00000100000001B3;
-
-    let mut hash = FNV_OFFSET_BASIS;
-    for byte in value.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash as i64
+    crate::advisory_lock_key(projector.as_ref())
 }
 
 #[cfg(test)]

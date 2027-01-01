@@ -115,8 +115,8 @@ alone, never take over when the leader dies. Make them stand by:
 {{#include ../../../../eventcore-examples/tests/guide_howto/projections.rs:standby}}
 ```
 
-When the leader stops, the standby's next attempt succeeds and resumes from
-the stored checkpoint. The projector is built afresh for each attempt because
+Once the lock is free, the standby that acquires it resumes from the stored
+checkpoint. The projector is built afresh for each attempt because
 `run_projection` consumes it. Takeover is useful only if the read model
 outlives the instance that built it; see
 [the next section](#keep-the-read-model-and-the-checkpoint-together).
@@ -128,10 +128,12 @@ Keep the [lock directory](sqlite.md#projector-leadership) writable and leave
 its files in place, even after a crash. The lock protects leadership, not
 appends: [use one connection for writes](sqlite.md#use-one-connection-for-writes).
 
-On PostgreSQL each running projection keeps one pooled connection checked
-out for its lock;
-[Run on PostgreSQL](postgres.md#size-it-for-what-holds-connections) covers
-sizing the pool for that.
+On PostgreSQL, [size the pool](postgres.md#size-it-for-what-holds-connections)
+for one dedicated session per running projector. Use direct connections or
+session pooling. [Stop old legacy runners before upgrading](postgres.md#projector-leadership):
+their lock key changed to match the transactional runner's. The lock is
+shared only in the same database, not across a source and a separate
+destination.
 
 ## Keep the read model and the checkpoint together
 
@@ -325,11 +327,14 @@ by dropping the future: race it against a shutdown signal with
 lands after an `apply` and before its checkpoint write, that event is
 delivered again on the next start.
 
-Dropping the future also releases leadership. On the in-memory, SQLite and
-file stores the lock is free when the drop returns. On PostgreSQL the release
-is a database call made by the guard's `Drop`, a known defect
-([#91](https://github.com/jwilger/eventcore/issues/91)): it panics if the
-future is dropped outside a Tokio runtime, and on a current-thread runtime it
-is only queued, so a standby can be turned away until the queued task runs
-or PostgreSQL closes the connection. Stop projections inside a
-multi-threaded runtime, before you shut it down.
+When a run finishes successfully or with an error after taking leadership,
+`run_projection` waits for the coordinator to release it. On PostgreSQL that
+means explicitly unlocking and closing the connection, even on a current-thread
+runtime. A [release warning](observability.md#projections) does not change the
+outcome.
+
+Dropping the future instead drops the guard. On the in-memory, SQLite and
+file stores the lock is free when the drop returns. The PostgreSQL guard
+discards its session synchronously without returning it to the pool. It
+spawns no unlock task and is safe to drop outside a runtime. A standby may have to
+retry until PostgreSQL notices the disconnect.

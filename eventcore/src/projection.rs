@@ -547,7 +547,10 @@ impl ProjectionConfig {
 ///    its position, one at a time and in increasing position. After each
 ///    successful `apply` the event's position is saved as the new
 ///    checkpoint.
-/// 5. **Finish or poll again**, depending on the mode.
+/// 5. **Finish or poll again**, depending on the mode. After acquiring
+///    leadership the runner awaits [`release`](eventcore_types::ProjectorCoordinator::release) before
+///    returning success or failure. A release error is logged as a warning
+///    and does not change the outcome.
 ///
 /// # Batch and continuous mode
 ///
@@ -563,7 +566,8 @@ impl ProjectionConfig {
 /// [`empty_poll_backoff`](ProjectionConfig::empty_poll_backoff) after an
 /// empty one. A continuous run never returns `Ok`. It ends only with an
 /// error, and it has no shutdown signal: to stop one, drop or abort its
-/// future, which releases leadership. An event whose `apply` had returned
+/// future, which drops the guard. A remote store may need time to notice
+/// the disconnect and release leadership. An event whose `apply` had returned
 /// when the future was dropped may be applied again by the next run.
 ///
 /// # Which events are delivered
@@ -781,7 +785,7 @@ where
     }
 
     // Acquire leadership for this projector
-    let _guard = backend
+    let guard = backend
         .try_acquire(projector.name())
         .await
         .map_err(|e| ProjectionError::LeadershipError(e.to_string()))?;
@@ -793,5 +797,9 @@ where
         .with_poll_config(config.to_poll_config())
         .with_event_retry_config(config.to_event_retry_config());
 
-    runner.run().await
+    let outcome = runner.run().await;
+    if let Err(error) = backend.release(guard).await {
+        tracing::warn!(error = %error, "failed to release projection leadership");
+    }
+    outcome
 }

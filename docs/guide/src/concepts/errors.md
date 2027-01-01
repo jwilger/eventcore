@@ -181,8 +181,12 @@ as a database error, is reported as the same variant, a known defect ([#94]),
 so do not treat it as proof that a leader exists. See
 [Leadership](projections.md#leadership).
 
-`Failed` covers failures after leadership was acquired. The message tells a
-human which operation failed:
+A failure to *release* leadership is different. `run_projection` awaits
+release and [logs a warning](../how-to/observability.md#projections) on
+error, but returns the original success or failure.
+
+`Failed` covers failures while processing the projection. The message tells
+a human which operation failed:
 
 - A [decode failure](projections.md#when-an-event-cannot-be-decoded) stops the
   run by default, before `apply`. The message identifies the projector, row

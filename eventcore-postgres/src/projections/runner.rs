@@ -115,8 +115,10 @@ pub enum ProjectionRunOutcome {
 /// committed position.
 ///
 /// Do not run one projector name under both this function and
-/// `eventcore::run_projection`. They take different locks and keep progress in
-/// different tables, so they neither exclude each other nor share a position.
+/// `eventcore::run_projection`. The two runners exclude each other when
+/// the legacy coordinator connects to this destination database, but keep
+/// independent progress. Stop legacy runners from 3.1.0 before upgrading:
+/// they use a different lock.
 ///
 /// # Errors
 ///
