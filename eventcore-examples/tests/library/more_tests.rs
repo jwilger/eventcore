@@ -363,7 +363,7 @@ impl CommandLogic for AcquireMany {
 }
 
 #[tokio::test]
-async fn one_batch_run_delivers_at_most_a_thousand_events() {
+async fn one_batch_run_delivers_all_pages() {
     // Given a store holding 1,001 events
     let store = InMemoryEventStore::new();
     run(
@@ -387,10 +387,10 @@ async fn one_batch_run_delivers_at_most_a_thousand_events() {
     };
     project().await.expect("the first run succeeds");
 
-    // Then it stops after one page of 1,000
-    assert_eq!(seen.lock().expect("no panic while collecting").len(), 1_000);
+    // Then it includes the event on the second page
+    assert_eq!(seen.lock().expect("no panic while collecting").len(), 1_001);
 
-    // And a second run delivers the remainder
+    // And a second run has nothing left to deliver
     project().await.expect("the second run succeeds");
     assert_eq!(seen.lock().expect("no panic while collecting").len(), 1_001);
 }

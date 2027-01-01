@@ -55,8 +55,16 @@ thread for that long.
 
 ### Choose the polling intervals
 
-The runner polls for pages of at most 1,000 events. After a poll that
-returned events it sleeps for `poll_interval` (100 ms by default), and after
+Use the default batch mode for a one-off catch-up. It reads up to 1,000
+selected events per page and polls again immediately after every nonempty
+page, even a short one. It returns `Ok(())` on an empty page. This is not a
+snapshot: writes during the run can join the backlog, and sustained writes
+can keep the run going indefinitely. If you used to call `run_projection`
+in a loop to drain one page at a time, remove that loop. Use `EventReader`
+directly if you need to limit a job to one page.
+
+Continuous mode uses the same page size. After processing a nonempty page
+it sleeps for `poll_interval` (100 ms by default), and after
 a poll that returned none it sleeps for `empty_poll_backoff` (50 ms by
 default). The second replaces the first where its name suggests it adds to
 it, a known defect ([#96](https://github.com/jwilger/eventcore/issues/96)),
@@ -77,17 +85,17 @@ whose variants carry a message and no structured cause.
 | Returned | Meaning | What to do |
 | --- | --- | --- |
 | `LeadershipError` | Another instance leads this projector, or the lock could not be requested | Retry later; see [the next section](#run-more-than-one-instance) |
-| `Failed("projector apply failed")` | `on_error` answered `Fatal` | Restarting hits the same event; a person has to look |
-| `Failed("projector apply failed after max retries")` | `on_error` kept answering `Retry` | Restart with a delay; it succeeds if the fault was transient |
-| `Failed`, other messages | The checkpoint could not be loaded, or several polls in a row failed | Restart with a delay |
+| `Failed` during decoding | `on_decode_error` answered `Fatal` | Fix the decoder before restarting |
+| `Failed` during `apply` | `on_error` answered `Fatal` or exhausted its retries | Inspect the projector error at the reported position |
+| `Failed` during storage access | The initial checkpoint load failed, or a poll or checkpoint save exhausted its retries | Check the store and restart with a delay |
 
-The cases differ only in message text
-([#59](https://github.com/jwilger/eventcore/issues/59)), and `LeadershipError`
-does not say which of its two causes occurred
-([#94](https://github.com/jwilger/eventcore/issues/94)), so do not build a
-supervisor that branches on them. Restart with a growing delay in every case
-and alert when a projection has restarted more than a few times: a poison
-event then shows up as a restart loop.
+Treat the messages as diagnostics, not a protocol. In particular, a terminal
+`apply` failure now includes the projector name, position and `Debug` output
+of the error, both in the `Failed` message and in an ERROR log. Remove any
+exact matches on the old fixed strings. `LeadershipError` still does not say
+which of its two causes occurred
+([#94](https://github.com/jwilger/eventcore/issues/94)). Back off between
+automatic restarts and alert on repeated failures at the same position.
 
 Nothing in EventCore watches the task. If its `JoinHandle` is dropped and
 never awaited, a stopped projection looks like an idle one, and the service
@@ -144,6 +152,15 @@ checkpoint and replays from the first event. That leaves one unused
 checkpoint record behind per process start, and every instance leads its own
 projector.
 
+After each successful `apply` or explicit skip, the runner must save that
+position before processing the next event. If the save fails, it retries
+**only the save**, at the same position. It uses `poll_failure_backoff`
+(100 ms by default) and `max_consecutive_poll_failures` (five retries by
+default), but each save has its own budget, independent of polls and other
+saves. A sixth failed attempt with the defaults ends the run with
+`ProjectionError::Failed`. A restart can redeliver the event if its position
+was not saved, even though `apply` already changed the read model.
+
 ## Make `apply` idempotent
 
 Delivery is
@@ -188,18 +205,30 @@ choice between the other two:
 | --- | --- | --- |
 | `Retry` | The fault is outside the event and likely to pass | Everything behind the event waits: 700 ms across three retries by default, then the run fails |
 | `Fatal` | A wrong read model is worse than a stale one | The projection stops at that event on every start until code changes, and the read model goes stale for everyone |
-| `Skip` | The read model is acceptable without this event | The event is never applied under this name. The runner logs a WARN with the projector, position and error, and nothing else records it |
+| `Skip` | The read model is acceptable without this event | The runner warns and saves the position. Once saved, a restart will not revisit the event. |
 
-`on_error` receives the error, the position and the retry count, and not the
-event. To keep a record of what was skipped, put what you need into the error
-that `apply` returns. After a `Fatal`, the error `run_projection` returns does
-not contain yours and nothing is logged
-([#59](https://github.com/jwilger/eventcore/issues/59)), so log in `on_error`.
-An event that cannot be deserialized reaches neither function: the reader
-drops it ([#66](https://github.com/jwilger/eventcore/issues/66);
-[Evolve event schemas](schema-evolution.md) shows how to avoid that).
+`on_error` receives the error, the position and the retry count, not the
+event. Include enough context in the error to diagnose a failure, but keep
+sensitive data out of its `Debug` output.
 [Test for conflicts and failures](testing-failures.md#test-a-projectors-failure-strategy)
 shows a test for each branch.
+
+### When the event cannot be decoded
+
+If a selected payload does not deserialize, neither `apply` nor `on_error`
+runs for it. The runner calls `Projector::on_decode_error` with an
+`&EventDecodeError` containing the position, stream ID, stored type name and
+decoder detail. The default `DecodeFailureStrategy::Fatal` stops the run
+with `ProjectionError::Failed`. Earlier events on the page stay checkpointed;
+the bad event and everything after it remain pending. Fix the decoder and
+restart under the same name.
+
+Return `DecodeFailureStrategy::Skip` only if you know the read model is
+correct without that event. The runner warns and saves its position before
+continuing. There is no decode retry strategy. For example, if an older
+catalog cannot decode `CopyWithdrawn`, skipping it could leave a withdrawn
+copy on the shelf.
+[Deploy the reader first](schema-evolution.md#make-an-additive-change) instead.
 
 ## Rebuild a read model
 
@@ -223,14 +252,11 @@ backend you can rebuild under a new name, with no downtime:
 {{#include ../../../../eventcore-examples/tests/guide_howto/projections.rs:rebuild}}
 ```
 
-Neither obvious test for step 3 is sound. A batch-mode run that returns `Ok`
-has applied at most one page of 1,000 events and does not say whether more
-remain ([#56](https://github.com/jwilger/eventcore/issues/56)). And
-[lag](observability.md#measure-projection-lag) of zero says only that the
-checkpoint has reached the newest stored event: an event the reader dropped
-because it would not deserialize
-([#66](https://github.com/jwilger/eventcore/issues/66)) is behind the
-checkpoint and was never applied. So count. `Counted` wraps the projector
+In production, watch the task while waiting in step 3: if the projector
+fails, the counts may never agree. A successful batch run or zero
+[lag](observability.md#measure-projection-lag) tells you no later selected
+events were visible at the last read, not that every event was applied. A
+checkpoint can also cover explicit skips. `Counted` wraps the projector
 and counts each position it applies once, with the guard from
 [above](#make-apply-idempotent):
 
@@ -240,8 +266,8 @@ and counts each position it applies once, with the guard from
 
 `stored_events` counts what the store holds under the projector's type name,
 reading through a type that
-[deserializes from anything](observability.md#measure-projection-lag) so that
-nothing is dropped. (On PostgreSQL and SQLite,
+[accepts any JSON](observability.md#measure-projection-lag) so the count
+includes events the projector cannot decode. (On PostgreSQL and SQLite,
 `SELECT count(*) FROM eventcore_events WHERE event_type = 'LibraryEvent'`
 gives the same number.) The rebuild is complete when the two counts agree:
 
@@ -255,12 +281,11 @@ gives the same number.) The rebuild is complete when the two counts agree:
 
 The check passes only at a moment when the projection has applied the newest
 event and nothing was written while the log was counted, so poll it. If it
-keeps failing while lag reads zero, an event was dropped or skipped and the
-applied count will stay short for good: fix the event type or the projector,
-then start again under another name. The check does not show that `apply`
-did the right thing with each event, and it describes one instant: on
-PostgreSQL an event can still commit afterwards at a position the projection
-has passed.
+keeps failing while lag reads zero, check for skips and, on PostgreSQL,
+late commits. Fix the cause and start again under another name. The check
+does not show that `apply` did the right thing with each event, and it
+describes one instant: on PostgreSQL an event can still commit afterwards
+at a position the projection has passed.
 
 To rebuild in place under the same name you need downtime for that read model
 and direct access to the checkpoint storage, since no API deletes a

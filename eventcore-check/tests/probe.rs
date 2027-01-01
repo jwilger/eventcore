@@ -161,7 +161,7 @@ async fn unreadable_history_fails_before_command_execution() {
     // When probing a command that would reject an empty history
     let failure = command(Run::default(), given).await.unwrap_err();
     // Then neither a typed fold nor a rejection hides the missing record
-    assert_eq!(failure, "expected 1 events, reader returned 0");
+    assert_eq!(failure, "global event log read failed");
 }
 
 #[tokio::test]
@@ -171,13 +171,10 @@ async fn unreadable_committed_event_is_not_a_no_op() {
         events: vec![Entry(id("main"), 0)],
         ..Run::default()
     };
-    // When the global reader omits the committed record
+    // When the global reader cannot decode the committed record
     let failure = command(run, history()).await.unwrap_err();
-    // Then the probe reports the incomplete read
-    assert!(
-        failure.contains("expected 5 events, reader returned 4"),
-        "{failure}"
-    );
+    // Then the probe fails without exposing the record or decoder details
+    assert_eq!(failure, "global event log read failed");
 }
 
 #[tokio::test]

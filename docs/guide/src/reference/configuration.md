@@ -1,7 +1,7 @@
 # Configuration and defaults
 
 This page lists every configuration type, tunable value, public constant and
-environment variable in EventCore 3.1.0, with its default and the values it
+environment variable in development after 3.1.0, with its default and the values it
 accepts. [Concurrency and retries](../concepts/concurrency.md) and
 [Projections](../concepts/projections.md) explain what the values mean.
 
@@ -65,12 +65,12 @@ is the third argument to `run_projection`.
 
 | Setting | Method | Default | Valid values | Behavior |
 | --- | --- | --- | --- | --- |
-| Batch mode | None | On | | `run_projection` reads one page of at most 1,000 events, applies it, and returns `Ok`, even when more events are waiting ([#56](https://github.com/jwilger/eventcore/issues/56)). Call it again to process more |
+| Batch mode | None | On | | `run_projection` drains pages without sleeping between them and returns `Ok` on the first empty page. Sustained writes can keep it running |
 | Continuous mode | `continuous()` | Off | Calling it selects continuous mode | `run_projection` polls until an error stops it. There is no stop signal: drop or abort the future |
 | Poll interval | `poll_interval(Duration)` | 100 ms | Any | Sleep after a poll that returned events. Continuous mode only |
 | Empty-poll backoff | `empty_poll_backoff(Duration)` | 50 ms | Any | Sleep after a poll that returned no events. It replaces the poll interval for that cycle, so with the defaults an idle projector polls twice as often as a busy one ([#96](https://github.com/jwilger/eventcore/issues/96)) |
-| Poll-failure backoff | `poll_failure_backoff(Duration)` | 100 ms | Any | Sleep after a failed read, before the next poll |
-| Consecutive poll failures | `max_consecutive_poll_failures(MaxConsecutiveFailures)` | 5 | 1 or more | The run fails on the failed read that follows this many consecutive failures: with 5, on the sixth. A successful read resets the count |
+| Poll-failure backoff | `poll_failure_backoff(Duration)` | 100 ms | Any | Sleep before retrying a read or a checkpoint save |
+| Consecutive poll failures | `max_consecutive_poll_failures(MaxConsecutiveFailures)` | 5 | 1 or more | Each page read and each checkpoint save has its own retry limit. With 5 retries, the sixth consecutive failure ends the run |
 | Event retries | `event_retry_max_attempts(MaxRetryAttempts)` | 3 | Any | Retries after the first failed apply when the projector returns `FailureStrategy::Retry`. With 3, an event is applied at most four times |
 | Event retry delay | `event_retry_delay(Duration)` | 100 ms | Any; truncated to whole milliseconds | Delay before the first retry |
 | Event retry multiplier | `event_retry_backoff_multiplier(BackoffMultiplier)` | 2.0 | 1.0 or more. NaN is also accepted ([#116](https://github.com/jwilger/eventcore/issues/116)) and removes the wait from every retry after the first | Delay before retry *n* is the event retry delay × multiplier<sup>*n* − 1</sup> |
@@ -89,7 +89,7 @@ None of these can be configured.
 | --- | --- |
 | Page size | 1,000 events |
 | Event filter | Events whose type name is the projector's `Event::event_type_name()` |
-| Checkpoint save failure | Logged; the run continues and returns `Ok` ([#60](https://github.com/jwilger/eventcore/issues/60)) |
+| Checkpoint save failure | Retry the same position without reapplying or moving on. Exhaustion returns `ProjectionError::Failed` |
 | Checkpoint reset | No API ([#74](https://github.com/jwilger/eventcore/issues/74)) |
 
 ### Value types

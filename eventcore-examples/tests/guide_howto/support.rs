@@ -118,8 +118,7 @@ impl<E: Send + 'static> Projector for Recorder<E> {
     }
 }
 
-/// Runs a batch projection named `name` and returns the events it received:
-/// at most one page of 1,000.
+/// Runs a batch projection named `name` and returns events from all its pages.
 pub(crate) async fn recorded<E, B>(
     backend: &B,
     name: &'static str,

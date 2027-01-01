@@ -1,6 +1,6 @@
 # Error reference
 
-This page lists every public error type in EventCore 3.1.0: each variant, the
+This page covers the development version after 3.1.0: each variant, the
 condition that produces it, whether EventCore retries it, and what the caller
 can do. [Errors](../concepts/errors.md) explains how the types fit together and
 how to design your own.
@@ -45,8 +45,8 @@ re-exported by `eventcore` ([#64]). It reaches an application inside
 | `ConflictingExpectedVersions { stream_id, first_version, second_version }` | One write batch registers the same stream with two different expected versions | No | Fix the code that builds `StreamWrites`. Applications that use `execute` never build it |
 | `UndeclaredStream { stream_id }` | A write batch holds an event for a stream that was not registered with an expected version. Through `execute`, `handle` emitted an event to a stream the command did not declare | No | Declare the stream with `#[stream]` or discover it through a `StreamResolver` |
 | `SerializationFailed { stream_id, detail }` | An event could not be serialized for storage | No | Fix the event type's `Serialize` implementation |
-| `DeserializationFailed { stream_id, detail }` | `read_stream` on PostgreSQL, SQLite, or the file store could not deserialize a stored payload into the requested event type. The in-memory store never deserializes ([#101]); it yields this error when the stored event's Rust type differs from the requested one, even where the JSON would fit ([#62]). `EventReader::read_events` never returns it on any backend: it drops the event ([#66], [#57]) | No | Make the event type match the stored data, as [Evolve event schemas](../how-to/schema-evolution.md) describes |
-| `StoreFailure { operation }` | The backend failed: a dropped connection, an I/O error, a failed transaction. The error carries the step and not the cause ([#95]). On SQLite, an append that loses a race between two connections also arrives here and is not retried ([#88]). On the file store, an append whose events were committed and whose ingestion log could not be written returns it too ([#132]) | No | Look for the cause in the backend's log events. Retry at the application level if the operation is safe to repeat |
+| `DeserializationFailed { stream_id, detail }` | `read_stream` on PostgreSQL, SQLite, or the file store could not deserialize a stored payload into the requested event type. The in-memory store never deserializes ([#101]); it yields this error when the stored event's Rust type differs from the requested one, even where the JSON would fit ([#62]). All shipped implementations of `EventReader::read_events` also return it for a selected event they cannot decode. `read_event_results` reports that row as an `EventDecodeError` instead | No | Make the event type match the stored data, as [Evolve event schemas](../how-to/schema-evolution.md) describes |
+| `StoreFailure { operation }` | The backend failed: a dropped connection, an I/O error, a failed transaction. The error carries the step and not the cause ([#95]). On PostgreSQL, an unexpected column type fails a global read. On SQLite, a selected event ID that is not a lowercase, hyphenated UUID fails the read. An SQLite append that loses a race between two connections also arrives here and is not retried ([#88]). On the file store, an append whose events were committed and whose ingestion log could not be written returns it too ([#132]) | No | Look for the cause in the backend's log events. Retry at the application level if the operation is safe to repeat |
 
 [`Operation`](https://docs.rs/eventcore-types/3.1.0/eventcore_types/enum.Operation.html) names the step that
 failed in `StoreFailure`.
@@ -94,13 +94,16 @@ constructor enforces.
 | Variant | Occurs when | Retried | What to do |
 | --- | --- | --- | --- |
 | `LeadershipError(String)` | The coordinator returned an error from `try_acquire`. That covers another instance holding leadership and a failed lock request, such as a database error, and the variant does not distinguish them ([#94]) | No | Read the message. Treat "not acquired" as normal on a standby instance and call `run_projection` again later |
-| `Failed("projector apply failed")` | `Projector::on_error` returned `FailureStrategy::Fatal`. The projector's own error is not in the message ([#59]) | No | Log the error inside `on_error`, fix the cause, and run again from the last checkpoint |
-| `Failed("projector apply failed after max retries")` | `on_error` returned `Retry` more times than `event_retry_max_attempts` allows | Already retried | Log the error inside `on_error`, fix the cause, and run again from the last checkpoint |
+| `Failed("projector apply failed for projector ...")` | `Projector::on_error` returned `FailureStrategy::Fatal` | No | Inspect the projector name, position and error, fix the cause and restart |
+| `Failed("projector apply failed after max retries ...")` | `on_error` returned `Retry` more times than `event_retry_max_attempts` allows | Already retried | Fix the cause before restarting |
+| `Failed("projector '...': cannot decode ...")` | A selected row could not be decoded and `on_decode_error` returned `Fatal` (the default) | No | Check the stream, position and event type. Restore schema compatibility. Choose `DecodeFailureStrategy::Skip` only if the model can safely omit this event |
 | `Failed("failed to read events after max retries: ...")` | Reads from the store failed more times in a row than `max_consecutive_poll_failures` allows | Already retried | Check the store's availability |
 | `Failed("failed to load checkpoint for projector ...")` | The checkpoint store failed to load the starting position | No | Check the checkpoint store |
+| `Failed("failed to save checkpoint for projector ...")` | Saving an applied or skipped event's position exceeded the poll retry limit | Already retried, without reapplying | Repair the checkpoint store before restarting. The last event may be delivered again |
 
-A failure to save a checkpoint produces no error ([#60]). EventCore logs it
-and continues, so the same events can be applied again after a restart.
+Terminal `apply` failures include the projector name, position and the
+error's `Debug` representation in the message and the error log. Keep
+sensitive data out of that representation.
 
 ### `DeliveryIdentityError` and `ProjectionSelectionError`
 
@@ -126,7 +129,7 @@ schema's older word for a projector's checkpoint.
 | --- | --- | --- | --- | --- |
 | [`PostgresEventStoreError`](https://docs.rs/eventcore-postgres/3.1.0/eventcore_postgres/enum.PostgresEventStoreError.html) | `ConnectionFailed(sqlx::Error)` | `PostgresEventStore::new` or `with_config` could not create the pool | No | Check the connection string and that the server is reachable |
 | [`PostgresCheckpointError`](https://docs.rs/eventcore-postgres/3.1.0/eventcore_postgres/enum.PostgresCheckpointError.html) | `ConnectionFailed(sqlx::Error)` | `PostgresCheckpointStore::new` or `with_config` could not create the pool | No | Check the connection string and that the server is reachable |
-| `PostgresCheckpointError` | `DatabaseError(sqlx::Error)` | A checkpoint query failed, or the constructor failed to run the EventCore migrations. The constructor runs all of them, not a checkpoint-only migration ([#90]) | No | Read the wrapped error |
+| `PostgresCheckpointError` | `DatabaseError(sqlx::Error)` | A checkpoint query failed, a stored position could not be decoded as a UUID, or the constructor failed to run the EventCore migrations. The constructor runs all of them, not a checkpoint-only migration ([#90]) | No | Read the wrapped error |
 | [`CoordinationError`](https://docs.rs/eventcore-postgres/3.1.0/eventcore_postgres/enum.CoordinationError.html) | `LeadershipNotAcquired { subscription_name }` | Another session holds the advisory lock for this projector | No | Treat as normal on a standby instance |
 | `CoordinationError` | `DatabaseError(sqlx::Error)` | `PostgresProjectorCoordinator::new` or `with_config` could not create the pool, no connection could be acquired from the pool, or the lock query failed. Through `run_projection` all three arrive as `ProjectionError::LeadershipError` ([#94]) | No | Read the wrapped error |
 
@@ -277,13 +280,9 @@ for invalid input and a list of `Finding` values for scenario mismatches, both
 covered in
 [Checking scenarios with eventcore-check](../experimental/eventcore-check.md).
 
-[#57]: https://github.com/jwilger/eventcore/issues/57
 [#58]: https://github.com/jwilger/eventcore/issues/58
-[#59]: https://github.com/jwilger/eventcore/issues/59
-[#60]: https://github.com/jwilger/eventcore/issues/60
 [#62]: https://github.com/jwilger/eventcore/issues/62
 [#64]: https://github.com/jwilger/eventcore/issues/64
-[#66]: https://github.com/jwilger/eventcore/issues/66
 [#68]: https://github.com/jwilger/eventcore/issues/68
 [#71]: https://github.com/jwilger/eventcore/issues/71
 [#75]: https://github.com/jwilger/eventcore/issues/75

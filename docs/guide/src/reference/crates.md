@@ -1,6 +1,6 @@
 # Crates and feature flags
 
-This page lists every crate in the EventCore 3.1.0 workspace, who depends on
+This page lists every crate in the development workspace after 3.1.0, who depends on
 it, which Cargo features it defines, and what `eventcore` exports.
 [Choose a backend](../how-to/choose-a-backend.md) explains how to pick a store,
 and the [glossary](glossary.md) defines the terms used here.

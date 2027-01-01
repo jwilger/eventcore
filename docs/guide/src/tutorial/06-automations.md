@@ -106,12 +106,14 @@ A pass joins the two halves, which completes the file except for the loop:
 {{#include ../../../../eventcore-examples/tests/library/automation.rs:pass}}
 ```
 
-A pass runs the to-do projection in batch mode, which processes one page of
-the events recorded since the last pass (at most 1,000, so a longer backlog
-is worked off over several passes) and returns. The pass then takes a copy of
-the list and issues `ReserveCopy` for each entry. Each command goes through
-`execute` with a retry policy like any other, so a desk lending the same copy
-at the same moment is handled by the version check.
+A pass runs the to-do projection in batch mode, reading from the last
+checkpoint until a page comes back empty. Only then does it copy the list
+and issue `ReserveCopy` for each entry. If writes keep the projection busy
+indefinitely, the pass never gets to the commands. For a busy library, run
+the projection continuously on a separate task and check the list on a timer.
+
+Each command goes through `execute` with a retry policy like any other, so a
+desk lending the same copy at the same moment is handled by the version check.
 
 The `where` clause is what `run_projection` asks of a store, beyond
 `EventStore`: the ability to read events across streams, to keep checkpoints,

@@ -11,11 +11,9 @@ use uuid::Uuid;
 /// What a projector is told about a failed [`Projector::apply`] call.
 ///
 /// The runner builds one and passes it to [`Projector::on_error`], which
-/// answers with a [`FailureStrategy`]. The error `run_projection` returns
-/// for [`FailureStrategy::Fatal`] and for exhausted retries omits the
-/// projector's error and the position
-/// ([#59](https://github.com/jwilger/eventcore/issues/59)), so log them in
-/// `on_error`.
+/// answers with a [`FailureStrategy`]. On [`FailureStrategy::Fatal`] or
+/// exhausted retries, `run_projection` logs and returns the projector name,
+/// position and `Debug` representation of the error. Keep secrets out of it.
 #[derive(Debug)]
 pub struct FailureContext<'a, E> {
     /// The error `apply` returned.
@@ -80,10 +78,8 @@ pub enum FailureStrategy {
     /// The checkpoint stays before the failed event, so the next run meets
     /// the same event first. Choose this when continuing would leave the read
     /// model wrong: it is then stale and visibly stuck, which someone can
-    /// notice and fix. The error the runner returns does not include the
-    /// projector's error value
-    /// ([#59](https://github.com/jwilger/eventcore/issues/59)), so log it in
-    /// `on_error`.
+    /// notice and fix. The runner includes the error and position in its
+    /// diagnostic.
     Fatal,
 
     /// Give up on this event and continue with the next.
@@ -137,6 +133,77 @@ pub enum FailureStrategy {
 /// ```
 #[nutype(derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Display, Into))]
 pub struct StreamPosition(Uuid);
+
+/// A selected row that could not be decoded into the requested event type.
+///
+/// The position identifies the row even when the event itself is unavailable.
+/// The detail can contain data from the payload; treat it as application data.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("cannot decode {event_type} in stream {stream_id} at {position}: {detail}")]
+pub struct EventDecodeError {
+    /// Position a deliberate skip must checkpoint.
+    pub position: StreamPosition,
+    /// Stream the stored event belongs to.
+    pub stream_id: crate::StreamId,
+    /// Stored type name selected by the filter.
+    pub event_type: String,
+    /// Decoder diagnostic.
+    pub detail: String,
+}
+
+impl EventDecodeError {
+    /// Attaches a selected row's metadata to the result of decoding its JSON.
+    /// A successful decode does not allocate diagnostic strings.
+    ///
+    /// # Errors
+    ///
+    /// A payload mismatch becomes an inner error. If even the failing row's
+    /// stream ID is invalid, the outer error fails the poll instead.
+    pub fn at_position<E>(
+        position: StreamPosition,
+        stream_id: &str,
+        event_type: &str,
+        decoded: serde_json::Result<E>,
+    ) -> Result<EventRead<E>, crate::EventStoreError> {
+        match decoded {
+            Ok(event) => Ok(Ok((event, position))),
+            Err(error) => Ok(Err(Self {
+                position,
+                stream_id: crate::StreamId::try_new(stream_id).map_err(|_| {
+                    crate::EventStoreError::StoreFailure {
+                        operation: crate::Operation::ReadStream,
+                    }
+                })?,
+                event_type: event_type.to_owned(),
+                detail: error.to_string(),
+            })),
+        }
+    }
+}
+
+impl From<EventDecodeError> for crate::EventStoreError {
+    fn from(error: EventDecodeError) -> Self {
+        Self::DeserializationFailed {
+            detail: format!(
+                "{} at {}: {}",
+                error.event_type, error.position, error.detail
+            ),
+            stream_id: error.stream_id,
+        }
+    }
+}
+
+/// One selected row, including its position even on a decoding failure.
+pub type EventRead<E> = Result<(E, StreamPosition), EventDecodeError>;
+
+/// Whether to stop at an incompatible event or deliberately advance past it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeFailureStrategy {
+    /// Stop the run with an error, leaving the event pending.
+    Fatal,
+    /// Warn and checkpoint this position without calling `apply`.
+    Skip,
+}
 
 /// Turns events into updates of a read model, one event at a time.
 ///
@@ -307,6 +374,15 @@ pub trait Projector: Send + 'static {
     /// the checkpoint stored under the old name stays behind.
     fn name(&self) -> &str;
 
+    /// Decides what to do with an incompatible selected row. By default the
+    /// run stops before advancing its checkpoint. Return [`DecodeFailureStrategy::Skip`]
+    /// only if the read model remains correct without this event. This is
+    /// separate from [`on_error`](Self::on_error) because `apply` never ran
+    /// and there is no `Self::Error` or decoded event to retry.
+    fn on_decode_error(&mut self, _error: &EventDecodeError) -> DecodeFailureStrategy {
+        DecodeFailureStrategy::Fatal
+    }
+
     /// Decides what the runner does after [`apply`](Self::apply) failed.
     ///
     /// The default returns [`FailureStrategy::Fatal`] for every error, which
@@ -387,7 +463,7 @@ pub struct MaxRetryAttempts(u32);
 )]
 pub struct BackoffMultiplier(f64);
 
-/// How many failed reads in a row a projection runner tolerates.
+/// How many consecutive failures a runner tolerates per read or checkpoint save.
 ///
 /// This is the argument of `ProjectionConfig::max_consecutive_poll_failures`
 /// in the `eventcore` crate, whose default is 5. The runner retries a failed
@@ -545,10 +621,8 @@ impl EventPage {
     ///
     /// The new page starts after the position of the last element and keeps
     /// this page's limit. `events` is expected to be the result of reading
-    /// this page, in the order the reader returned it. An empty result means
-    /// nothing more was available, although a reader that drops events it
-    /// cannot decode may return an empty page before the end
-    /// ([#57](https://github.com/jwilger/eventcore/issues/57)).
+    /// this page, in the order the reader returned it. With a positive page
+    /// limit, an empty result means nothing more was available.
     pub fn next_from_results<E>(&self, events: &[(E, StreamPosition)]) -> Option<Self> {
         events.last().map(|(_, pos)| Self {
             after_position: Some(*pos),
@@ -719,14 +793,11 @@ impl EventFilter {
 ///
 /// # Events that cannot be decoded
 ///
-/// A selected event whose stored JSON does not deserialize into the
-/// requested type is left out of the page by every shipped backend, with no
-/// error ([#66](https://github.com/jwilger/eventcore/issues/66)). They apply
-/// the page limit before decoding, so a page can hold fewer events than the
-/// limit while more remain, and a page made up entirely of such events comes
-/// back empty ([#57](https://github.com/jwilger/eventcore/issues/57)). The
-/// signature cannot report one bad event and still return the rest, so an
-/// implementation should at least log what it drops.
+/// Never drop a selected event. [`read_events`](Self::read_events) fails the
+/// page if any selected row cannot be decoded. The shipped backends also
+/// implement [`read_event_results`](Self::read_event_results) to report each
+/// such row at its own position. This lets the runner apply earlier events
+/// and consult [`Projector::on_decode_error`] at the first bad row.
 ///
 /// # Testing an implementation
 ///
@@ -762,18 +833,15 @@ pub trait EventReader {
     ///   [`filter.event_type()`](EventFilter::event_type), or
     ///   `E::event_type_name()` when that is `None`.
     ///
-    /// An empty vector means no selected event lies after the lower bound,
-    /// subject to the exception described under
-    /// [events that cannot be decoded](Self#events-that-cannot-be-decoded). A
-    /// limit of zero returns an empty vector.
+    /// With a positive limit, an empty vector means no selected event lies
+    /// after the lower bound. A limit of zero returns an empty vector.
     ///
     /// # Errors
     ///
-    /// Returns `Self::Error` when the storage cannot be read. A runner treats
-    /// that as a failed poll and tries again after a pause. The PostgreSQL
-    /// backend panics when a column does not decode, here and in
-    /// [`CheckpointStore::load`]
-    /// ([#124](https://github.com/jwilger/eventcore/issues/124)).
+    /// Returns `Self::Error` when storage cannot be read or a selected event
+    /// cannot be decoded. Shipped stores return
+    /// [`DeserializationFailed`](crate::EventStoreError::DeserializationFailed)
+    /// for the latter, with the stream, event type and position.
     ///
     /// # Examples
     ///
@@ -800,6 +868,25 @@ pub trait EventReader {
         filter: EventFilter,
         page: EventPage,
     ) -> impl Future<Output = Result<Vec<(E, StreamPosition)>, Self::Error>> + Send;
+
+    /// Reads the same selection as [`read_events`](Self::read_events), keeping
+    /// each selected row in order, including individual decoding errors.
+    ///
+    /// The default wraps a successful page and propagates page errors. Override
+    /// this in backends and forward it in wrappers to support per-row decisions.
+    ///
+    /// # Errors
+    ///
+    /// An outer error fails the poll, for example when a position is unreadable.
+    /// An inner error goes to [`Projector::on_decode_error`].
+    fn read_event_results<E: crate::Event>(
+        &self,
+        filter: EventFilter,
+        page: EventPage,
+    ) -> impl Future<Output = Result<Vec<EventRead<E>>, Self::Error>> + Send {
+        let read = self.read_events(filter, page);
+        async move { Ok(read.await?.into_iter().map(Ok).collect()) }
+    }
 }
 
 /// Forwards to the referenced reader, so that `&reader` can be passed
@@ -814,6 +901,14 @@ impl<T: EventReader + Sync> EventReader for &T {
         page: EventPage,
     ) -> Result<Vec<(E, StreamPosition)>, Self::Error> {
         (*self).read_events(filter, page).await
+    }
+
+    async fn read_event_results<E: crate::Event>(
+        &self,
+        filter: EventFilter,
+        page: EventPage,
+    ) -> Result<Vec<EventRead<E>>, Self::Error> {
+        (*self).read_event_results(filter, page).await
     }
 }
 
@@ -841,9 +936,10 @@ impl<T: EventReader + Sync> EventReader for &T {
 ///
 /// The trait has no way to delete a checkpoint
 /// ([#74](https://github.com/jwilger/eventcore/issues/74)). `run_projection`
-/// calls `save` once per event and carries on when it fails, logging a
-/// warning ([#60](https://github.com/jwilger/eventcore/issues/60)), so `save`
-/// should be cheap. The `backend_contract_tests!` macro in `eventcore-testing`
+/// saves each applied or skipped event before continuing. It retries a
+/// failed save at the same position up to the configured poll retry limit,
+/// then stops with an error. Make repeated saves of a position idempotent.
+/// The `backend_contract_tests!` macro in `eventcore-testing`
 /// checks the first three guarantees, the second only for a save of a later
 /// position.
 ///

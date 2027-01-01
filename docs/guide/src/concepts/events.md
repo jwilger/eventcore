@@ -110,9 +110,9 @@ with no error. The in-memory store never deserializes on a command's read. It
 keeps the original Rust value and fails the read if that value is of any
 other type, even one whose JSON would have fitted.
 
-The cost falls on tests. A test against the in-memory store cannot tell you
-whether a changed event type still reads old data, because no JSON is decoded,
-and it fails on a mixed stream that a durable store might accept. Keep to one
+A command test against the in-memory store cannot tell you whether a changed
+event type still reads old data, because no JSON is decoded. It also fails
+on a mixed stream that a durable store might accept. Keep to one
 event type per stream, which behaves the same everywhere, and run any test
 that is about reading stored events against `SqliteEventStore::in_memory()`
 or the backend you deploy.
@@ -139,10 +139,24 @@ alias for an old name and no check that a name is still in use, a known defect
 or on anything else you might refactor, treat it as part of your storage
 format, and if you must rename the Rust type, keep returning the old string.
 
-A selected event that fails to decode into the projector's type is dropped
-without an error on every backend, a known defect ([#66]);
-[Projections](projections.md#which-events-a-projector-receives) explains what
-that does to a read model.
+A matching name with an incompatible payload is different: the row is
+selected, but decoding fails. All four shipped stores deserialize JSON for
+projection reads, including the in-memory store. If you use `EventReader`
+directly, choose how you want that failure reported:
+
+- `read_events` fails the whole page with
+  `EventStoreError::DeserializationFailed` if a selected payload cannot be
+  decoded.
+- `read_event_results` returns one `EventRead<E>` per selected row, in order:
+  either `Ok((event, position))` or `Err(EventDecodeError)` carrying the
+  position, stream ID, stored type name and decoder diagnostic. Failure to
+  read the page itself is still an outer error.
+
+`run_projection` uses the second method so the projector can
+[stop or skip](projections.md#when-an-event-cannot-be-decoded) at that row.
+If you wrap a reader, forward `read_event_results` too. Its default
+implementation calls `read_events`, so a decode failure would reach the
+runner as a failed poll rather than a decision about one row.
 
 ## Designing event types
 
@@ -185,14 +199,13 @@ the current Rust type, so a change is compatible exactly when every stored
 payload still deserializes. EventCore has no upcasting hook and no event
 version number of its own.
 
-An incompatible change fails differently for the two kinds of reader.
-Commands fail to read the stream and return an error. Projectors drop the
-events they cannot decode and say nothing ([#66]). Test old payloads against
-new code before you ship it. [Evolve event schemas](../how-to/schema-evolution.md)
+A command fails if it cannot read its stream. By default a projection stops
+at the first selected event it cannot decode, even if `apply` would have
+ignored that variant. Test old payloads against new code before you ship it.
+[Evolve event schemas](../how-to/schema-evolution.md)
 lists which changes are compatible and gives the procedure for the ones that
 are not.
 
 [#62]: https://github.com/jwilger/eventcore/issues/62
-[#66]: https://github.com/jwilger/eventcore/issues/66
 [#73]: https://github.com/jwilger/eventcore/issues/73
 [#101]: https://github.com/jwilger/eventcore/issues/101

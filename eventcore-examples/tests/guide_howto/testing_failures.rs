@@ -490,7 +490,8 @@ async fn fatal_stops_at_a_poison_event_on_every_run() {
     for result in [first, second] {
         assert!(matches!(
             result,
-            Err(ProjectionError::Failed(message)) if message == "projector apply failed"
+            Err(ProjectionError::Failed(message)) if message.contains("projector apply failed")
+                && message.contains("due-list") && message.contains("UnknownCopy") && message.contains("404")
         ));
     }
     assert!(table.rows.lock().expect("rows lock").is_empty());
@@ -537,7 +538,8 @@ async fn retry_gives_up_after_the_configured_number_of_retries() {
     assert!(matches!(
         result,
         Err(ProjectionError::Failed(message))
-            if message == "projector apply failed after max retries"
+            if message.contains("projector apply failed after max retries")
+                && message.contains("due-list") && message.contains("TableUnavailable")
     ));
     assert_eq!(table.writes_attempted.load(Ordering::SeqCst), 3);
 }

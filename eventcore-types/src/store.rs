@@ -914,7 +914,9 @@ pub enum EventStoreError {
 
     /// A stored event could not be read as the requested event type.
     ///
-    /// [`EventStore::read_stream`] yields this as an item. The stream holds
+    /// [`EventStore::read_stream`] yields this as an item. Shipped stores also
+    /// return it from [`EventReader::read_events`](crate::EventReader::read_events)
+    /// when a selected row cannot be decoded. The stream holds
     /// an event that the reader's type cannot represent, because the type
     /// changed incompatibly or because another event type was written to the
     /// stream. Every command that reads the stream fails in the same way

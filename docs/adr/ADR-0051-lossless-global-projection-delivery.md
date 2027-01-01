@@ -16,8 +16,16 @@ Project maintainers
 
 This ADR supersedes the PostgreSQL cross-stream cursor and decode
 behavior assumed by ADR-021, ADR-029, ADR-030, and ADR-037 for the transactional
-projection facility. Existing `EventReader` behavior remains available for the
-legacy API.
+projection facility. The legacy API retains its UUID cursor.
+
+**Implementation update after 3.1.0:** The legacy API now also requires
+readers to account for every selected row. This changes the documented
+behavior of `read_events` despite preserving its signature: the shipped
+stores fail the page instead of omitting malformed rows. `read_event_results`
+reports individual failures in order, allowing `run_projection` to stop at
+the first one unless the projector explicitly chooses to skip it. This
+choice does not apply to the transactional runner. Legacy batch runs drain
+until an empty page without capturing a high-water mark.
 
 ## Context
 
@@ -40,7 +48,7 @@ commit timestamps does not by itself solve the problem. PostgreSQL sequence
 values are allocated outside transaction rollback and concurrent transactions
 may commit in another order.
 
-The current reader also deserializes rows directly into a requested event type
+The 2.0.1 reader also deserializes rows directly into a requested event type
 and silently removes failures with `filter_map(... .ok())`. This behavior is
 documented by the existing `EventReader`, so changing that trait in a minor
 release would be a compatibility break. For a transactional projection,
@@ -228,11 +236,12 @@ each event stream.
 
 ## Compatibility and release strategy
 
-The strict delivery trait and `DeliveryPosition` are additive and target
-EventCore 2.1.0. They do not replace UUID-backed `StreamPosition` or change the
-existing `EventReader` promise that incompatible deserializations are skipped.
-Legacy projections continue to use their existing checkpoint table and cursor
-semantics.
+The original 2.1.0 plan added the strict delivery trait and `DeliveryPosition`
+without changing the legacy reader. Through 3.1.0, `EventReader` skipped
+incompatible payloads. The post-3.1.0 change above preserves method signatures
+but intentionally replaces that behavior: `read_events` fails the page, and
+`read_event_results` can report individual failures. Legacy projections still
+use their existing checkpoint table and UUID-backed `StreamPosition`.
 
 Public documentation must distinguish the legacy reader from the transactional
 delivery source and must not describe UUID identifiers as a safe PostgreSQL

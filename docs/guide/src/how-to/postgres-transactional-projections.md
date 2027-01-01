@@ -163,10 +163,12 @@ decisions in the database or restore in-memory state in `on_error`.
 The `Event` type is decoded from the stored JSON payload. Override `decode`
 if you need the envelope's event type name, stream ID or metadata to choose
 how to decode. A decoding error ends the run with
-`TransactionalProjectionError::Decode` and is not offered to `on_error`, and
-every later run fails at the same event until you ship a `decode` that
-accepts the stored shape. [Evolve event schemas](schema-evolution.md) shows
-how to keep old payloads readable.
+`TransactionalProjectionError::Decode` and is not offered to `on_error`.
+Unlike the backend-neutral `Projector`, `PostgresProjector` has no
+`on_decode_error` policy for skipping a bad payload. Every later run fails
+at the same event until you ship a `decode` that accepts the stored shape.
+[Evolve event schemas](schema-evolution.md) shows how to keep old payloads
+readable.
 
 ### Choose which events arrive
 
@@ -174,7 +176,7 @@ A [`ProjectionSelection`][selection] tells the source which events to deliver.
 It has an identifier, a stream filter (`All`, a `Prefix` or a glob `Pattern`)
 and a non-empty list of event type names without duplicates, the values your
 events return from `Event::event_type_name`. A prefix is compared literally
-here, unlike in `read_events` ([#104]).
+here, unlike in `read_events` and `read_event_results` ([#104]).
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_backends/postgres_projections.rs:selection}}
@@ -192,9 +194,10 @@ identifier yourself (the example's `-v1` suffix is there for that) and follow
 
 [`run_transactional_projection`][run] in its default configuration captures
 the source's current high-water mark, applies every selected event up to it,
-and returns. Unlike `run_projection`'s batch mode, which stops after one page,
-the transactional runner's batch run drains the whole backlog, which suits a
-scheduled job, a one-off backfill and tests.
+and returns. Later writes wait for the next run. This fixed end point suits
+a scheduled job or one-off backfill on a busy store. The backend-neutral
+`run_projection` also drains multiple pages, but stops only on an empty
+page, so sustained writes can keep it running indefinitely.
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_backends/postgres_projections.rs:run_batch}}

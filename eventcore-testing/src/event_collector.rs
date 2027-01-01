@@ -20,10 +20,9 @@ use std::sync::{Arc, Mutex};
 /// against the same store shares both: a second collector receives only the
 /// events recorded after the first one ran, and two collectors cannot run on
 /// one store at the same time
-/// ([#65](https://github.com/jwilger/eventcore/issues/65)). A batch-mode run
-/// also delivers at most 1,000 events
-/// ([#56](https://github.com/jwilger/eventcore/issues/56)). For more than one
-/// read of a store in a test, write a projector with a name of its own.
+/// ([#65](https://github.com/jwilger/eventcore/issues/65)). A batch run
+/// collects all available pages. For independent reads of one store, use
+/// projectors with distinct names.
 ///
 /// # Examples
 ///

@@ -58,6 +58,14 @@ impl EventReader for FileBackend {
     ) -> Result<Vec<(E, StreamPosition)>, Self::Error> {
         self.events.read_events(filter, page).await
     }
+
+    async fn read_event_results<E: Event>(
+        &self,
+        filter: EventFilter,
+        page: EventPage,
+    ) -> Result<Vec<eventcore_types::EventRead<E>>, Self::Error> {
+        self.events.read_event_results(filter, page).await
+    }
 }
 
 impl CheckpointStore for FileBackend {

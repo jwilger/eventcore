@@ -21,9 +21,9 @@ See [How a command executes](../concepts/command-execution.md) and
 **At-least-once delivery.** What `run_projection` provides: every selected
 event is passed to the projector's `apply` until `apply` succeeds for it,
 possibly several times, because the checkpoint is saved separately, after the
-event is applied. The exceptions are known defects: events that fail to decode
-are left out ([#66](https://github.com/jwilger/eventcore/issues/66)), and on
-PostgreSQL an event can be passed over
+event is applied. A decoding failure stops the run by default. An explicit
+skip lets the checkpoint advance without a successful apply. On PostgreSQL
+an event can be passed over
 ([#67](https://github.com/jwilger/eventcore/issues/67)). See
 [Projections](../concepts/projections.md#checkpoints-and-the-delivery-guarantee).
 
@@ -51,10 +51,9 @@ way. See [Event modeling](../foundations/event-modeling.md#automation) and
 conflict, set by the `BackoffStrategy` in a retry policy. See
 [Concurrency and retries](../concepts/concurrency.md#the-retry-policy).
 
-**Batch mode.** The default mode of `run_projection`: it reads one page of at
-most 1,000 events, applies them and returns, even when more events are
-waiting, a known defect
-([#56](https://github.com/jwilger/eventcore/issues/56)). The PostgreSQL
+**Batch mode.** The default mode of `run_projection`: it reads pages of up to
+1,000 events until it gets an empty page. Events written while the run is
+in progress can keep it going. The PostgreSQL
 transactional runner's batch run is different: it continues to the newest
 event that existed when it started. See
 [Projections](../concepts/projections.md#batch-and-continuous-modes).

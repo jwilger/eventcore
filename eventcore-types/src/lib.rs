@@ -149,9 +149,10 @@ pub use command::{
 };
 pub use errors::{BusinessRuleMessage, CommandError};
 pub use projection::{
-    AttemptNumber, BackoffMultiplier, BatchSize, CheckpointStore, DelayMilliseconds, EventFilter,
-    EventPage, EventReader, FailureContext, FailureStrategy, MaxConsecutiveFailures, MaxRetries,
-    MaxRetryAttempts, Projector, ProjectorCoordinator, RetryCount, StreamPosition,
+    AttemptNumber, BackoffMultiplier, BatchSize, CheckpointStore, DecodeFailureStrategy,
+    DelayMilliseconds, EventDecodeError, EventFilter, EventPage, EventRead, EventReader,
+    FailureContext, FailureStrategy, MaxConsecutiveFailures, MaxRetries, MaxRetryAttempts,
+    Projector, ProjectorCoordinator, RetryCount, StreamPosition,
 };
 pub use projection_delivery::{
     DeliveryIdentityError, DeliveryPosition, DeliverySourceId, DeliveryUpperBound, EventTypeName,

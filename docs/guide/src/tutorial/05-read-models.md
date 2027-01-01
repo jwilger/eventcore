@@ -97,8 +97,7 @@ Start `src/read_models_test.rs` with the imports and a first test:
 {{#include ../../../../eventcore-examples/tests/library/read_models_test.rs:catalog_test}}
 ```
 
-The default configuration is *batch mode*. A run in batch mode does the
-following and then returns:
+The default configuration is *batch mode*. Here is how a batch catches up:
 
 1. It acquires leadership for the projector's name on the store. If another
    run with the same name is active, this run ends at once with
@@ -110,17 +109,15 @@ following and then returns:
    [*checkpoint*](../concepts/projections.md#checkpoints-and-the-delivery-guarantee)
    stored under that name: the position of the last event this projector
    processed, if any.
-3. It reads one page of events after the checkpoint, at most 1,000.
+3. It reads up to 1,000 matching events after the checkpoint. If the page is
+   empty, the run returns `Ok(())`.
 4. For each event in turn, it calls `apply` and then saves the event's
-   position as the new checkpoint.
+   position as the new checkpoint. After the last event on the page, it goes
+   straight back to step 3.
 
-> **Warning:** A run in batch mode processes at most one page of 1,000 events
-> and returns `Ok` whether or not more remain. The return value does not say
-> which. This is a known defect
-> ([#56](https://github.com/jwilger/eventcore/issues/56)). To follow a longer
-> history, use continuous mode, below. A one-off job can call `run_projection`
-> in a loop and stop after a run in which its projector applied nothing, which
-> the projector has to count for itself.
+One run can therefore build the catalog from more than 1,000 events. It does
+not take a snapshot: it can also pick up new loans recorded while it runs.
+If new events keep arriving fast enough, the run may never find an empty page.
 
 Because of the checkpoint, a second run with the same name continues where
 the first stopped. Add to `src/read_models_test.rs`:
@@ -164,20 +161,23 @@ test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 An event can be delivered more than once. `apply` is called first and the
 checkpoint is saved second. If the process stops between the two, the next
-run loads the older checkpoint and delivers that event again; a checkpoint
-that fails to save is only logged, a known defect
-([#60](https://github.com/jwilger/eventcore/issues/60)), with the same
-effect. Write `apply` so that applying an event twice leaves the same result
+run loads the older checkpoint and delivers that event again. If the save
+fails, the runner retries just the save, not `apply`. By default, after five
+unsuccessful retries it stops with `ProjectionError::Failed`. Restarting then
+can also repeat the event.
+
+Write `apply` so that applying an event twice leaves the same result
 as applying it once. Both read models here do: the catalog sets a copy's
 availability, and open loans inserts and removes by key. A read model that
 incremented a counter would drift.
 
-An event that does not decode is skipped without an error, a known defect
-([#66](https://github.com/jwilger/eventcore/issues/66)). If you change
-`LibraryEvent` so that stored events no longer decode as it, the symptom is
-data missing from read models, with no failure reported. Read
-[Evolve event schemas](../how-to/schema-evolution.md) before changing an event
-type that has stored events.
+If a stored `LibraryEvent` no longer decodes, the projection stops by default
+with the checkpoint still before that event. This happens before `apply`, so
+`on_error` cannot help. A separate
+[decode policy](../concepts/projections.md#when-an-event-cannot-be-decoded)
+can skip it, but skipping a `CopyLent` could leave a borrowed copy on the
+shelf in the catalog. Keep old events readable instead; see
+[Evolve event schemas](../how-to/schema-evolution.md).
 
 Events arrive one at a time in the store's delivery order. On the in-memory
 store that is the order in which they were appended: each stream's events

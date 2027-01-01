@@ -182,11 +182,11 @@
 //! commits. With concurrent writers, a transaction that generates its
 //! identifiers early and commits late can land behind a checkpoint that has
 //! already moved past it, and the projector never sees its events
-//! ([#67](https://github.com/jwilger/eventcore/issues/67)). The reader also drops an event whose payload does not
-//! deserialize ([#66](https://github.com/jwilger/eventcore/issues/66)).
+//! ([#67](https://github.com/jwilger/eventcore/issues/67)). A selected row
+//! that cannot be decoded stops the run unless the projector opts to skip it.
 //!
-//! The [`projections`] module has a second runner that does not share those
-//! weaknesses. It reads from a delivery sequence assigned in commit order,
+//! The [`projections`] module has a second runner that avoids the ordering
+//! gap. It reads from a delivery sequence assigned in commit order,
 //! applies each event and stores the projector's progress in one read-model
 //! transaction, and treats an undecodable payload as an error. Use it for a
 //! read model in PostgreSQL that must not miss or repeat an event.
@@ -221,9 +221,9 @@ use std::{collections::HashMap, time::Duration};
 
 use eventcore_types::{
     CheckpointStore, CommandStateReplayCheckpoint, CommandStateSnapshot, CommandStateSnapshotId,
-    Event, EventFilter, EventPage, EventReader, EventStore, EventStoreError, EventStream,
-    EventStreamSlice, Operation, ProjectorCoordinator, StreamId, StreamPosition, StreamVersion,
-    StreamWrites,
+    Event, EventDecodeError, EventFilter, EventPage, EventRead, EventReader, EventStore,
+    EventStoreError, EventStream, EventStreamSlice, Operation, ProjectorCoordinator, StreamId,
+    StreamPosition, StreamVersion, StreamWrites,
 };
 use futures::StreamExt;
 use nutype::nutype;
@@ -844,6 +844,20 @@ impl EventStore for PostgresEventStore {
     }
 }
 
+async fn load_checkpoint(
+    pool: &Pool<Postgres>,
+    name: &str,
+) -> Result<Option<StreamPosition>, PostgresCheckpointError> {
+    query_scalar::<_, Uuid>(
+        "SELECT last_position FROM eventcore_subscription_versions WHERE subscription_name = $1",
+    )
+    .bind(name)
+    .fetch_optional(pool)
+    .await
+    .map(|position| position.map(StreamPosition::new))
+    .map_err(PostgresCheckpointError::DatabaseError)
+}
+
 /// Keeps one checkpoint per projector name in the
 /// `eventcore_subscription_versions` table, in the same database as the events.
 impl CheckpointStore for PostgresEventStore {
@@ -854,27 +868,10 @@ impl CheckpointStore for PostgresEventStore {
     ///
     /// # Errors
     ///
-    /// Returns [`PostgresCheckpointError::DatabaseError`] if the query fails,
-    /// which includes a database that was not migrated.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the stored position does not decode as a UUID
-    /// ([#124](https://github.com/jwilger/eventcore/issues/124)).
+    /// Returns [`PostgresCheckpointError::DatabaseError`] if the query fails
+    /// or the stored position does not decode as a UUID.
     async fn load(&self, name: &str) -> Result<Option<StreamPosition>, Self::Error> {
-        let row = query("SELECT last_position FROM eventcore_subscription_versions WHERE subscription_name = $1")
-            .bind(name)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(PostgresCheckpointError::DatabaseError)?;
-
-        match row {
-            Some(row) => {
-                let position: Uuid = row.get("last_position");
-                Ok(Some(StreamPosition::new(position)))
-            }
-            None => Ok(None),
-        }
+        load_checkpoint(&self.pool, name).await
     }
 
     /// Stores `position` as the checkpoint for `name`, replacing any earlier
@@ -987,26 +984,29 @@ impl EventReader for PostgresEventStore {
     /// are wildcards ([#104](https://github.com/jwilger/eventcore/issues/104)). A stream pattern is translated to an
     /// anchored regular expression, in which `*` also matches `/`.
     ///
-    /// A selected row whose payload does not deserialize as `E` is dropped
-    /// without an error ([#66](https://github.com/jwilger/eventcore/issues/66)), so a page can hold fewer events than
-    /// the limit while more remain, and an empty page does not prove that the
-    /// end was reached.
-    ///
     /// # Errors
     ///
-    /// Returns [`EventStoreError::StoreFailure`] if the query fails.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the `event_id` or `event_data` column of a returned row does
-    /// not decode as a UUID or as JSON ([#124](https://github.com/jwilger/eventcore/issues/124)).
+    /// Returns [`EventStoreError::StoreFailure`] if the query or row extraction
+    /// fails and [`EventStoreError::DeserializationFailed`] if a selected
+    /// payload does not decode as `E`.
     async fn read_events<E: Event>(
         &self,
         filter: EventFilter,
         page: EventPage,
     ) -> Result<Vec<(E, StreamPosition)>, Self::Error> {
-        // Query events ordered by event_id (UUID7, monotonically increasing).
-        // Use event_id directly as the global position - no need for ROW_NUMBER.
+        self.read_event_results(filter, page)
+            .await?
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .map_err(Into::into)
+    }
+
+    async fn read_event_results<E: Event>(
+        &self,
+        filter: EventFilter,
+        page: EventPage,
+    ) -> Result<Vec<EventRead<E>>, Self::Error> {
+        // The legacy UUID cursor orders identifiers, not transaction commits.
         let after_event_id: Option<Uuid> = page.after_position().map(|p| p.into_inner());
         let limit: i64 = page.limit().into_inner() as i64;
 
@@ -1052,18 +1052,22 @@ impl EventReader for PostgresEventStore {
             .await
             .map_err(|error| map_sqlx_error(error, Operation::ReadStream))?;
 
-        let events: Vec<(E, StreamPosition)> = rows
-            .into_iter()
-            .filter_map(|row| {
-                let event_data: Json<Value> = row.get("event_data");
-                let event_id: Uuid = row.get("event_id");
-                serde_json::from_value::<E>(event_data.0)
-                    .ok()
-                    .map(|e| (e, StreamPosition::new(event_id)))
+        rows.into_iter()
+            .map(|row| {
+                let read_error = |error| map_sqlx_error(error, Operation::ReadStream);
+                // Keep JSON decoding inside the positioned result. Even valid
+                // JSONB can exceed serde_json's nesting or numeric limits.
+                let event_data: Json<&RawValue> = row.try_get("event_data").map_err(read_error)?;
+                let event_id: Uuid = row.try_get("event_id").map_err(read_error)?;
+                let stream_id: &str = row.try_get("stream_id").map_err(read_error)?;
+                EventDecodeError::at_position(
+                    StreamPosition::new(event_id),
+                    stream_id,
+                    type_filter,
+                    serde_json::from_str(event_data.0.get()),
+                )
             })
-            .collect();
-
-        Ok(events)
+            .collect()
     }
 }
 
@@ -1323,26 +1327,10 @@ impl CheckpointStore for PostgresCheckpointStore {
     ///
     /// # Errors
     ///
-    /// Returns [`PostgresCheckpointError::DatabaseError`] if the query fails.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the stored position does not decode as a UUID
-    /// ([#124](https://github.com/jwilger/eventcore/issues/124)).
+    /// Returns [`PostgresCheckpointError::DatabaseError`] if the query fails
+    /// or the stored position does not decode as a UUID.
     async fn load(&self, name: &str) -> Result<Option<StreamPosition>, Self::Error> {
-        let row = query("SELECT last_position FROM eventcore_subscription_versions WHERE subscription_name = $1")
-            .bind(name)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(PostgresCheckpointError::DatabaseError)?;
-
-        match row {
-            Some(row) => {
-                let position: Uuid = row.get("last_position");
-                Ok(Some(StreamPosition::new(position)))
-            }
-            None => Ok(None),
-        }
+        load_checkpoint(&self.pool, name).await
     }
 
     /// Stores `position` as the checkpoint for `name`, replacing any earlier

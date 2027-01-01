@@ -29,16 +29,17 @@ run_projection(projector, &backend, config)
   ├── load checkpoint → Option<StreamPosition>
   │
   └── Poll loop:
-      ├── read_events(filter, page_after_checkpoint)
-      ├── For each (event, position):
+      ├── read_event_results(filter, page_after_checkpoint)
+      ├── For each selected row in order:
+      │   ├── Decode error: on_decode_error → stop or explicitly skip and save
       │   ├── projector.apply(event, position, context)
       │   ├── On success: save checkpoint
       │   ├── On error: projector.on_error(FailureContext)
       │   │   ├── Fatal → stop, return error
       │   │   ├── Skip → log, save checkpoint, continue
       │   │   └── Retry → backoff, retry event
-      │   └── Continue
-      ├── If Batch mode: exit after one poll
+      │   └── Failed save: retry only the save; stop on exhaustion
+      ├── If Batch mode: repeat immediately until an empty page
       └── If Continuous mode: sleep (poll_interval or empty_poll_backoff)
 ```
 
@@ -49,6 +50,7 @@ run_projection(projector, &backend, config)
 - `apply(event, position, context)` — Process single event
 - `name()` — Unique identifier for checkpointing and coordination
 - `on_error(FailureContext)` — Decide failure strategy (Fatal/Skip/Retry)
+- `on_decode_error(&EventDecodeError)` — Stop by default or explicitly skip a selected row
 
 **CheckpointStore** — Progress tracking:
 
@@ -91,8 +93,8 @@ never skipped across page boundaries. Backends push down as follows: PostgreSQL 
 - `continuous()` — Switch to continuous polling mode (default: batch)
 - `poll_interval(Duration)` — Delay between polls when events were found
 - `empty_poll_backoff(Duration)` — Delay when no events found (longer to reduce load)
-- `poll_failure_backoff(Duration)` — Delay after poll failure
-- `max_consecutive_poll_failures(MaxConsecutiveFailures)` — Infrastructure failure threshold
+- `poll_failure_backoff(Duration)` — Delay before retrying a read or save
+- `max_consecutive_poll_failures(MaxConsecutiveFailures)` — Retry limit per page read or checkpoint save
 - `event_retry_max_attempts(MaxRetryAttempts)` — Per-event retry limit
 - `event_retry_delay(Duration)` — Initial backoff delay
 - `event_retry_backoff_multiplier(BackoffMultiplier)` — Exponential growth factor (≥ 1.0)

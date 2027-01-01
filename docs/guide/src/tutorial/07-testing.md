@@ -103,14 +103,17 @@ policy, and collects the store's events for the assertions. Add both tests to
 {{#include ../../../../eventcore-examples/tests/library/testing_test.rs:scenario_refused}}
 ```
 
-`TestScenario` suits a specification of one command, and two of its habits
-shape how you write one. `then_events` compares against every event in the
-store, the Given events included, in the order they were stored, so the
-expected list starts with the Givens. It gathers them with one batch-mode
-projection and so sees at most the first 1,000. `failed_with` compares the
-two errors' `Display` text and not their types, so it passes for any error
-whose message matches. A scenario also ends with its command: for a sequence
-of commands, or to assert on a read model, use a store directly.
+`TestScenario` suits a specification of one command. `then_events` compares
+against the collected events of the command's event type in storage order,
+so the expected list starts with the Givens. `failed_with` compares the two
+errors' `Display` text and not their types, so it passes for any error whose
+message matches. For a sequence of commands, or to assert on a read model,
+use a store directly.
+
+The collector reads in batch mode until a page comes back empty. If the
+projection fails, `TestScenario` discards that error and compares only the
+events collected before the failure. To test decoding or delivery, run the
+collector yourself and check the result of `run_projection`.
 
 ## Collect events with `EventCollector`
 
@@ -127,7 +130,6 @@ Like any projector it has a name, and the name is always `event-collector`,
 so every collector on one store shares one checkpoint and one leadership lock
 ([#65](https://github.com/jwilger/eventcore/issues/65)): a second collector
 run on the same store receives only the events recorded after the first run.
-One run in batch mode also delivers at most 1,000 events.
 
 ## Force conflicts with `DeterministicConflictStore`
 

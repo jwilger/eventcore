@@ -102,11 +102,11 @@ that spans two streams is two calls. `when` runs the real `execute` against an
 in-memory store, so the test takes the same read, fold, decide and append path
 as production.
 
-A Then cannot be transcribed on its own. `then_events` compares with every
-event of the command's event type in the store (at most 1,000), the Given
-events included, in the order they were appended, which is why the test builds
-its expected list from Given plus Then. `failed_with` compares the display
-text of two errors, so give every refusal its own message.
+A Then cannot be transcribed on its own. `then_events` compares with the
+collected events of the command's event type in append order, the Given
+events included. That is why the test builds its expected list from Given
+plus Then. `failed_with` compares the display text of two errors, so give
+every refusal its own message.
 
 [Testing](../tutorial/07-testing.md) goes further, and
 [Test for conflicts and failures](../how-to/testing-failures.md) covers what a
@@ -140,10 +140,11 @@ model.
 {{#include ../../../../eventcore-examples/tests/guide_coming_from/catalog.rs:view_test}}
 ```
 
-`run_projection` with the default configuration is in batch mode: it processes
-one page of up to 1,000 events and returns, even if more are waiting, a known
-defect ([#56]).
-A deployed read model runs the same projector in continuous mode and is
+By default `run_projection` reads pages of up to 1,000 events until it finds
+an empty page. One batch run therefore covers the whole Given, however many
+pages it spans. Check that the run succeeded before asserting on the view:
+by default an event that cannot be decoded stops the run before `apply`.
+A deployed read model can run the same projector in continuous mode and is
 eventually consistent with the events.
 [Read models](../tutorial/05-read-models.md) builds the catalog, and
 [Projections](../concepts/projections.md) states the delivery and checkpoint
@@ -284,5 +285,4 @@ compatibility guarantee; see
 [`Projector`]: https://docs.rs/eventcore/latest/eventcore/trait.Projector.html
 [`run_projection`]: https://docs.rs/eventcore/latest/eventcore/fn.run_projection.html
 [`TestScenario`]: https://docs.rs/eventcore-testing/latest/eventcore_testing/struct.TestScenario.html
-[#56]: https://github.com/jwilger/eventcore/issues/56
 [#58]: https://github.com/jwilger/eventcore/issues/58

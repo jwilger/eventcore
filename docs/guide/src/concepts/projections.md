@@ -46,9 +46,10 @@ projectors with the same name on the same store share one checkpoint and
 exclude each other, whatever their types. Changing a deployed projector's name
 makes it start again from the first event.
 
-`on_error(&mut self, ctx)` is called when `apply` fails and chooses what the
-runner does next. Its default is to stop, and
-[When `apply` fails](#when-apply-fails) describes the choices.
+Two methods choose what the runner does when it cannot process an event.
+[`on_decode_error`](#when-an-event-cannot-be-decoded) handles a payload that
+cannot be turned into an `Event`. [`on_error`](#when-apply-fails) handles an
+error returned by `apply`. Both stop the run by default.
 
 `run_projection(projector, &store, config)` takes the projector by value, and
 `Projector` requires `Send + 'static`. Whatever the rest of your application
@@ -73,21 +74,24 @@ shows how to combine them.
 3. **Read a page.** It asks the store for up to 1,000 events of the
    projector's event type, positioned after the checkpoint. The page size is
    fixed.
-4. **Apply each event in the page**, in position order. After each successful
-   `apply` the runner saves that event's position as the new checkpoint.
+4. **Process the page** in position order. After each successful `apply` or
+   explicit skip, the runner saves that position as the new checkpoint before
+   moving to the next event.
 5. **Finish or poll again**, depending on the mode.
 
 ### Batch and continuous modes
 
 [`ProjectionConfig::default()`](https://docs.rs/eventcore/latest/eventcore/struct.ProjectionConfig.html)
-is batch mode: after one page, `run_projection` returns `Ok(())`.
+selects batch mode. After each nonempty page, even a short one, the runner
+immediately reads again from the new checkpoint. It returns `Ok(())` when a
+read finds no more matching events. With 1,001 events and no writers, that
+means three reads: 1,000 events, one event, then an empty page.
 
-> **Warning:** A batch run processes at most one page of 1,000 events, and its
-> return value does not say whether more remain, a known defect ([#56]). A job
-> that calls `run_projection` once and treats `Ok` as "caught up" leaves the
-> read model short by everything past the first page. To catch up with batch
-> runs, call it repeatedly and count what the projector applies until a run
-> applies nothing. To follow the store, use continuous mode.
+A batch is **not a snapshot**. It can pick up events appended during the run,
+and if writers keep every page nonempty, it can run indefinitely. When
+upgrading, remove loops that called `run_projection` once per page. If a job
+relied on returning after 1,000 events, use a bounded `EventReader` read
+instead, or pause writers for a rebuild that must finish.
 
 `.continuous()` selects continuous mode, in which step 5 sleeps and returns to
 step 3 indefinitely. A continuous run returns only on an error. It has no
@@ -107,13 +111,13 @@ when rebuilding a large read model.
 ### Configuration and defaults
 
 [Configuration reference](../reference/configuration.md#projectionconfig)
-lists every `ProjectionConfig` setting with its default. The settings not
-covered elsewhere in this chapter govern failed reads. A failed read of a page
-(the database was unreachable, say) is logged and retried after
-`poll_failure_backoff`, in both modes. Once `max_consecutive_poll_failures`
-reads in a row have failed, the next failure ends the run with
-`ProjectionError::Failed`: with the default of 5, that is the sixth
-consecutive failure. A successful read resets the count.
+lists every `ProjectionConfig` setting with its default. In both modes the
+runner logs a failed page read (the database was unreachable, say) and retries
+it after `poll_failure_backoff` (100 ms). `max_consecutive_poll_failures`
+allows five retries by default: the sixth consecutive failure ends the run
+with `ProjectionError::Failed`. A successful read resets the count. The same
+settings govern [checkpoint saves](#checkpoints-and-the-delivery-guarantee),
+with a separate count for each save.
 
 The setters for `max_consecutive_poll_failures`, `event_retry_max_attempts`
 and `event_retry_backoff_multiplier` take the types `MaxConsecutiveFailures`,
@@ -136,27 +140,29 @@ up the page. Because the stored name is the whole criterion, changing what
 the old name, a known defect ([#73]) that
 [Events](events.md#how-projections-read-events) explains.
 
-Each selected event is decoded from its stored JSON into the projector's event
-type. On all four backends, an event that fails to decode is left out of the
-page with no error and no log line, a known defect ([#66]). The checkpoint
-moves past it when a later event is applied, so the event is never delivered
-and the read model is missing one fact with nothing to show for it. The usual
-cause is a change to the event type that old payloads no
-longer fit. Test stored payloads against new code when you
-[change event types](events.md#changing-event-types-over-time), and count
-applied events during a rebuild, as
-[the rebuild procedure](../how-to/projections-in-production.md#rebuild-a-read-model)
-does.
+### When an event cannot be decoded
 
-A second known defect makes this worse ([#57]). The page limit is applied
-before decoding, and the checkpoint moves only when an event is applied. If
-1,000 consecutive selected events all fail to decode, the page comes back
-empty, the runner has nothing to advance past, and it reads the same page on
-every poll. The projector stops for good behind those events while
-`run_projection` keeps running and reports nothing. Only a
-[lag measurement](../how-to/observability.md#measure-projection-lag) shows
-it, and the way out is a projector whose event type can decode the stored
-payloads.
+The runner calls
+[`EventReader::read_event_results`](events.md#how-projections-read-events).
+On all four shipped backends, a selected row that cannot be decoded still
+occupies its place in the page. Even 1,000 such rows make a nonempty page.
+The runner processes earlier rows first. At the bad row it calls
+`Projector::on_decode_error(&mut self, error: &EventDecodeError) -> DecodeFailureStrategy`.
+The error carries the position, stream ID, stored type name and decoder
+diagnostic. There is no event to pass to `apply`, so neither `apply` nor
+`on_error` runs for that row.
+
+- `DecodeFailureStrategy::Fatal` (the default) logs an error and returns
+  `ProjectionError::Failed`. The checkpoint stays before the bad row. Restore
+  the ability to decode the payload and restart under the same name.
+- `DecodeFailureStrategy::Skip` logs a warning and saves the bad row's position
+  before continuing. Choose it only if the read model is correct without that
+  fact. A restart after the save will not revisit it.
+
+Older runners could silently omit an incompatible event and checkpoint a
+later one. Upgrading does not recover those events. Test the new decoder on
+stored payloads and [rebuild the read model](#rebuilding-a-read-model) if it
+may already have gaps.
 
 ## Checkpoints and the delivery guarantee
 
@@ -164,22 +170,24 @@ A checkpoint is the position of the last event a projector finished with,
 stored by the store under the projector's name. It lets a run resume where the
 previous one stopped.
 
-The runner saves the checkpoint after every event, as a separate operation
-from your `apply`. The two are not atomic, so an event can be applied more
-than once. The guarantee is at-least-once delivery: every selected event is
-passed to `apply` until `apply` succeeds for it, possibly several times. It
-has exceptions. An event for which the projector answers `Skip` is never
-applied successfully, an event that fails to decode is never delivered
-([#66]), and a full page of such events stops delivery altogether ([#57]). On
-PostgreSQL, an event whose transaction commits late can be passed over
-([#67], [below](#ordering-and-the-postgresql-caveat)).
+Delivery is at least once: the runner advances only after `apply` succeeds
+or the projector explicitly skips the event. This relies on the store not
+adding events behind a saved position. On PostgreSQL a late commit can break
+that assumption ([#67], [below](#ordering-and-the-postgresql-caveat)).
 
-A repeat happens when the process stops after `apply` returned and before the
-checkpoint was saved. It also happens when saving the checkpoint fails: the
-runner logs one warning and carries on with the next event, a known defect
-([#60]). A store that refuses checkpoint writes for an hour produces an hour
-of warnings, and a crash at the end of it replays the hour. Alert on the
-message `Failed to save checkpoint after successful event processing`.
+If a checkpoint save fails, the runner retries **only the save**, at the same
+position. It does not repeat `apply`, reconsider a skip or process the next
+event while it waits. Each save gets its own `max_consecutive_poll_failures`
+retries, spaced by `poll_failure_backoff`, independent of read failures and
+previous saves. By default that is one attempt and five retries, 100 ms apart.
+If the last attempt fails, the runner logs an error and returns
+`ProjectionError::Failed`. A failed checkpoint *load* ends the run immediately.
+
+The read-model update and the save are separate operations. If the process
+stops between them or the save never succeeds, a restart from the older
+checkpoint can deliver the event again. When upgrading from a runner that
+only warned on save failure, make sure your supervisor reports a failed run
+and restarts it once the checkpoint store is healthy.
 
 Write `apply` so that applying an event twice leaves the read model as it was
 after the first time. Setting a copy's availability to "out, due 23 March" is
@@ -229,16 +237,14 @@ event first:
 {{#include ../../../../eventcore-examples/tests/guide_concepts/projections.rs:fatal}}
 ```
 
-`Fatal` keeps the read model honest: it is stale and visibly stuck until
-someone fixes the projector, and it is never silently wrong. The returned
-error carries the fixed text `projector apply failed` and not your error
-value, and the runner logs nothing, a known defect ([#59]). A supervisor that
-records only the result of `run_projection` learns that a projector stopped
-and not why, so log the error and the position in `on_error`, which is the one
-place that has both.
+For both `Fatal` and exhausted retries the runner logs at error level and
+includes the projector's name, the position and the `Debug` representation of
+your error in both the log and the returned `ProjectionError::Failed` message.
+If you used to log these in `on_error`, check for duplicate reports and make
+sure `Debug` does not expose sensitive data.
 
 `Skip` logs a warning, saves the failed event's position as the checkpoint,
-and moves on. The event is never applied:
+and moves on without retrying. It does not undo any changes `apply` made:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_concepts/projections.rs:skip}}
@@ -381,9 +387,9 @@ model exactly once.
 
 It also reads differently. Events are delivered in the order their
 transactions committed, through a sequence the backend maintains for the
-purpose, so a late commit cannot fall behind the checkpoint. A payload that
-fails to decode stops the run with an error, where `run_projection` would drop
-it.
+purpose, so a late commit cannot fall behind the checkpoint. A batch stops at
+a high-water mark captured at the start, unlike `run_projection`, which reads
+until it finds an empty page.
 
 The guarantee covers what `apply` does through the transaction it is given. A
 call to another service from `apply` is still at-least-once, and the read
@@ -395,22 +401,17 @@ is the guide.
 
 ## What `run_projection` does not do
 
-The polling runner applies one event per call to `apply` and writes one
-checkpoint per event, so a read model that would benefit from batched writes
-has to batch inside the projector and accept more repeats after a crash. One
-runner per name processes every event in sequence. EventCore cannot partition
+The polling runner calls `apply` for one event at a time and saves progress
+per event, not per page. Buffering writes until the end of a page risks
+losing them in a crash after the checkpoint advances. One runner per name
+processes every event in sequence. EventCore cannot partition
 a projector's work across runners, and a second instance with the same name
 is a standby. No backend-neutral way exists to update a read model in the same
 transaction as the command that recorded the event: every projection runs
 after the append, on its own schedule.
 
 [#45]: https://github.com/jwilger/eventcore/issues/45
-[#56]: https://github.com/jwilger/eventcore/issues/56
-[#57]: https://github.com/jwilger/eventcore/issues/57
-[#59]: https://github.com/jwilger/eventcore/issues/59
-[#60]: https://github.com/jwilger/eventcore/issues/60
 [#64]: https://github.com/jwilger/eventcore/issues/64
-[#66]: https://github.com/jwilger/eventcore/issues/66
 [#67]: https://github.com/jwilger/eventcore/issues/67
 [#68]: https://github.com/jwilger/eventcore/issues/68
 [#73]: https://github.com/jwilger/eventcore/issues/73

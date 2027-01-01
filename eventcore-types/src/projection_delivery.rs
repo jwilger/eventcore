@@ -408,12 +408,10 @@ impl PersistedEventEnvelope {
 /// transactional projection runner.
 ///
 /// `ProjectionSource` is the stricter counterpart of
-/// [`EventReader`](crate::EventReader). The shipped readers drop an event
-/// they cannot decode
-/// ([#66](https://github.com/jwilger/eventcore/issues/66)), and the
-/// PostgreSQL reader can let an event appear behind a projector's checkpoint
-/// ([#67](https://github.com/jwilger/eventcore/issues/67)). A source
-/// may do neither, which is what allows a runner to
+/// [`EventReader`](crate::EventReader). Both must account for every selected
+/// row. The PostgreSQL reader can let an event appear behind a projector's
+/// checkpoint ([#67](https://github.com/jwilger/eventcore/issues/67)).
+/// A source must also prevent that gap, which allows a transactional runner to
 /// promise that every selected event changes a read model exactly once. The
 /// shipped implementation is `PostgresProjectionSource` in
 /// `eventcore-postgres`, and the guide chapter

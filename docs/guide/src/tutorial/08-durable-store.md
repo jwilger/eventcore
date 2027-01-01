@@ -83,9 +83,10 @@ back clones of the Rust values that were appended. A database store hands
 back JSON decoded with `serde`, possibly written by an older version of your
 program. From now on, renaming a variant, removing a field or changing a
 field's type can make stored events undecodable. A command that reads such an
-event fails with `CommandError::EventStoreError`, and a projection skips it
-silently. Read [Evolve event schemas](../how-to/schema-evolution.md) before
-changing an event that has been stored, and treat the string returned by
+event fails with `CommandError::EventStoreError`. A projection that selects
+it stops by default with `ProjectionError::Failed`, leaving the checkpoint
+before that event. Read [Evolve event schemas](../how-to/schema-evolution.md)
+before changing an event that has been stored, and treat the string returned by
 `event_type_name` as permanent.
 
 A command that records nothing is no longer version-checked

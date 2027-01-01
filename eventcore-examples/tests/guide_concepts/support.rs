@@ -153,7 +153,7 @@ impl<E: Send + 'static> Projector for Collector<E> {
 }
 
 /// Every event of type `E` in the store, in the order a projector receives
-/// them (up to the 1,000 events one batch run delivers).
+/// them across all pages.
 pub(crate) async fn events_of<E>(store: &InMemoryEventStore) -> Vec<E>
 where
     E: Event,

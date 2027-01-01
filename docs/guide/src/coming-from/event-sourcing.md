@@ -181,28 +181,32 @@ the command.
 ### Projections poll, one event at a time
 
 [`run_projection`] takes leadership for the projector's name, loads its
-checkpoint, reads a page of up to 1,000 events after it whose stored type name
-equals the projector's `Event::event_type_name()`, and calls
-`Projector::apply` for each, saving the checkpoint after every event. Batch
-mode, the default, returns after that one page even when more events are
-waiting, a known defect ([#56]). Continuous mode sleeps and polls again.
+checkpoint and reads pages of up to 1,000 events whose stored type name
+matches the projector's `Event::event_type_name()`. Batch mode, the default,
+reads until a page comes back empty. There is no high-water mark: sustained
+writes can keep a batch running indefinitely. Continuous mode sleeps after
+each page, empty or not, and polls again.
+
+A selected payload that cannot be decoded stops the run by default, with the
+checkpoint still before that row. Only an explicit `Skip` from
+`Projector::on_decode_error` lets the runner warn and checkpoint it without
+calling `apply`. If a checkpoint write fails, the runner retries only the
+save and stops when retries run out. A restart can still repeat an update:
+the read model and the checkpoint are written separately.
 
 A projector cannot select a stream, a category or a variant, so with one
 application enum every projector deserializes every event in the store.
 Delivery is at least once. Throughput is bounded by the loop: one leader and
-one poll loop for each projector name, one `apply` call and one checkpoint
-write for each event. Leadership reaches as far as the backend's lock, which
-on SQLite is one process ([#68]). There are no partitions, no competing
-consumers, and no projections that commit with the append.
+one poll loop for each projector name, applying and checkpointing one event
+at a time. Leadership reaches as far as the backend's lock, which on SQLite
+covers only runners sharing one store value ([#68]). There are no partitions,
+no competing consumers, and no projections that commit with the append.
 
-> **Warning:** `run_projection` leaves out, without an error, any event whose
-> payload does not deserialize into the projector's event type, a known defect
-> ([#66]). On PostgreSQL a position is a UUID that the writing process
-> generates before its transaction commits, so with concurrent writers an
-> event can sort below a checkpoint that is already saved and never be
-> delivered, another ([#67]). The
+> **Warning:** On PostgreSQL, `run_projection` uses a UUID position generated
+> before the writing transaction commits. With concurrent writers an event can
+> sort below an already saved checkpoint and never be delivered ([#67]). The
 > [transactional runner](../how-to/postgres-transactional-projections.md)
-> reads in commit order and reports decode failures.
+> reads in commit order and commits read-model changes with progress.
 > [Projections](../concepts/projections.md) has the full semantics.
 
 ## What EventCore does not have
@@ -337,12 +341,13 @@ order projections deliver.
 
 EventCore is at version 3.1.
 [Experimental features](../experimental/overview.md) are outside the stable
-API's compatibility promise. One contract suite, `backend_contract_tests!` in
-`eventcore-testing`, runs against all four backends (in-memory, SQLite,
-PostgreSQL and file); it never runs two appends at once, so it does not test
-that a backend's version check is atomic ([#108]). The contribution rules
-require zero surviving mutants under `cargo mutants`, which CI runs on release
-pull requests. The sources need Rust 1.88, which no crate declares as its
+API's compatibility promise. The `backend_contract_tests!` macro in
+`eventcore-testing` runs the same 28 tests against all four backends
+(in-memory, SQLite, PostgreSQL and file), including a test for selected
+payloads that fail to decode. The suite never runs two appends at once, so it
+does not test that a backend's version check is atomic ([#108]).
+The contribution rules require zero surviving mutants under `cargo mutants`,
+which CI runs on release pull requests. The sources need Rust 1.88, which no crate declares as its
 `rust-version` ([#109]). Known defects are tracked as
 [open issues](https://github.com/jwilger/eventcore/issues), and this book
 links the issue wherever it describes the behavior.
@@ -358,10 +363,8 @@ links the issue wherever it describes the behavior.
 [`StreamResolver`]: https://docs.rs/eventcore/latest/eventcore/trait.StreamResolver.html
 [`Event::event_type_name`]: https://docs.rs/eventcore/latest/eventcore/trait.Event.html#tymethod.event_type_name
 [`TestScenario`]: https://docs.rs/eventcore-testing/latest/eventcore_testing/struct.TestScenario.html
-[#56]: https://github.com/jwilger/eventcore/issues/56
 [#58]: https://github.com/jwilger/eventcore/issues/58
 [#64]: https://github.com/jwilger/eventcore/issues/64
-[#66]: https://github.com/jwilger/eventcore/issues/66
 [#67]: https://github.com/jwilger/eventcore/issues/67
 [#68]: https://github.com/jwilger/eventcore/issues/68
 [#69]: https://github.com/jwilger/eventcore/issues/69

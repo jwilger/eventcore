@@ -150,9 +150,8 @@
 //!   collector run against the same store receives only the events recorded
 //!   since the first
 //!   ([#65](https://github.com/jwilger/eventcore/issues/65)).
-//! - [`TestScenario`] and [`EventCollector`] read through one batch-mode
-//!   projection run, which delivers at most 1,000 events
-//!   ([#56](https://github.com/jwilger/eventcore/issues/56)).
+//! - [`TestScenario`] and [`EventCollector`] collect all available pages
+//!   in a single batch run, so allow space for the full result.
 //!
 //! # Guide
 //!

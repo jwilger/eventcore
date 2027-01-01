@@ -79,7 +79,7 @@ where
 
 // ANCHOR: stored
 /// Stands for any event stored under one type name. It deserializes from any
-/// JSON document, so a reader asked for this type drops nothing.
+/// JSON document, even one the application's event type cannot decode.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(transparent)]
 pub(crate) struct Stored(serde_json::Value);
@@ -310,11 +310,18 @@ async fn lag_counts_the_events_a_projector_cannot_decode() {
         .expect("event appends");
     let _ = store.append_events(writes).await.expect("event commits");
 
-    // When: the projector runs again
-    run_catalog_once(&store).await;
+    // When: the default decode policy stops the projector
+    let catalog = Arc::new(RwLock::new(HashMap::new()));
+    let error = run_projection(
+        CatalogProjector::new("catalog", catalog),
+        &store,
+        ProjectionConfig::default(),
+    )
+    .await
+    .expect_err("incompatible event");
+    assert!(error.to_string().contains("CopyWithdrawn"));
 
-    // Then: a count of the events the projector's own type can decode says
-    // nothing is pending
+    // Then: a typed read also fails instead of reporting an empty page
     let checkpoint = store
         .load("catalog")
         .await
@@ -326,8 +333,11 @@ async fn lag_counts_the_events_a_projector_cannot_decode() {
             EventPage::after(checkpoint, BatchSize::new(1000)),
         )
         .await
-        .expect("events read");
-    assert!(decodable.is_empty());
+        .expect_err("cannot decode the stored variant");
+    assert!(matches!(
+        decodable,
+        eventcore_types::EventStoreError::DeserializationFailed { .. }
+    ));
 
     // And: the count of stored events shows the one the projector never got
     assert_eq!(catalog_lag(&store).await, Ok(1));

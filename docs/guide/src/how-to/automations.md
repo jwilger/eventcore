@@ -51,8 +51,9 @@ the [transactional runner](postgres-transactional-projections.md):
 ([the ordering caveat](../concepts/projections.md#ordering-and-the-postgresql-caveat)),
 and for an automation a missed event is work that is never done.
 
-The projector retries every failure, because `apply` can fail only when the
-to-do database does, and that says nothing about the event:
+The projector requests a retry for every `apply` failure, because `apply`
+can fail only when the to-do database does, and that says nothing about the
+event:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_howto/automations.rs:todo_projector}}
@@ -182,24 +183,22 @@ never as the delivery itself.
 
 ## See that it is stuck
 
-An automation that has stopped produces no errors; work stops being done.
-The value `run_reservations` returns is the only report of a failed half, so
-log it where you supervise the task.
+Watch the result of `run_reservations` where you supervise the task. The
+projection logs terminal `apply` and decode failures, but either half can
+stop the automation.
 [Projection lag](observability.md#measure-projection-lag) for the to-do
 projector shows an observing half that is running and behind. The age of the
 oldest item on the list shows an acting half that is failing or an item that
 can never be completed: store the time an item was first listed in its row
 and alert when the oldest exceeds what the business tolerates.
 
-None of these sees an event the projector was never given. A reader drops a
-stored event it cannot deserialize before the projector is called ([#66]), so
-the item is never listed. The count comparison in
-[Rebuild a read model](projections-in-production.md#rebuild-a-read-model)
-detects that, and [Evolve event schemas](schema-evolution.md) explains how to
-avoid it.
+Keep the default fatal decode policy for a to-do list. If the projector
+cannot decode a return, skipping it could leave a reservation unmade even
+when lag reads zero. Instead, [fix the decoder](schema-evolution.md) and
+restart: the checkpoint still precedes the return. If an older reader
+already passed it, [rebuild the list](projections-in-production.md#rebuild-a-read-model).
 
 [#58]: https://github.com/jwilger/eventcore/issues/58
-[#66]: https://github.com/jwilger/eventcore/issues/66
 [#68]: https://github.com/jwilger/eventcore/issues/68
 [#74]: https://github.com/jwilger/eventcore/issues/74
 [#88]: https://github.com/jwilger/eventcore/issues/88

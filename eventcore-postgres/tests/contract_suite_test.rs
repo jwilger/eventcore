@@ -8,7 +8,12 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use eventcore_postgres::PostgresEventStore;
+use eventcore_postgres::{PostgresCheckpointError, PostgresCheckpointStore, PostgresEventStore};
+use eventcore_testing::contract::ContractTestEvent;
+use eventcore_types::{
+    BatchSize, CheckpointStore, EventFilter, EventPage, EventReader, EventStoreError, Operation,
+    StreamPosition,
+};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use uuid::Uuid;
 
@@ -152,6 +157,100 @@ impl ContractSchema {
             .expect("connect to isolated contract schema");
         PostgresEventStore::from_pool(pool.clone()).migrate().await;
         move || from_pool(pool.clone())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn positioned_decode_failure() {
+    let schema = ContractSchema::create().await;
+    eventcore_testing::contract::test_positioned_decode_failure(
+        schema.factory(PostgresEventStore::from_pool).await,
+    )
+    .await
+    .expect("positioned decode failure");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn selected_decode_failure_in_deep_json_is_positioned_between_valid_rows() {
+    // Given a payload accepted by JSONB but deeper than serde_json's Value limit
+    let schema = ContractSchema::create().await;
+    let pool = (schema.factory(std::convert::identity).await)();
+    for (version, payload) in [
+        (1, "{\"stream_id\":\"first\"}".to_owned()),
+        (2, format!("{}0{}", "[".repeat(150), "]".repeat(150))),
+        (3, "{\"stream_id\":\"last\"}".to_owned()),
+    ] {
+        let _ = sqlx::query("INSERT INTO eventcore_events (event_id, stream_id, stream_version, event_type, event_data) VALUES ($1, 'deep', $2, 'ContractTestEvent', $3::jsonb)")
+            .bind(Uuid::from_u128(version)).bind(i64::try_from(version).expect("small version")).bind(payload)
+            .execute(&pool).await.expect("insert JSONB");
+    }
+    // When reading the whole page
+    let rows = PostgresEventStore::from_pool(pool)
+        .read_event_results::<ContractTestEvent>(
+            EventFilter::all(),
+            EventPage::first(BatchSize::new(3)),
+        )
+        .await
+        .expect("readable columns");
+    // Then only the middle row fails, without losing its position
+    let [Ok((_, first)), Err(error), Ok((_, last))] = rows.as_slice() else {
+        panic!("{rows:?}")
+    };
+    assert_eq!(
+        [*first, error.position, *last],
+        [1, 2, 3].map(|n| StreamPosition::new(Uuid::from_u128(n)))
+    );
+    assert_eq!(error.stream_id.as_ref(), "deep");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn schema_drift_is_a_read_error_not_a_payload_error_or_panic() {
+    // Given a migrated database whose event_data column no longer holds JSONB
+    let schema = ContractSchema::create().await;
+    let pool = (schema.factory(std::convert::identity).await)();
+    let _ = sqlx::query(
+        "ALTER TABLE eventcore_events ALTER COLUMN event_data TYPE text USING event_data::text",
+    )
+    .execute(&pool)
+    .await
+    .expect("change column type");
+    let _ = sqlx::query("INSERT INTO eventcore_events (event_id, stream_id, stream_version, event_type, event_data) VALUES ($1, 'drift', 1, 'ContractTestEvent', '{}')")
+        .bind(Uuid::now_v7()).execute(&pool).await.expect("insert row");
+    // When reading a selected row
+    let result = PostgresEventStore::from_pool(pool)
+        .read_events::<ContractTestEvent>(EventFilter::all(), EventPage::first(BatchSize::new(1)))
+        .await;
+    // Then the column error fails the read
+    assert!(matches!(
+        result,
+        Err(EventStoreError::StoreFailure {
+            operation: Operation::ReadStream
+        })
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn schema_drift_is_a_database_error_for_both_checkpoint_readers() {
+    // Given a saved checkpoint in a column changed from UUID to text
+    let schema = ContractSchema::create().await;
+    let pool = (schema.factory(std::convert::identity).await)();
+    let store = PostgresEventStore::from_pool(pool.clone());
+    store
+        .save("drift", StreamPosition::new(Uuid::now_v7()))
+        .await
+        .expect("save");
+    let _ = sqlx::query("ALTER TABLE eventcore_subscription_versions ALTER COLUMN last_position TYPE text USING last_position::text")
+        .execute(&pool).await.expect("change column type");
+    // When loading through either public checkpoint store
+    let separate = PostgresCheckpointStore::from_pool(pool);
+    for result in [store.load("drift").await, separate.load("drift").await] {
+        // Then the wrapped error identifies the column, without unwinding the task
+        assert!(matches!(
+            result,
+            Err(PostgresCheckpointError::DatabaseError(
+                sqlx::Error::ColumnDecode { .. }
+            ))
+        ));
     }
 }
 

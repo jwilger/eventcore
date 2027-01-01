@@ -41,21 +41,25 @@ and none of the three events, a known defect
 
 ### Projections
 
-`run_projection` opens no span. It emits these events, all at WARN:
+`run_projection` opens no span. It emits these events:
 
-| Message | Fields | Emitted |
-| --- | --- | --- |
-| `Skipping failed event` | `projector`, `position`, `error` | `on_error` returned `FailureStrategy::Skip` |
-| `Poll failure reading events` | `projector`, `error`, `consecutive_failures`, `max_failures` | A read from the store failed |
-| `Failed to save checkpoint after successful event processing` | `projector`, `position`, `error` | The checkpoint write failed; the run continues ([#60](https://github.com/jwilger/eventcore/issues/60)) |
-| `Failed to save checkpoint after skipping event` | `projector`, `position`, `error` | As above, after a skip |
+| Level | Message | Fields | Emitted |
+| --- | --- | --- | --- |
+| WARN | `Skipping failed event` | `projector`, `position`, `error` | `on_error` returned `FailureStrategy::Skip` |
+| ERROR | `projector apply failed` | `projector`, `position`, `error` | `on_error` returned `FailureStrategy::Fatal` |
+| ERROR | `projector apply failed after max retries` | `projector`, `position`, `error` | `apply` exhausted its retries |
+| ERROR | `Cannot decode selected event` | `projector`, `position`, `stream_id`, `event_type` | `on_decode_error` returned `Fatal` (the default) |
+| WARN | `Skipping undecodable event` | `projector`, `position`, `stream_id`, `event_type` | `on_decode_error` returned `Skip` |
+| WARN | `Poll failure reading events` | `projector`, `error`, `consecutive_failures`, `max_failures` | A read from the store failed |
+| WARN | `Retrying checkpoint save` | `projector`, `position`, `error`, `retry` | The runner will retry the save, not `apply` |
+| ERROR | `Checkpoint save retries exhausted` | `projector`, `position`, `error` | The runner stops without processing the next event |
 
-Nothing is emitted when a projection starts, acquires leadership or is
-turned away, applies or retries an event, drops an event it cannot
-deserialize, or stops. A fatal stop returns an error without the projector's
-own error and logs nothing, a known defect
-([#59](https://github.com/jwilger/eventcore/issues/59)), so your `on_error`
-is the one place that sees every failure with its cause: log and count there.
+The runner does not log startup, leadership decisions, successful applies or
+individual `apply` retries. Count failed attempts in `on_error` if you need
+that detail. Terminal `apply` failures include the error's `Debug` output
+in both the log and the returned `ProjectionError::Failed` message. Decode
+errors include the decoder detail in the returned message, not the tracing
+fields. Treat both kinds of diagnostics as potentially sensitive.
 
 The transactional PostgreSQL runner emits `Failed to release projection
 leadership` at WARN with `projector` and `error` when final cleanup fails.
@@ -67,9 +71,10 @@ leadership returns `ProjectionResetError::LeadershipLost` instead.
 
 The PostgreSQL store opens the spans `postgres.read_stream`,
 `postgres.read_stream_after` and `postgres.append_events`. The SQLite store
-opens `sqlite.` spans for the same three calls and for `read_events`,
-checkpoint loads and saves, leadership acquisition, and snapshot loads and
-saves. Both emit the events below, in which `<b>` is `postgres` or `sqlite`.
+opens `sqlite.` spans for the same three calls, checkpoint loads and saves,
+leadership acquisition, and snapshot loads and saves. Its two `EventReader`
+methods share the `sqlite.read_events` span. The two stores emit the events
+below, in which `<b>` is `postgres` or `sqlite`.
 At INFO a command that reads two streams produces four lines, so filter these
 targets to WARN in production. The file store emits nothing, and the
 in-memory store emits one ERROR, when a poisoned lock prevents releasing
@@ -159,13 +164,15 @@ between two connections is reported
 `EventStoreError` from `execute` is a defect, most often an event that no
 longer deserializes, and repeats on every command over that stream.
 
-Alert on a projection that has stopped. A fatal stop logs nothing, so the
-value `run_projection` returns is the whole signal, and whatever
-[supervises the task](projections-in-production.md#supervise-the-task) must
-log and count it.
+Have the [task supervisor](projections-in-production.md#supervise-the-task)
+count and alert on failed runs. Not every stop emits an ERROR: a failed
+initial checkpoint load, for example, is only returned by the runner. If
+your alerts watched for the old checkpoint warnings, switch them to
+`Retrying checkpoint save` and `Checkpoint save retries exhausted`. Watch
+both skip warnings too: a projection can catch up while omitting work.
 
-A projection that is running and falling behind returns nothing and logs
-nothing, so alert on its lag, which you have to measure.
+A healthy projection can still fall behind without reporting an error, so
+alert on its lag, which you have to measure.
 
 ## Measure projection lag
 
@@ -176,12 +183,11 @@ and the events after a position, through
 [`EventReader::read_events`](https://docs.rs/eventcore-types/latest/eventcore_types/trait.EventReader.html).
 Both traits are in `eventcore-types`, so add that crate as a dependency.
 
-A reader silently drops every event it cannot deserialize into the type you
-ask for ([#66](https://github.com/jwilger/eventcore/issues/66);
-[Which events a projector receives](../concepts/projections.md#which-events-a-projector-receives)
-has the details), so counting through the projector's own event type would
-leave out the events most likely to be the problem. Count through a type
-that deserializes from anything:
+On the shipped stores, `read_events` fails the page with
+`EventStoreError::DeserializationFailed` if even one selected event does
+not decode. To keep the gauge working when a new variant stops a projector,
+select by the projector's stored type name but read into a type that accepts
+any JSON:
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_howto/observability.rs:stored}}
@@ -197,17 +203,18 @@ a timer. It reads the pending events to count them, so a `cap` of a few
 hundred, enough for an alert threshold, keeps it cheap. On the file store,
 load from the `FileCheckpointStore` and read from the `FileEventStore`.
 
-Zero means the checkpoint has reached the newest stored event of that type.
-It does not mean every event before the checkpoint was applied: dropped
-events and events skipped through `FailureStrategy::Skip` are behind it too,
-and on PostgreSQL so is an event that committed late at a lower position
-([#67](https://github.com/jwilger/eventcore/issues/67)).
+With a positive `cap`, zero means no selected event was visible after the
+checkpoint. It does not prove every earlier event was applied: an explicit
+skip advances the checkpoint too, and on PostgreSQL an event can commit
+late at a lower position ([#67](https://github.com/jwilger/eventcore/issues/67)).
 [Rebuild a read model](projections-in-production.md#rebuild-a-read-model)
-shows a stricter check. A count that stays above zero while the projection is
-running and idle points at events it cannot deserialize at the end of the
-log, which the checkpoint never passes; a full page of 1,000 of them stops
-the projection for good
-([#57](https://github.com/jwilger/eventcore/issues/57)).
+shows a stricter check.
+
+To investigate a decode failure, call `read_event_results` with the
+projector's event type and the same filter and page. The shipped readers
+return one result per selected row. Each `EventDecodeError` identifies the
+position, stream and stored type, so you can locate incompatible payloads
+without mistaking a page of errors for the end of the log.
 
 On PostgreSQL and SQLite you can also read the checkpoints directly (the
 schema calls a projector a subscription):

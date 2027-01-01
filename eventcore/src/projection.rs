@@ -70,10 +70,10 @@ impl Default for EventRetryConfig {
     }
 }
 
-/// Whether a run ends after one page or keeps polling.
+/// Whether a run ends on an empty page or keeps polling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PollMode {
-    /// Read one page, apply it, and stop.
+    /// Drain pages until a read returns no selected events.
     Batch,
     /// Keep polling until an error ends the run.
     Continuous,
@@ -170,7 +170,7 @@ where
     P::Context: Default,
     C: CheckpointStore,
 {
-    /// Sets whether the run ends after one page or keeps polling.
+    /// Sets whether the run ends on an empty page or keeps polling.
     pub(crate) fn with_poll_mode(mut self, mode: PollMode) -> Self {
         self.poll_mode = mode;
         self
@@ -202,10 +202,8 @@ where
             ProjectionEffect, ProjectionEffectResult, ProjectionPipeline, ProjectionStep,
         };
 
-        let has_checkpoint_store = self.checkpoint_store.is_some();
         let mut pipeline = ProjectionPipeline::new(
             self.projector,
-            has_checkpoint_store,
             self.poll_mode,
             self.poll_config,
             self.event_retry_config,
@@ -225,7 +223,7 @@ where
                 ProjectionStep::Yield(ProjectionEffect::ReadEvents { filter, page }) => {
                     let result = self
                         .store
-                        .read_events(filter, page)
+                        .read_event_results(filter, page)
                         .await
                         .map_err(|e| e.to_string());
                     step = pipeline.resume(ProjectionEffectResult::EventsRead(result));
@@ -255,7 +253,7 @@ where
 pub enum ProjectionError {
     /// The run stopped after leadership was acquired.
     ///
-    /// The message identifies which of four causes applied:
+    /// The message identifies the cause:
     ///
     /// - `projector apply failed`: the projector answered
     ///   [`FailureStrategy::Fatal`](eventcore_types::FailureStrategy::Fatal)
@@ -272,13 +270,14 @@ pub enum ProjectionError {
     ///   failed more times in a row than
     ///   [`ProjectionConfig::max_consecutive_poll_failures`] allows.
     ///
-    /// In the first two cases the projector's own error and the event's
-    /// position are not included and nothing is logged
-    /// ([#59](https://github.com/jwilger/eventcore/issues/59)), so log them
-    /// in [`Projector::on_error`]. The checkpoint is still before the failed
-    /// event, so a restart without a fix fails at the same event. The last
-    /// two are usually an unreachable store, and running again later is
-    /// reasonable.
+    /// - `cannot decode`: the projector did not opt to skip a selected row.
+    ///   The message identifies the projector, stream, event type and position.
+    /// - `failed to save checkpoint`: retries were exhausted for a position
+    ///   after applying or explicitly skipping the event.
+    ///
+    /// Both `apply` failures include the projector name, position and `Debug`
+    /// error in the message and error log. Keep secrets out of that rendering.
+    /// A restart resumes after the last stored checkpoint.
     #[error("projection failed: {0}")]
     Failed(String),
 
@@ -305,7 +304,7 @@ pub enum ProjectionError {
 ///
 /// | Setting | Default |
 /// | --- | --- |
-/// | Mode | Batch: one page, then return |
+/// | Mode | Batch: read until an empty page |
 /// | [`poll_interval`](Self::poll_interval) | 100 ms |
 /// | [`empty_poll_backoff`](Self::empty_poll_backoff) | 50 ms |
 /// | [`poll_failure_backoff`](Self::poll_failure_backoff) | 100 ms |
@@ -331,7 +330,7 @@ pub enum ProjectionError {
 /// use eventcore::ProjectionConfig;
 /// use eventcore_types::{MaxConsecutiveFailures, MaxRetryAttempts};
 ///
-/// // One page of at most 1,000 events, then return.
+/// // Drain all available pages, then return.
 /// let batch = ProjectionConfig::default();
 ///
 /// // Follow the store: poll every 250 ms whether or not events arrived,
@@ -381,10 +380,8 @@ impl ProjectionConfig {
     /// Selects continuous mode, in which [`run_projection`] keeps polling for
     /// new events and returns only when an error ends the run.
     ///
-    /// The default is batch mode, which reads one page of at most 1,000
-    /// events, applies it and returns `Ok`, whether or not more events remain
-    /// ([#56](https://github.com/jwilger/eventcore/issues/56)). There is no
-    /// setter that selects batch mode again.
+    /// The default is batch mode, which reads pages of up to 1,000 events
+    /// until a page is empty. There is no setter that selects batch mode again.
     pub fn continuous(mut self) -> Self {
         self.continuous = true;
         self
@@ -415,7 +412,7 @@ impl ProjectionConfig {
         self
     }
 
-    /// Sets how long a run sleeps after a failed read before it reads again.
+    /// Sets the wait before retrying a page read or checkpoint save.
     /// The default is 100 ms.
     ///
     /// The delay is the same for every failure in a row; it does not grow.
@@ -425,12 +422,11 @@ impl ProjectionConfig {
         self
     }
 
-    /// Sets how many failed reads in a row a run tolerates. The default is 5.
+    /// Sets the retry limit for a page read or checkpoint save. The default is 5.
     ///
-    /// The run ends with [`ProjectionError::Failed`] on the failed read that
-    /// follows this many consecutive failures: with 5, on the sixth. A
-    /// successful read resets the count. The value is at least 1, so a run
-    /// always survives one failed read.
+    /// The run ends with [`ProjectionError::Failed`] on the next consecutive
+    /// failure: with 5, on the sixth. Each operation gets its own budget.
+    /// Retrying a save does not call `apply` again.
     ///
     /// The argument type is
     /// [`eventcore_types::MaxConsecutiveFailures`].
@@ -551,12 +547,10 @@ impl ProjectionConfig {
 ///
 /// # Batch and continuous mode
 ///
-/// In batch mode, which is the default, the function returns `Ok(())` after
-/// one page. It does not process all available events: a run applies at most
-/// 1,000, and `Ok` does not say whether more remain
-/// ([#56](https://github.com/jwilger/eventcore/issues/56)). To catch up with
-/// batch runs, call it repeatedly until a run applies nothing, counting in
-/// the projector.
+/// In batch mode, the default, the runner immediately reads the next page
+/// after each nonempty page. It returns `Ok(())` on the first empty page.
+/// This is not a snapshot: events appended during the run may be included,
+/// and sustained writes can keep the run busy indefinitely.
 ///
 /// In continuous mode, selected with [`ProjectionConfig::continuous`], step 5
 /// sleeps and returns to step 3. The sleep is
@@ -577,14 +571,11 @@ impl ProjectionConfig {
 /// returns cuts the projector off from events stored under the old name
 /// ([#73](https://github.com/jwilger/eventcore/issues/73)).
 ///
-/// Each selected event is decoded from its stored JSON into `P::Event`. An
-/// event that fails to decode is left out of the page with no error and no
-/// log line, and the checkpoint moves past it when a later event is applied
-/// ([#66](https://github.com/jwilger/eventcore/issues/66)). If a whole page
-/// of 1,000 selected events fails to decode, the page is empty, the
-/// checkpoint cannot advance, and the projector reads the same page forever
-/// while the run reports nothing
-/// ([#57](https://github.com/jwilger/eventcore/issues/57)).
+/// The shipped stores report a selected row that cannot decode into
+/// `P::Event` to [`Projector::on_decode_error`]. By default the run fails
+/// before advancing past it. Only return [`DecodeFailureStrategy::Skip`](eventcore_types::DecodeFailureStrategy::Skip)
+/// if the model is correct without that event. The runner warns and saves
+/// its position, so even an entire page of skips makes progress.
 ///
 /// The meaning of position order is set by the backend. On PostgreSQL, a
 /// transaction that commits late can leave its events behind the checkpoint,
@@ -602,10 +593,10 @@ impl ProjectionConfig {
 /// so that applying an event twice leaves the read model as it was after the
 /// first time.
 ///
-/// A failed checkpoint save is logged as a warning and the run carries on,
-/// returning `Ok` in batch mode
-/// ([#60](https://github.com/jwilger/eventcore/issues/60)). The events
-/// applied since the last successful save are applied again by the next run.
+/// If saving fails after an apply or skip, the runner retries only the save
+/// at that position, using the same delay and retry limit as for page reads.
+/// It never processes a later event until the save succeeds. Exhaustion
+/// ends the run; the next run may see the same event again.
 ///
 /// The checkpoint and the read model must share a lifetime. A projector
 /// whose read model was lost but whose checkpoint survived resumes after the
@@ -650,13 +641,12 @@ impl ProjectionConfig {
 ///   allows (each failed read is logged as a warning and retried after
 ///   [`poll_failure_backoff`](ProjectionConfig::poll_failure_backoff), in
 ///   both modes);
+/// - saving the checkpoint exceeded the same retry limit;
+/// - the projector did not opt to skip an undecodable row;
 /// - the projector answered `Fatal` for a failed event;
 /// - the projector answered `Retry` after the last permitted retry.
 ///
-/// [`ProjectionError::Failed`] lists the message for each cause. For the
-/// last two it is a fixed text, and the projector's own error is neither
-/// returned nor logged
-/// ([#59](https://github.com/jwilger/eventcore/issues/59)).
+/// [`ProjectionError::Failed`] describes the diagnostics for each cause.
 ///
 /// # Examples
 ///
@@ -750,7 +740,7 @@ impl ProjectionConfig {
 ///     titles: Arc::clone(&titles),
 /// };
 ///
-/// // Batch mode applies one page and returns.
+/// // Batch mode drains all available pages.
 /// run_projection(catalog, &store, ProjectionConfig::default()).await?;
 /// assert_eq!(*titles.lock().expect("catalog lock"), ["Dune", "Emma"]);
 ///

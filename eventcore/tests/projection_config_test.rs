@@ -355,7 +355,7 @@ impl Projector for AlwaysFailRetryProjector {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn event_retry_max_attempts_limits_retries_via_config() {
     // Given: A backend with one seeded event
     let backend = TestBackend::new();
@@ -378,16 +378,17 @@ async fn event_retry_max_attempts_limits_retries_via_config() {
     let apply_count = Arc::new(AtomicUsize::new(0));
     let projector = AlwaysFailRetryProjector::new(apply_count.clone());
 
-    // And: Config with event_retry_max_attempts = 2 and minimal delays
+    // And: two retries after 100 ms and 300 ms, with no wall-clock sleeps
     let config = ProjectionConfig::default()
         .event_retry_max_attempts(MaxRetryAttempts::new(2))
-        .event_retry_delay(Duration::from_millis(1))
+        .event_retry_delay(Duration::from_millis(100))
         .event_retry_backoff_multiplier(
-            BackoffMultiplier::try_new(1.0).expect("valid backoff multiplier"),
+            BackoffMultiplier::try_new(3.0).expect("valid backoff multiplier"),
         )
-        .event_retry_max_delay(Duration::from_millis(1));
+        .event_retry_max_delay(Duration::from_millis(500));
 
     // When: run_projection is called
+    let start = tokio::time::Instant::now();
     let result = tokio::time::timeout(
         Duration::from_secs(5),
         run_projection(projector, &backend, config),
@@ -395,11 +396,10 @@ async fn event_retry_max_attempts_limits_retries_via_config() {
     .await
     .expect("should complete within timeout");
 
-    // Then: The projection fails with a ProjectionError after exhausting retries
-    assert!(
-        result.is_err(),
-        "projection should fail after exhausting retries"
-    );
+    // Then: the configured backoff elapsed (allow for timer tick rounding)
+    assert!((400..=404).contains(&start.elapsed().as_millis()));
+    let error = result.expect_err("exhausted retries").to_string();
+    assert!(error.contains("always-fail-retry") && error.contains("\"always-fail\""));
 
     // And: apply() was called exactly 3 times (initial + 2 retries)
     let total_apply_calls = apply_count.load(Ordering::SeqCst);

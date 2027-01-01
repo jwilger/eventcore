@@ -247,9 +247,9 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use eventcore_types::{
-    CommandStateSnapshot, CommandStateSnapshotId, Event, EventFilter, EventPage, EventReader,
-    EventStore, EventStoreError, EventStream, EventStreamSlice, Operation, StreamId,
-    StreamPosition, StreamVersion, StreamWriteEntry, StreamWrites,
+    CommandStateSnapshot, CommandStateSnapshotId, Event, EventDecodeError, EventFilter, EventPage,
+    EventRead, EventReader, EventStore, EventStoreError, EventStream, EventStreamSlice, Operation,
+    StreamId, StreamPosition, StreamVersion, StreamWriteEntry, StreamWrites,
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -800,20 +800,30 @@ impl EventReader for FileEventStore {
     /// event when that is `None`. Events are selected by stream prefix (a
     /// plain, case-sensitive string prefix), by stream pattern, and by event
     /// type name: the one set on the filter, or `E::event_type_name()` when the
-    /// filter sets none. The page limit counts selected events. A selected
-    /// event whose stored JSON does not deserialize as `E` is then dropped
-    /// without an error ([#66](https://github.com/jwilger/eventcore/issues/66)), so a page can hold fewer events than
-    /// the limit while more remain.
+    /// filter sets none. The page limit counts selected events.
     ///
     /// # Errors
     ///
-    /// Returns [`EventStoreError::StoreFailure`] if the index lock is
-    /// poisoned.
+    /// Returns [`EventStoreError::StoreFailure`] if the index lock is poisoned
+    /// or [`EventStoreError::DeserializationFailed`] if a selected event does
+    /// not decode as `E`.
     async fn read_events<E: Event>(
         &self,
         filter: EventFilter,
         page: EventPage,
     ) -> Result<Vec<(E, StreamPosition)>, Self::Error> {
+        self.read_event_results(filter, page)
+            .await?
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .map_err(Into::into)
+    }
+
+    async fn read_event_results<E: Event>(
+        &self,
+        filter: EventFilter,
+        page: EventPage,
+    ) -> Result<Vec<EventRead<E>>, Self::Error> {
         let index = self
             .shared
             .index
@@ -833,7 +843,7 @@ impl EventReader for FileEventStore {
         // cursor is the local-ingestion position — not the canonical event id.
         // A merge-introduced event sorts after everything previously ingested,
         // so a live projection never rewinds and never skips it.
-        let events: Vec<(E, StreamPosition)> = index
+        index
             .by_ingestion
             .iter()
             .filter(|(position, _)| match after {
@@ -856,14 +866,15 @@ impl EventReader for FileEventStore {
                 indexed.event_type == wanted
             })
             .take(limit)
-            .filter_map(|(position, indexed)| {
-                serde_json::from_value::<E>(indexed.event_data.clone())
-                    .ok()
-                    .map(|event| (event, StreamPosition::new(*position)))
+            .map(|(position, indexed)| {
+                EventDecodeError::at_position(
+                    StreamPosition::new(*position),
+                    &indexed.stream_id,
+                    &indexed.event_type,
+                    serde_json::from_value(indexed.event_data.clone()),
+                )
             })
-            .collect();
-
-        Ok(events)
+            .collect()
     }
 }
 

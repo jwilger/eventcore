@@ -70,13 +70,8 @@ impl Projector for BalanceTrackingProjector {
 ///
 /// Each task writes `config.iterations` events, capped at 900 divided by the
 /// number of tasks and then raised to at least 5
-/// ([#131](https://github.com/jwilger/eventcore/issues/131)). The cap is meant to
-/// keep the total within the 1,000 events one batch-mode run delivers
-/// ([#56](https://github.com/jwilger/eventcore/issues/56)), and up to 180
-/// tasks it does. Above 200 tasks the floor of 5 puts the total over 1,000,
-/// and the scenario then passes although only part was projected, or fails
-/// its own check ([#133](https://github.com/jwilger/eventcore/issues/133)). The
-/// duration setting is not used.
+/// ([#131](https://github.com/jwilger/eventcore/issues/131)). This cap
+/// predates multi-page batch runs. The duration setting is not used.
 ///
 /// The report's elapsed time and throughput cover the projection run only
 /// and are computed from the number of events written, and its latency
@@ -131,8 +126,7 @@ where
     let streams = Arc::new(streams);
 
     // Use a fixed number of writes per task for the write phase.
-    // Batch-mode projection reads up to 1000 events in a single pass,
-    // so we cap total events to stay under that limit.
+    // This legacy workload cap predates multi-page batch runs.
     let max_per_task = 900 / concurrency.max(1) as u64;
     let writes_per_task = config
         .effective_iterations()

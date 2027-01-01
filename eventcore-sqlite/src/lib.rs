@@ -138,9 +138,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use eventcore_types::{
-    CheckpointStore, CommandStateSnapshot, CommandStateSnapshotId, Event, EventFilter, EventPage,
-    EventReader, EventStore, EventStoreError, EventStream, EventStreamSlice, Operation,
-    ProjectorCoordinator, StreamId, StreamPosition, StreamVersion, StreamWriteEntry, StreamWrites,
+    CheckpointStore, CommandStateSnapshot, CommandStateSnapshotId, Event, EventDecodeError,
+    EventFilter, EventPage, EventRead, EventReader, EventStore, EventStoreError, EventStream,
+    EventStreamSlice, Operation, ProjectorCoordinator, StreamId, StreamPosition, StreamVersion,
+    StreamWriteEntry, StreamWrites,
 };
 /// The `rusqlite` crate this backend is compiled against.
 ///
@@ -1100,21 +1101,30 @@ impl EventReader for SqliteEventStore {
     /// instead of excluding them ([#144](https://github.com/jwilger/eventcore/issues/144)). A filter
     /// never carries both.
     ///
-    /// A selected row whose JSON does not deserialize as `E` is dropped without
-    /// an error ([#66](https://github.com/jwilger/eventcore/issues/66)), so a page can hold fewer events than the
-    /// limit while more remain, and an empty page does not prove that the end
-    /// was reached.
-    ///
     /// # Errors
     ///
-    /// Returns [`EventStoreError::StoreFailure`] if SQLite rejects the query,
-    /// which includes a database that was not migrated.
-    #[instrument(name = "sqlite.read_events", skip(self))]
+    /// Returns [`EventStoreError::StoreFailure`] if SQLite rejects the query
+    /// or a selected event ID is not a lowercase, hyphenated UUID,
+    /// and [`EventStoreError::DeserializationFailed`]
+    /// if a selected payload does not decode as `E`.
     async fn read_events<E: Event>(
         &self,
         filter: EventFilter,
         page: EventPage,
     ) -> Result<Vec<(E, StreamPosition)>, Self::Error> {
+        self.read_event_results(filter, page)
+            .await?
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .map_err(Into::into)
+    }
+
+    #[instrument(name = "sqlite.read_events", skip(self))]
+    async fn read_event_results<E: Event>(
+        &self,
+        filter: EventFilter,
+        page: EventPage,
+    ) -> Result<Vec<EventRead<E>>, Self::Error> {
         let conn = self.conn.clone();
         let after_event_id: Option<String> =
             page.after_position().map(|p| p.into_inner().to_string());
@@ -1127,16 +1137,15 @@ impl EventReader for SqliteEventStore {
             .unwrap_or_else(|| E::event_type_name())
             .to_string();
 
-        let rows = tokio::task::spawn_blocking(move || {
+        let (rows, type_filter) = tokio::task::spawn_blocking(move || {
             let conn = conn.blocking_lock();
 
             // Build the WHERE clause dynamically so prefix XOR pattern, the
             // optional cursor, and the event_type predicate compose without a
             // combinatorial explosion of hand-written query strings. Bound
             // values are appended in the same order the placeholders are
-            // emitted. UUIDv7 event IDs sort lexicographically in chronological
-            // order, so text comparison (`event_id > ?`) preserves insertion
-            // order for cursor-based pagination.
+            // emitted. The text comparison must use the same canonical UUID
+            // representation for event IDs and checkpoints.
             let mut conditions: Vec<String> = Vec::new();
             let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
 
@@ -1160,7 +1169,7 @@ impl EventReader for SqliteEventStore {
             param_values.push(Box::new(limit));
 
             let sql = format!(
-                "SELECT event_id, event_data FROM eventcore_events WHERE {} ORDER BY event_id LIMIT {}",
+                "SELECT event_id, event_data, stream_id FROM eventcore_events WHERE {} ORDER BY event_id LIMIT {}",
                 conditions.join(" AND "),
                 limit_placeholder,
             );
@@ -1175,9 +1184,9 @@ impl EventReader for SqliteEventStore {
                 }
             })?;
 
-            let rows: Vec<(String, String)> = stmt
+            let rows: Vec<(String, String, String)> = stmt
                 .query_map(params_refs.as_slice(), |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
                 })
                 .map_err(|e| {
                     error!(error = %e, "[sqlite.read_events] query failed");
@@ -1193,25 +1202,35 @@ impl EventReader for SqliteEventStore {
                     }
                 })?;
 
-            Ok::<Vec<(String, String)>, EventStoreError>(rows)
+            Ok::<_, EventStoreError>((rows, type_filter))
         })
         .await
         .map_err(|e| map_join_error(e, Operation::ReadStream))??;
 
-        // Silently skip events that cannot be deserialized into the requested
-        // type E. This is intentional: EventReader serves polymorphic consumers
-        // that may only understand a subset of stored event types. This matches
-        // the behavior of the postgres and in-memory backends.
-        let events: Vec<(E, StreamPosition)> = rows
-            .into_iter()
-            .filter_map(|(event_id_str, event_data_str)| {
-                let uuid = Uuid::parse_str(&event_id_str).ok()?;
-                let event: E = serde_json::from_str(&event_data_str).ok()?;
-                Some((event, StreamPosition::new(uuid)))
+        rows.into_iter()
+            .map(|(event_id, payload, stream_id)| {
+                let uuid =
+                    Uuid::parse_str(&event_id).map_err(|_| EventStoreError::StoreFailure {
+                        operation: Operation::ReadStream,
+                    })?;
+                // A hyphenless ID sorts after its own hyphenated cursor. Never
+                // hand a caller a position that would select this row again.
+                let mut buffer = Uuid::encode_buffer();
+                let canonical: &str = uuid.hyphenated().encode_lower(&mut buffer);
+                if event_id != canonical {
+                    error!(%uuid, "[sqlite.read_events] noncanonical event ID");
+                    return Err(EventStoreError::StoreFailure {
+                        operation: Operation::ReadStream,
+                    });
+                }
+                EventDecodeError::at_position(
+                    StreamPosition::new(uuid),
+                    &stream_id,
+                    &type_filter,
+                    serde_json::from_str(&payload),
+                )
             })
-            .collect();
-
-        Ok(events)
+            .collect()
     }
 }
 

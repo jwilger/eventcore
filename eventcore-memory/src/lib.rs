@@ -118,9 +118,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use eventcore_types::{
-    CheckpointStore, CommandStateSnapshot, CommandStateSnapshotId, Event, EventFilter, EventPage,
-    EventReader, EventStore, EventStoreError, EventStream, EventStreamSlice, Operation,
-    ProjectorCoordinator, StreamId, StreamPosition, StreamVersion, StreamWriteEntry, StreamWrites,
+    CheckpointStore, CommandStateSnapshot, CommandStateSnapshotId, Event, EventDecodeError,
+    EventFilter, EventPage, EventRead, EventReader, EventStore, EventStoreError, EventStream,
+    EventStreamSlice, Operation, ProjectorCoordinator, StreamId, StreamPosition, StreamVersion,
+    StreamWriteEntry, StreamWrites,
 };
 use uuid::Uuid;
 
@@ -449,20 +450,30 @@ impl EventReader for InMemoryEventStore {
     /// Events are selected by stream prefix (a plain, case-sensitive string
     /// prefix), by stream pattern, and by event type name: the one set on the
     /// filter, or `E::event_type_name()` when the filter sets none. The page
-    /// limit counts selected events. A selected event whose stored JSON does
-    /// not deserialize as `E` is then dropped without an error
-    /// ([#66](https://github.com/jwilger/eventcore/issues/66)), so a page can hold fewer events than the limit while
-    /// more remain.
+    /// limit counts selected events.
     ///
     /// # Errors
     ///
     /// Returns [`EventStoreError::StoreFailure`] if the store's mutex is
-    /// poisoned.
+    /// poisoned or [`EventStoreError::DeserializationFailed`] if a selected
+    /// event does not decode as `E`.
     async fn read_events<E: Event>(
         &self,
         filter: EventFilter,
         page: EventPage,
     ) -> Result<Vec<(E, StreamPosition)>, Self::Error> {
+        self.read_event_results(filter, page)
+            .await?
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .map_err(Into::into)
+    }
+
+    async fn read_event_results<E: Event>(
+        &self,
+        filter: EventFilter,
+        page: EventPage,
+    ) -> Result<Vec<EventRead<E>>, Self::Error> {
         let data = self
             .data
             .lock()
@@ -472,8 +483,7 @@ impl EventReader for InMemoryEventStore {
 
         let after_event_id = page.after_position().map(|p| p.into_inner());
 
-        let events: Vec<(E, StreamPosition)> = data
-            .global_log
+        data.global_log
             .iter()
             .filter(|entry| {
                 // Filter by event_id (UUID7 comparison)
@@ -505,14 +515,15 @@ impl EventReader for InMemoryEventStore {
                 entry.event_type == type_filter
             })
             .take(page.limit().into_inner())
-            .filter_map(|entry| {
-                serde_json::from_str::<E>(&entry.event_data)
-                    .ok()
-                    .map(|e| (e, StreamPosition::new(entry.event_id)))
+            .map(|entry| {
+                EventDecodeError::at_position(
+                    StreamPosition::new(entry.event_id),
+                    &entry.stream_id,
+                    &entry.event_type,
+                    serde_json::from_str(&entry.event_data),
+                )
             })
-            .collect();
-
-        Ok(events)
+            .collect()
     }
 }
 

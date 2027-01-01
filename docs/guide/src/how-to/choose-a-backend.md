@@ -124,11 +124,10 @@ Two more defects divide the stores differently. The in-memory and file
 stores build a whole stream in memory before `read_stream` returns, where
 SQLite and PostgreSQL yield events as the command folds them ([#107]), so on
 those two a command's memory grows with the length of the streams it reads.
-And SQLite and PostgreSQL treat a stream-prefix filter given to
-`EventReader::read_events` as a SQL `LIKE` pattern, in which `_` and `%` are
-wildcards and SQLite ignores ASCII case ([#104]). `run_projection` never
-filters by prefix, so that one concerns only code that calls `read_events`
-itself.
+And SQLite and PostgreSQL treat a stream-prefix filter given to either
+`EventReader` method (`read_events` or `read_event_results`) as a SQL `LIKE`
+pattern, in which `_` and `%` are wildcards and SQLite ignores ASCII case
+([#104]). `run_projection` never filters by prefix.
 
 The suite also does not test durability across a restart or leadership across
 processes; the table at the top of this guide records those differences.

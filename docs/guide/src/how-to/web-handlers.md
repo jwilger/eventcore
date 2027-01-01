@@ -196,7 +196,9 @@ consistent, and have the client update its own display from the response.
 
 Do not run the projection inside the handler to force a catch-up: a batch
 `run_projection` call fails with a leadership error whenever the long-lived
-projection of the same name is running.
+projection of the same name is running. Even if it gets leadership, the
+batch keeps polling until it sees an empty page. Sustained writes can keep
+the request waiting indefinitely.
 
 ## Make retried requests harmless
 

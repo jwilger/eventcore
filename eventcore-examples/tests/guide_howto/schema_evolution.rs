@@ -247,7 +247,7 @@ async fn events_stored_before_an_additive_change_still_read() {
 }
 
 #[tokio::test]
-async fn an_unknown_variant_fails_commands_and_is_skipped_by_projectors() {
+async fn an_unknown_variant_stops_commands_and_projectors() {
     // Given: a stream holding a variant the first release has never heard of,
     // as happens after removing a variant or rolling back a deployment
     let store = sqlite_store().await;
@@ -291,18 +291,11 @@ async fn an_unknown_variant_fails_commands_and_is_skipped_by_projectors() {
     // ANCHOR_END: unknown_variant_command
 
     // And when: a projector whose event type lacks that variant runs
-    let seen: Vec<v1::LibraryEvent> = recorded(&store, "first-release")
-        .await
-        .expect("the projection reports success");
+    let result = recorded::<v1::LibraryEvent, _>(&store, "first-release").await;
 
-    // Then: it receives the events it can decode and no sign of the other
-    assert_eq!(
-        seen,
-        vec![v1::LibraryEvent::CopyAcquired {
-            copy,
-            title: "Dune".to_string(),
-        }]
-    );
+    // Then: it identifies the incompatible event instead of reporting success
+    let error = result.expect_err("unknown variant").to_string();
+    assert!(error.contains("CopyWithdrawn") && error.contains(copy.as_ref()));
 }
 
 #[tokio::test]
@@ -401,7 +394,7 @@ async fn the_in_memory_store_does_not_replay_across_rust_types() {
 }
 
 #[tokio::test]
-async fn a_full_page_of_undecodable_events_stalls_a_projector() {
+async fn a_full_page_of_undecodable_events_stops_a_projector_until_repaired() {
     // Given: one thousand stored events of a variant the first release lacks,
     // followed by one event it can decode
     let store = InMemoryEventStore::new();
@@ -430,19 +423,21 @@ async fn a_full_page_of_undecodable_events_stalls_a_projector() {
         .expect("event appends");
     let _ = store.append_events(writes).await.expect("event commits");
 
-    // When: a projector built on the first release's type polls twice
-    let first_poll: Vec<v1::LibraryEvent> = recorded(&store, "first-release")
+    // When: the first release tries to read the page
+    let error = recorded::<v1::LibraryEvent, _>(&store, "first-release")
         .await
-        .expect("the projection reports success");
-    let second_poll: Vec<v1::LibraryEvent> = recorded(&store, "first-release")
-        .await
-        .expect("the projection reports success");
+        .expect_err("the first row cannot be decoded");
 
-    // Then: it never reaches the event it could have decoded. Each poll reads
-    // the same page of one thousand, every event in it is dropped, and with
-    // nothing applied the checkpoint has no reason to move.
-    assert!(first_poll.is_empty());
-    assert!(second_poll.is_empty());
+    // Then: it reports the mismatch and a compatible reader can replay all rows
+    assert!(error.to_string().contains("CopyWithdrawn"));
+    let repaired = recorded::<v2::LibraryEvent, _>(&store, "first-release")
+        .await
+        .expect("compatible projection");
+    assert_eq!(repaired.len(), 1001);
+    assert!(matches!(
+        repaired.last(),
+        Some(v2::LibraryEvent::CopyAcquired { .. })
+    ));
 }
 
 // ANCHOR: fixture_test

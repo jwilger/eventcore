@@ -345,7 +345,10 @@ all three traits, so wrap them.
 ```
 
 Pass `&FileBackend` to `run_projection`, and `backend.events()` to `execute`
-and to the merge methods.
+and to the merge methods. If you already have a wrapper, forward
+`read_event_results` as well as `read_events`. Otherwise an incompatible
+payload fails the whole poll and your projector's `on_decode_error` cannot
+decide what to do at that position.
 
 A checkpoint is a small file in `checkpoints/`, replaced on each save and
 not flushed to disk, so a power failure can set a projector back. Leadership

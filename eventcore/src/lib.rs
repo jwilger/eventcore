@@ -285,9 +285,9 @@ pub mod model;
 // Re-export application-developer types from eventcore-types
 pub use eventcore_types::{
     AttemptNumber, CommandError, CommandLogic, CommandStateReplayCheckpoint, CommandStateSnapshot,
-    CommandStateSnapshotId, CommandStreams, DelayMilliseconds, Event, EventStream, FailureContext,
-    FailureStrategy, NewEvents, Projector, StreamDeclarations, StreamId, StreamPosition,
-    StreamResolver, collect_events,
+    CommandStateSnapshotId, CommandStreams, DecodeFailureStrategy, DelayMilliseconds, Event,
+    EventDecodeError, EventStream, FailureContext, FailureStrategy, NewEvents, Projector,
+    StreamDeclarations, StreamId, StreamPosition, StreamResolver, collect_events,
 };
 
 // Internal imports for types used by this crate but not re-exported

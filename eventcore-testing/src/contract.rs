@@ -4,7 +4,7 @@
 //! for commands, and `EventReader`, `CheckpointStore` and
 //! `ProjectorCoordinator` for projections. This module holds one test function
 //! for each behavior EventCore relies on, and [`backend_contract_tests!`],
-//! which turns all of them into `#[tokio::test]` functions for one backend.
+//! which turns the required checks into `#[tokio::test]` functions for one backend.
 //! The shipped in-memory, SQLite, PostgreSQL and file backends run the same
 //! suite.
 //!
@@ -60,11 +60,14 @@
 //! | Trait | Behavior checked |
 //! | --- | --- |
 //! | `EventStore` | A stream reads back what was appended, and only that stream's events. An unknown stream reads as empty. An append with a stale expected version on any registered stream, including one that receives no event, fails with `VersionConflict` and writes nothing to any stream. Stored JSON that does not decode into the requested type is an error and not an empty stream. `read_stream_after` leaves out the events up to the given version. A snapshot round-trips, a missing one loads as `None`, and an older snapshot does not replace a newer one. |
-//! | `EventReader` | Events of all streams come back in the order they were appended. `after_position` is exclusive. The limit is honored. Prefix filters match from the start of the stream ID. Glob patterns support `*`, `?` and character classes and are applied before the limit. |
+//! | `EventReader` | `read_events` fails rather than omitting a selected row it cannot decode. Events of all streams come back in the order they were appended. `after_position` is exclusive. The limit is honored. Prefix filters match from the start of the stream ID. Glob patterns support `*`, `?` and character classes and are applied before the limit. |
 //! | `CheckpointStore` | A saved position loads back, a later save replaces it, an unknown name loads as `None`, and names are independent. |
 //! | `ProjectorCoordinator` | Leadership of a name is granted once, refused without waiting while held, independent between names, and available again after the guard is dropped. |
 //!
 //! # What passing does not establish
+//!
+//! The macro checks page-level failures. For readers that support per-row
+//! decisions, also run [`test_positioned_decode_failure`] separately.
 //!
 //! No test runs two appends at the same time
 //! ([#108](https://github.com/jwilger/eventcore/issues/108)).
@@ -965,7 +968,7 @@ where
 }
 
 // NOTE: The old fragmented macros (event_store_contract_tests!, event_reader_contract_tests!)
-// have been removed. Use backend_contract_tests! which runs ALL contract tests.
+// have been removed. Use backend_contract_tests! for the required contracts.
 
 /// Generates the whole backend contract suite as Tokio tests for one backend.
 ///
@@ -1009,9 +1012,10 @@ where
 ///
 /// # What is generated
 ///
-/// The macro expands to `mod <suite>` containing 27 functions marked
-/// `#[tokio::test(flavor = "multi_thread")]`, one for each `test_*` function
-/// in [`contract`](crate::contract). A generated test is named after the
+/// The macro expands to `mod <suite>` containing 28 functions marked
+/// `#[tokio::test(flavor = "multi_thread")]`, one per required contract.
+/// Run [`test_positioned_decode_failure`](crate::contract::test_positioned_decode_failure)
+/// separately for readers that support per-row errors. A generated test is named after the
 /// function it calls, without the `test_` prefix and with `_contract`
 /// appended: `test_basic_read_write` becomes
 /// `<suite>::basic_read_write_contract`. Each one panics with the
@@ -1063,10 +1067,10 @@ macro_rules! backend_contract_tests {
                 test_position_based_resumption,
                 test_read_only_participant_conflict_preserves_atomicity,
                 test_read_stream_after_excludes_reconstructed_events,
-                test_read_stream_errors_on_type_mismatch, test_stream_isolation,
-                test_stream_pattern_char_class, test_stream_pattern_filtering,
-                test_stream_pattern_single_char, test_stream_prefix_filtering,
-                test_stream_prefix_requires_prefix_match,
+                test_read_stream_errors_on_type_mismatch, test_selected_decode_failure,
+                test_stream_isolation, test_stream_pattern_char_class,
+                test_stream_pattern_filtering, test_stream_pattern_single_char,
+                test_stream_prefix_filtering, test_stream_prefix_requires_prefix_match,
             };
 
             #[tokio::test(flavor = "multi_thread")]
@@ -1123,6 +1127,13 @@ macro_rules! backend_contract_tests {
                 test_read_stream_errors_on_type_mismatch($make_store)
                     .await
                     .expect("event store contract failed");
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn selected_decode_failure_contract() {
+                test_selected_decode_failure($make_store)
+                    .await
+                    .expect("event reader contract failed");
             }
 
             #[tokio::test(flavor = "multi_thread")]
@@ -1264,6 +1275,126 @@ macro_rules! backend_contract_tests {
 }
 
 pub use backend_contract_tests;
+
+/// Checks that a page of incompatible selected events is not reported as empty.
+pub async fn test_selected_decode_failure<F, S>(make_store: F) -> ContractTestResult
+where
+    F: Fn() -> S + Send + Sync + Clone + 'static,
+    S: EventStore + EventReader + Send + Sync + 'static,
+{
+    const SCENARIO: &str = "selected_decode_failure";
+    // Given a selected row without the field required by the new decoder
+    let store = make_store();
+    let stream = contract_stream_id(SCENARIO, "decode")?;
+    let writes = register_contract_stream(
+        SCENARIO,
+        StreamWrites::new(),
+        &stream,
+        StreamVersion::new(0),
+    )?;
+    let _ = store
+        .append_events(append_contract_event(SCENARIO, writes, &stream)?)
+        .await
+        .map_err(|error| ContractTestFailure::store_error(SCENARIO, "append_events", error))?;
+    let filter =
+        EventFilter::all().with_event_type(ContractTestEvent::event_type_name().to_owned());
+    let page = EventPage::first(BatchSize::new(1));
+
+    // When the reader uses the incompatible type for the same selection
+    let result = store.read_events::<MismatchedEvent>(filter, page).await;
+
+    // Then the bad row must not disappear or look like the end of the log
+    if result.is_ok() {
+        return Err(ContractTestFailure::assertion(
+            SCENARIO,
+            "expected a decode error for a selected row",
+        ));
+    }
+    Ok(())
+}
+
+/// Checks that a selected decoding error keeps its position and both neighbors.
+///
+/// Run this in addition to [`backend_contract_tests!`] when the backend supports
+/// per-row decisions. The default [`EventReader::read_event_results`] can only
+/// propagate a page failure, so it is not expected to pass this check.
+pub async fn test_positioned_decode_failure<F, S>(make_store: F) -> ContractTestResult
+where
+    F: Fn() -> S,
+    S: EventStore + EventReader,
+{
+    const SCENARIO: &str = "positioned_decode_failure";
+    #[derive(Clone, Serialize, Deserialize)]
+    struct RevisedEvent {
+        stream_id: StreamId,
+        revision: u32,
+    }
+    impl Event for RevisedEvent {
+        fn stream_id(&self) -> &StreamId {
+            &self.stream_id
+        }
+        fn event_type_name() -> &'static str {
+            ContractTestEvent::event_type_name()
+        }
+    }
+
+    // Given three rows with the same routing key, only the middle one old
+    let store = make_store();
+    let stream = contract_stream_id(SCENARIO, "mixed")?;
+    let event = |revision| RevisedEvent {
+        stream_id: stream.clone(),
+        revision,
+    };
+    let writes = register_contract_stream(
+        SCENARIO,
+        StreamWrites::new(),
+        &stream,
+        StreamVersion::new(0),
+    )?;
+    let writes = builder_step(SCENARIO, "first", writes.append(event(1)))?;
+    let writes = append_contract_event(SCENARIO, writes, &stream)?;
+    let writes = builder_step(SCENARIO, "last", writes.append(event(3)))?;
+    let _ = store
+        .append_events(writes)
+        .await
+        .map_err(|error| ContractTestFailure::store_error(SCENARIO, "append_events", error))?;
+    let page = EventPage::first(BatchSize::new(3));
+    let original = store
+        .read_events::<ContractTestEvent>(EventFilter::all(), page)
+        .await
+        .map_err(|_| {
+            ContractTestFailure::assertion(SCENARIO, "failed to read original positions")
+        })?;
+
+    // When the revised decoder requires a field the old row lacks
+    let rows = store
+        .read_event_results::<RevisedEvent>(EventFilter::all(), page)
+        .await
+        .map_err(|_| {
+            ContractTestFailure::assertion(
+                SCENARIO,
+                "expected a positioned error, not a failed page",
+            )
+        })?;
+
+    // Then even the error identifies exactly the original row
+    if let [Ok((first, a)), Err(error), Ok((last, c))] = rows.as_slice()
+        && [first.revision, last.revision] == [1, 3]
+        && error.stream_id == stream
+        && error.event_type == RevisedEvent::event_type_name()
+        && !error.detail.is_empty()
+        && original
+            .iter()
+            .map(|(_, position)| *position)
+            .eq([*a, error.position, *c])
+    {
+        return Ok(());
+    }
+    Err(ContractTestFailure::assertion(
+        SCENARIO,
+        "expected a positioned error between both valid events",
+    ))
+}
 
 /// Checks that `read_events` returns events of all streams in the order they
 /// were appended.

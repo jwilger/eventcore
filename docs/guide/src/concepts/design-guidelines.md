@@ -267,10 +267,10 @@ part of the stored format.
 
 > **Warning:** If you tighten such a rule, stored events that break the new
 > rule stop deserializing. Commands that read those streams fail with
-> `EventStoreError::DeserializationFailed`, and `run_projection` leaves the
-> events out without an error, a known defect ([#66]). Tests on the in-memory
-> store do not show it, because that store never deserializes ([#101]). To
-> tighten a rule, add a new variant with a new type, as
+> `EventStoreError::DeserializationFailed`, and `run_projection` by default
+> stops at the first such event it selects. The in-memory store deserializes
+> for projections but not for commands ([#101]), so test command reads against
+> a durable store. To tighten a rule, add a new variant with a new type, as
 > [Evolve event schemas](../how-to/schema-evolution.md) describes.
 
 ## Share one event enum, and review every fold when it grows
@@ -312,7 +312,6 @@ moves.
 [`Projector::name()`]: https://docs.rs/eventcore/latest/eventcore/trait.Projector.html#tymethod.name
 [`command_state_snapshot_id`]: https://docs.rs/eventcore/latest/eventcore/trait.CommandLogic.html#method.command_state_snapshot_id
 [#58]: https://github.com/jwilger/eventcore/issues/58
-[#66]: https://github.com/jwilger/eventcore/issues/66
 [#72]: https://github.com/jwilger/eventcore/issues/72
 [#73]: https://github.com/jwilger/eventcore/issues/73
 [#101]: https://github.com/jwilger/eventcore/issues/101

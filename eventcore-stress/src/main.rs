@@ -37,13 +37,9 @@
 //! it, and its `--iterations` counts events per task, not in total. That
 //! count is capped at 900 divided by the number of tasks and then raised to
 //! at least 5, without a message when the value given is changed
-//! ([#131](https://github.com/jwilger/eventcore/issues/131)). The cap is meant to
-//! keep the total below the 1,000 events one batch-mode projection run
-//! delivers ([#56](https://github.com/jwilger/eventcore/issues/56)), and up
-//! to 180 tasks it does. The floor of 5 overrides it beyond that: above 200
-//! tasks the scenario writes more than 1,000 events, and it then either
-//! reports `PASS` for a projection that read only part of them or reports
-//! `FAIL` ([#133](https://github.com/jwilger/eventcore/issues/133)).
+//! ([#131](https://github.com/jwilger/eventcore/issues/131)). The batch run
+//! reads all pages, but the report counts writes and checks only for nonzero
+//! balances ([#133](https://github.com/jwilger/eventcore/issues/133)).
 //!
 //! `pool-saturation` always runs 100 tasks, whatever `--concurrency` says
 //! ([#131](https://github.com/jwilger/eventcore/issues/131)). The other

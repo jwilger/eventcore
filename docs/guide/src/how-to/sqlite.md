@@ -165,9 +165,16 @@ the only protection.
 ```
 
 It behaves as [Projections](../concepts/projections.md) describes for every
-backend: delivery is at least once, and a batch-mode run stops after one page
-of 1,000 events ([#56]), so drain a longer backlog in continuous mode, as
-[Run projections in production](projections-in-production.md) shows.
+backend: delivery is at least once, and batch mode reads pages of up to
+1,000 events until it sees an empty page. You do not need continuous mode
+to drain a large backlog. Use it to [keep following new writes](projections-in-production.md#start-the-projector-as-a-task)
+after catching up.
+
+If importing a log, use lowercase, hyphenated UUIDs for `event_id`, just as
+EventCore does. SQLite compares IDs as text. Without hyphens, an ID can sort
+after its own checkpoint and be delivered repeatedly. The reader now rejects
+selected rows with noncanonical IDs as `StoreFailure` instead. Check the
+source of the import and rebuild from a corrected copy before resuming.
 
 Checkpoints are rows in `eventcore_subscription_versions`, in the same file
 as the events, so the same backup covers them. Leadership stops you from
@@ -182,7 +189,6 @@ keeps checkpoints in a different file from the events.
 [store]: https://docs.rs/eventcore-sqlite/latest/eventcore_sqlite/struct.SqliteEventStore.html
 [config]: https://docs.rs/eventcore-sqlite/latest/eventcore_sqlite/struct.SqliteConfig.html
 [run-projection]: https://docs.rs/eventcore/latest/eventcore/fn.run_projection.html
-[#56]: https://github.com/jwilger/eventcore/issues/56
 [#68]: https://github.com/jwilger/eventcore/issues/68
 [#78]: https://github.com/jwilger/eventcore/issues/78
 [#88]: https://github.com/jwilger/eventcore/issues/88

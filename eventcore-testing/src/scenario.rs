@@ -185,11 +185,9 @@ impl TestScenario {
     /// The command runs through [`execute`](eventcore::execute) with
     /// `RetryPolicy::new()`. Afterwards an [`EventCollector`](crate::EventCollector)
     /// gathers the events of type `C::Event` from all streams, Givens included, in
-    /// the order they were stored. That read is one batch-mode projection run, so
-    /// it returns at most the first 1,000 events
-    /// ([#56](https://github.com/jwilger/eventcore/issues/56)), and if it fails the
-    /// error is discarded and the result holds the events gathered before the
-    /// failure.
+    /// the order they were stored. The batch run drains all available pages.
+    /// If it fails, the error is discarded and the result holds the events
+    /// gathered before the failure.
     ///
     /// The `ExecutionResponse` of a successful command is discarded, so a scenario
     /// cannot assert on the number of attempts.

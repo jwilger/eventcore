@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use eventcore::{ProjectionConfig, RetryPolicy, execute, run_projection};
 use eventcore_types::{
-    CheckpointStore, CommandStateSnapshot, CommandStateSnapshotId, Event, EventFilter, EventPage,
-    EventReader, EventStore, EventStoreError, EventStream, EventStreamSlice, ProjectorCoordinator,
-    StreamId, StreamPosition, StreamVersion, StreamWrites,
+    CheckpointStore, CommandStateSnapshot, CommandStateSnapshotId, Event, EventDecodeError,
+    EventFilter, EventPage, EventRead, EventReader, EventStore, EventStoreError, EventStream,
+    EventStreamSlice, ProjectorCoordinator, StreamId, StreamPosition, StreamVersion, StreamWrites,
 };
 use tokio::sync::Barrier;
 use tokio::task::JoinSet;
@@ -151,9 +151,20 @@ impl EventReader for LedgerStore {
         filter: EventFilter,
         page: EventPage,
     ) -> Result<Vec<(E, StreamPosition)>, Self::Error> {
+        self.read_event_results(filter, page)
+            .await?
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .map_err(Into::into)
+    }
+
+    async fn read_event_results<E: Event>(
+        &self,
+        filter: EventFilter,
+        page: EventPage,
+    ) -> Result<Vec<EventRead<E>>, Self::Error> {
         let wanted_type = filter.event_type().unwrap_or_else(|| E::event_type_name());
-        let events = self
-            .lock()
+        self.lock()
             .log
             .iter()
             .enumerate()
@@ -171,12 +182,15 @@ impl EventReader for LedgerStore {
             })
             .filter(|(_, stored)| stored.event_type == wanted_type)
             .take(page.limit().into_inner())
-            .filter_map(|(position, stored)| {
-                let event = serde_json::from_str(&stored.json).ok()?;
-                Some((event, position))
+            .map(|(position, stored)| {
+                EventDecodeError::at_position(
+                    position,
+                    &stored.stream_id,
+                    stored.event_type,
+                    serde_json::from_str(&stored.json),
+                )
             })
-            .collect();
-        Ok(events)
+            .collect()
     }
 }
 // ANCHOR_END: event_reader
@@ -238,6 +252,13 @@ mod contract {
         make_store = crate::custom_backend::LedgerStore::default,
         make_checkpoint_store = crate::custom_backend::LedgerStore::default,
         make_coordinator = crate::custom_backend::LedgerStore::default,
+    }
+
+    #[tokio::test]
+    async fn positioned_decode_failure() {
+        eventcore_testing::contract::test_positioned_decode_failure(super::LedgerStore::default)
+            .await
+            .expect("positioned decode failure");
     }
 }
 // ANCHOR_END: contract_suite

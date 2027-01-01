@@ -180,8 +180,10 @@ form, which has a separate key space and cannot collide with them.
 
 [`run_projection`][run-projection] takes the store itself and behaves as
 [Projections](../concepts/projections.md) describes for every backend:
-delivery is at least once, and a batch-mode run stops after one page of 1,000
-events ([#56]).
+delivery is at least once, and batch mode reads pages of up to 1,000 events
+until it sees an empty page. With sustained writes that may never happen.
+For a batch with a fixed end point, use the
+[transactional runner](postgres-transactional-projections.md#run-in-batch-mode).
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_backends/postgres.rs:projection}}
@@ -224,15 +226,13 @@ transaction that generates its identifiers early and commits late can land
 behind a checkpoint that has already moved past it, and the projector never
 sees its events. This is a known defect ([#67]);
 [Projections](../concepts/projections.md#ordering-and-the-postgresql-caveat)
-describes the window. As on every backend, an event of the projector's own
-type whose payload does not deserialize is also
-[dropped without an error](../concepts/projections.md#which-events-a-projector-receives)
-([#66]).
+describes the window. This differs from a selected event that fails to
+decode: by default, that [stops the run](projections-in-production.md#when-the-event-cannot-be-decoded)
+before the checkpoint advances past it.
 
 If a read model must not miss an event, project it with
 [transactional projections](postgres-transactional-projections.md), which
-read from a delivery sequence assigned in commit order and treat a payload
-that fails to decode as an error.
+read from a delivery sequence assigned in commit order.
 
 ## PostgreSQL versions
 
@@ -278,8 +278,6 @@ and metrics, as [Observe execution](observability.md) shows.
 [store-error]: https://docs.rs/eventcore-postgres/latest/eventcore_postgres/enum.PostgresEventStoreError.html
 [config]: https://docs.rs/eventcore-postgres/latest/eventcore_postgres/struct.PostgresConfig.html
 [run-projection]: https://docs.rs/eventcore/latest/eventcore/fn.run_projection.html
-[#56]: https://github.com/jwilger/eventcore/issues/56
-[#66]: https://github.com/jwilger/eventcore/issues/66
 [#67]: https://github.com/jwilger/eventcore/issues/67
 [#79]: https://github.com/jwilger/eventcore/issues/79
 [#85]: https://github.com/jwilger/eventcore/issues/85

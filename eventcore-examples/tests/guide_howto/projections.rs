@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use eventcore::{
-    Event, FailureContext, FailureStrategy, ProjectionConfig, ProjectionError, Projector,
-    StreamPosition, run_projection,
+    DecodeFailureStrategy, Event, EventDecodeError, FailureContext, FailureStrategy,
+    ProjectionConfig, ProjectionError, Projector, StreamPosition, run_projection,
 };
 use eventcore_memory::InMemoryEventStore;
 use eventcore_types::{
@@ -159,6 +159,10 @@ impl<P: Projector> Projector for Counted<P> {
 
     fn on_error(&mut self, failure: FailureContext<'_, Self::Error>) -> FailureStrategy {
         self.inner.on_error(failure)
+    }
+
+    fn on_decode_error(&mut self, error: &EventDecodeError) -> DecodeFailureStrategy {
+        self.inner.on_decode_error(error)
     }
 }
 // ANCHOR_END: counted
@@ -476,21 +480,22 @@ async fn a_rebuild_that_was_never_given_an_event_is_not_reported_complete() {
 
     // When: a counted projector rebuilds from the first event
     let progress = Arc::new(Mutex::new(Progress::default()));
-    run_once(
+    let error = run_projection(
         Counted {
             inner: CatalogProjector::new("catalog-v2", empty_catalog()),
             progress: Arc::clone(&progress),
         },
         &store,
+        ProjectionConfig::default(),
     )
-    .await;
+    .await
+    .expect_err("rebuild stops at the incompatible event");
 
-    // Then: its checkpoint has reached the newest event, so its lag is zero
+    // Then: both the incompatible event and the following one remain pending
+    assert!(error.to_string().contains("CopyWithdrawn"));
     let lag = events_behind(&store, "catalog-v2", LibraryEvent::event_type_name(), 1000).await;
-    assert_eq!(lag, Ok(0));
-
-    // And: the counts show that one stored event never reached it
+    assert_eq!(lag, Ok(2));
     assert_eq!(stored_events(&store, "LibraryEvent").await, Ok(3));
-    assert_eq!(progress.lock().expect("progress lock").applied, 2);
+    assert_eq!(progress.lock().expect("progress lock").applied, 1);
     assert_eq!(applied_everything(&store, &progress).await, Ok(false));
 }

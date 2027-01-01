@@ -36,16 +36,15 @@ and its timing variable:
 Each wrapper below wraps a reference to a store. Run the command through the
 wrapper and inspect the store you kept. The tests read back what was written
 with `recorded`, a helper that runs a one-off projector under a name you
-choose and returns the events it received.
+choose and returns the events it received. Batch mode drains pages of up to
+1,000 events until it reads an empty page. Finish the writes before calling
+`recorded` if you want to assert an exact count: a batch is not a snapshot.
 
 > **Warning:** Do not use `EventCollector` from `eventcore-testing` for that
 > when a test reads a store twice. Every collector is named
 > `event-collector`, so a second one resumes from the first one's checkpoint
 > and sees only what was written in between
-> ([#65](https://github.com/jwilger/eventcore/issues/65)). And any batch run,
-> `recorded` included, returns `Ok` after one page of 1,000 events
-> ([#56](https://github.com/jwilger/eventcore/issues/56)), so a test that
-> writes more gets a truncated list.
+> ([#65](https://github.com/jwilger/eventcore/issues/65)).
 
 ## Force a version conflict
 
@@ -203,9 +202,10 @@ name shows the last: it could not succeed if the event were delivered to it.
 
 For a fatal stop, assert that nothing after the poison event was applied and
 that a second run fails the same way, which is what a restart does in
-production. The error carries a fixed message and not the projector's own
-error ([#59](https://github.com/jwilger/eventcore/issues/59)), so the message
-is all there is to match on.
+production. Match `ProjectionError::Failed` and check the diagnostic for the
+projector and the cause rather than comparing it with a fixed string. It
+includes the position and the `Debug` form of the projector's error, here
+`UnknownCopy` with the missing copy's ID.
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_howto/testing_failures.rs:fatal_test}}
@@ -225,6 +225,22 @@ to five seconds:
 
 `event_retry_max_attempts` counts retries and not attempts: a limit of two
 allows three calls to `apply`. Exhausted retries have a message of their own.
+
+### Test decoding and checkpoint writes separately
+
+An incompatible payload never reaches `apply`. Store a good event, one with
+an unknown variant under the same type name, then another good event. With
+the default `on_decode_error`, assert that the run fails, the checkpoint
+stays at the first event and a restart fails at the same position. If you
+opt into `DecodeFailureStrategy::Skip`, assert that the last event is
+applied and a restart does not revisit the skipped row.
+
+For a checkpoint failure, wrap `CheckpointStore::save` to fail its first
+call and record each position it receives. Assert that the runner saves the
+same position twice but calls `apply` only once. Then fail every save: with
+the defaults, the initial attempt and five retries must end in
+`ProjectionError::Failed` before the next event is applied. Restart against
+the working store to check that redelivery leaves the read model correct.
 
 ## Test an automation's crash windows
 

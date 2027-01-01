@@ -217,7 +217,7 @@ async fn log<E: Event>(
         )
         .await
         .map_err(|_| "global event log read failed")?;
-    // The memory reader filters out records that fail JSON decoding.
+    // Even a successful page must contain the complete expected history.
     if events.len() != expected {
         return Err(format!(
             "expected {expected} events, reader returned {}",
@@ -427,8 +427,9 @@ pub async fn command<C: CommandLogic>(
 /// [`Trace::applied`] lists every index in order.
 ///
 /// The projector is called directly. `run_projection` is not involved, so
-/// checkpoints, leadership, `on_error` and retries play no part, and the
-/// first error from `apply` ends the run.
+/// checkpoints, leadership, `on_error`, `on_decode_error` and retries play
+/// no part. An unreadable page fails before the first call to `apply`, and
+/// the first error from `apply` ends the run.
 ///
 /// # Errors
 ///

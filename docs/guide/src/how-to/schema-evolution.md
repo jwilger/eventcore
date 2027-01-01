@@ -33,23 +33,26 @@ The two read paths fail differently when that JSON no longer fits the Rust
 type. A command deserializes every event in the streams it reads, whatever
 type name they were stored under; one that fails ends the command with
 `EventStoreError::DeserializationFailed`, and every later command on that
-stream fails the same way until the code is fixed. A projection receives
-only events stored under its type name and never sees the ones that fail to
-deserialize: the reader drops them without an error or a log line, a known
-defect ([#66](https://github.com/jwilger/eventcore/issues/66)), and once the
-checkpoint has passed a dropped event it is not delivered again
-([Which events a projector receives](../concepts/projections.md#which-events-a-projector-receives)).
+stream fails the same way until the code is fixed.
 
-A change is therefore safe when every JSON document already in the store
-still deserializes into the new type and still means what it meant.
+`run_projection` selects only events stored under the projector's type name.
+If one fails to decode, the default `Projector::on_decode_error` stops the
+run with `ProjectionError::Failed` before saving that position. A projector
+can [skip the event](projections-in-production.md#when-the-event-cannot-be-decoded),
+but once that position is saved, fixing the decoder will not bring it back.
+
+A safe change preserves the stored type name, keeps every old document
+readable and preserves its meaning. The table assumes the default decode
+policy.
 
 | Change | Commands | Projections |
 | --- | --- | --- |
 | Add a variant | Read old events as before | Read old events as before |
 | Add a field with `#[serde(default)]` | Old events get the default | Old events get the default |
-| Add a required field (no default, and not an `Option`) | Fail on old events | Never receive old events |
-| Rename or remove a variant or field | Fail on old events | Never receive old events |
-| Change a field's type | Fail on old events, unless the old JSON happens to fit | Never receive them, with the same exception |
+| Add a required field (no default, and not an `Option`) | Fail on old events | Stop at the first incompatible event |
+| Rename or remove a variant, or rename a required field without an alias | Fail on affected events | Stop at the first affected event |
+| Remove a field | Ignore the old key unless unknown fields are denied | Same as commands |
+| Change a field's type | Fail unless the old JSON still fits | Stop unless the old JSON still fits |
 | Change what a field means | Read old events with the new meaning | Read old events with the new meaning |
 | Change `event_type_name` | Read old events as before | Receive none of the old events |
 
@@ -84,13 +87,16 @@ harmless, because serde ignores unknown keys unless the type says
 {{#include ../../../../eventcore-examples/tests/guide_howto/schema_evolution.rs:unknown_variant_command}}
 ```
 
-> **Warning:** A projection running old code never receives the new variant.
-> Upgrading it later does not bring those events back; its read model stays
-> wrong until you
-> [rebuild it](projections-in-production.md#rebuild-a-read-model). If a whole
-> page of 1,000 consecutive events is dropped, the projection stalls behind
-> it without reporting an error
-> ([#57](https://github.com/jwilger/eventcore/issues/57)).
+A projector built against the first release stops at `CopyWithdrawn` by
+default, even if the next event is a `CopyAcquired` it could read. Deploy a
+decoder that understands both variants and restart under the same name. The
+checkpoint still precedes `CopyWithdrawn`, so the projector resumes there.
+
+> **Upgrading EventCore:** Earlier readers could silently drop incompatible
+> events. If a checkpoint may already have passed one, upgrading alone will
+> not repair the gap.
+> [Rebuild the read model](projections-in-production.md#rebuild-a-read-model)
+> with a decoder that understands the full history.
 
 To introduce a variant without either problem, ship it in two steps. First
 release code that knows the variant, in every `apply` that needs it and in
@@ -153,9 +159,10 @@ projectors, and mark it in a doc comment as read-only history.
 
 Removing it from the enum has the effect of an
 [unknown variant](#make-an-additive-change): commands over any stream that
-contains it fail, and projections never receive it. You could drop it only
-if no stored event used it, and EventCore has no tool that rewrites or
-deletes stored events. The gaps in the backends' protection of stored events
+contains it fail, and projections stop when they reach it by default. You
+can drop it only if no stored event uses it. EventCore has no tool that
+rewrites or deletes stored events. The gaps in the backends' protection of
+stored events
 ([#79](https://github.com/jwilger/eventcore/issues/79) on PostgreSQL,
 [#89](https://github.com/jwilger/eventcore/issues/89) on SQLite) are not a
 supported way to remove them.

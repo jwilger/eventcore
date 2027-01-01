@@ -174,8 +174,8 @@ snapshot with an older one.
 {{#include ../../../../eventcore-examples/tests/guide_backends/custom_backend.rs:event_reader}}
 ```
 
-`read_events` returns one page of events of type `E` from all streams, each
-with its position, in ascending position order. From the
+Both `EventReader` methods select the same page from all streams in
+ascending position order. From the
 [`EventPage`][event-page], honor `after_position()` as an exclusive lower
 bound and `limit()` as the maximum number of events. `run_projection` always
 asks for pages of 1,000 and always sets the event type filter.
@@ -188,15 +188,28 @@ Compare the prefix literally. The shipped SQLite and PostgreSQL stores pass
 it to `LIKE` unescaped, so `_` and `%` act as wildcards there and SQLite
 also ignores ASCII case, a known defect ([#104]).
 
-Events stored under another type name are passed over without an error and
-must not count against the limit. Events stored under the right name whose
-payload does not decode into `E` are, by the trait's documentation, skipped,
-and the listing does what the shipped backends do: it applies the limit and
-then drops them silently. Both consequences are known defects ([#66],
-[#57]), described in
-[Which events a projector receives](../concepts/projections.md#which-events-a-projector-receives).
-The trait gives `read_events` no way to report one bad event and continue,
-so the least a backend can do is log each event it drops.
+Filter before applying the limit. A row stored under another type name does
+not take a slot. A selected row that fails to decode **does** take a slot:
+never drop it. Otherwise a page of incompatible events looks like the end of
+the log, and a later good event can hide a gap in a projector's history.
+
+Implement `read_event_results` first, as `LedgerStore` does. Return one
+`EventRead<E>` per selected row: `Ok((event, position))` or an
+`Err(EventDecodeError)` with the position, stream ID, stored type name and
+decoder detail. `EventDecodeError::at_position` attaches that metadata to a
+JSON decode result. If you cannot read the page or identify a row's
+position, return an outer error instead. The runner retries a failed poll;
+it offers individual decode errors to `Projector::on_decode_error` in order.
+
+For `read_events`, collect those results into a single `Result`. One
+incompatible row must fail the page. Like the shipped readers, `LedgerStore`
+converts the first `EventDecodeError` into
+`EventStoreError::DeserializationFailed`.
+
+If you are upgrading an existing backend, the default `read_event_results`
+wraps successes from `read_events` and propagates page errors. It cannot
+recover missing rows or turn a page error into a per-row decision. Override
+it in the backend and forward it in [wrappers](file-store.md#run-a-projection).
 
 `run_projection` requires the associated `Error` type to implement
 `Display`. The error types of the next two traits must implement
@@ -209,9 +222,11 @@ so the least a backend can do is log each event it drops.
 ```
 
 `load` returns the position last saved under a name, or `None`, and `save`
-replaces it. The runner saves after each event it has applied, so make
-`save` cheap. It logs a failed save and carries on ([#60]), so a `save` that
-keeps failing shows up only as repeated deliveries after a restart.
+replaces it. The runner saves after each applied or explicitly skipped
+event. Make `save` cheap and safe to repeat: if a write commits but its
+acknowledgment is lost, the runner retries the same position. It does not
+reapply the event or process the next one while retrying. Exhaustion fails
+the run; a restart resumes from whatever `load` returns.
 
 ## Implement `ProjectorCoordinator`
 
@@ -249,7 +264,7 @@ there.
 {{#include ../../../../eventcore-examples/tests/guide_backends/custom_backend.rs:contract_suite}}
 ```
 
-[`backend_contract_tests!`][contract-suite] expands to 27 Tokio tests on a
+[`backend_contract_tests!`][contract-suite] expands to 28 Tokio tests on a
 multi-threaded runtime, and later releases may add more. Each test calls a
 factory and expects a store to itself, so a durable backend's factory must
 return a store on fresh storage, such as a new temporary directory or a
@@ -261,8 +276,8 @@ store is asynchronous, block inside the factory with
 
 A green suite shows the sequential behavior described above: ordered stream
 reads, `VersionConflict` for a stale expected version on any stream in the
-map, all-or-nothing multi-stream appends, an error for stored JSON that does
-not decode, `EventReader` paging and filtering, round trips for snapshots
+map, all-or-nothing multi-stream appends, errors for incompatible events in
+`read_stream` and `read_events`, paging and filtering, round trips for snapshots
 and checkpoints with no older snapshot replacing a newer one, and leadership
 that is granted once without blocking and released when the guard drops.
 
@@ -279,7 +294,7 @@ The suite never runs two appends at the same time, a known defect ([#108]).
 Its test named `concurrent_version_conflicts` appends twice in sequence, the
 second time with a stale expected version. A store that checks the version
 and then writes without any lock, the mistake obligation 3 describes, passes
-all 27 tests. Write a racing test of your own and run it against the real
+all 28 tests. Write a racing test of your own and run it against the real
 storage:
 
 ```rust,ignore
@@ -290,6 +305,13 @@ Exactly one writer may win, every other must get `VersionConflict` and not
 `StoreFailure`, and the stream must hold one event afterwards. Repeat the
 race, because a narrow window does not open on every run, and for a database
 backend run the writers through separate connections.
+
+`selected_decode_failure_contract` checks that `read_events` fails rather
+than returning an empty page. The extra test in the example calls
+`test_positioned_decode_failure` to check `read_event_results` with a bad
+row between two good ones. It compares all three positions with a compatible
+reader's page and checks that only the middle result is an error. This test
+is separate because the default method only supports page-level errors.
 
 The suite also does not start a second process, restart your store, cut a
 connection in mid-transaction, append with no events, or try to modify a
@@ -312,11 +334,8 @@ Last, run your application's commands and a projection on the store through
 [event-page]: https://docs.rs/eventcore-types/latest/eventcore_types/struct.EventPage.html
 [event-filter]: https://docs.rs/eventcore-types/latest/eventcore_types/struct.EventFilter.html
 [contract-suite]: https://docs.rs/eventcore-testing/latest/eventcore_testing/contract/index.html
-[#57]: https://github.com/jwilger/eventcore/issues/57
 [#58]: https://github.com/jwilger/eventcore/issues/58
-[#60]: https://github.com/jwilger/eventcore/issues/60
 [#62]: https://github.com/jwilger/eventcore/issues/62
-[#66]: https://github.com/jwilger/eventcore/issues/66
 [#67]: https://github.com/jwilger/eventcore/issues/67
 [#68]: https://github.com/jwilger/eventcore/issues/68
 [#77]: https://github.com/jwilger/eventcore/issues/77

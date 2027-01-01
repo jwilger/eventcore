@@ -178,16 +178,26 @@ as a database error, is reported as the same variant, a known defect ([#94]),
 so do not treat it as proof that a leader exists. See
 [Leadership](projections.md#leadership).
 
-`Failed` covers everything that ends a run: the projector answered `Fatal`,
-retries of an event ran out, the checkpoint could not be loaded, or reads
-failed too many times in a row. The message tells these apart for a human.
-When `apply` was the cause, the projector's own error value is not included, a
-known defect ([#59]), so log it in `on_error`, which receives it. After a `Failed` caused
-by an event, the checkpoint is still before that event, and restarting the
-projector without a fix fails again at the same place.
-[When `apply` fails](projections.md#when-apply-fails) describes the options.
+`Failed` covers failures after leadership was acquired. The message tells a
+human which operation failed:
 
-[#59]: https://github.com/jwilger/eventcore/issues/59
+- A [decode failure](projections.md#when-an-event-cannot-be-decoded) stops the
+  run by default, before `apply`. The message identifies the projector, row
+  position, stream and stored type and includes the decoder diagnostic.
+- If [`apply` fails](projections.md#when-apply-fails) and the projector answers
+  `Fatal` or runs out of retries, the runner logs at error level. Both the log
+  and the message include the projector name, position and `Debug` output of
+  the last error. Treat these diagnostics as application data, not text to
+  show a client.
+- A failed checkpoint load ends the run immediately. A page read or a
+  checkpoint save ends the run only after exhausting its own retries. If a
+  save failed after the read model changed, a restart can repeat the update.
+  See [Checkpoints](projections.md#checkpoints-and-the-delivery-guarantee).
+
+A terminal decode or `apply` failure leaves the checkpoint before that row.
+Restarting without fixing an incompatible payload or a permanent projector
+error will stop at the same place.
+
 [#64]: https://github.com/jwilger/eventcore/issues/64
 [#72]: https://github.com/jwilger/eventcore/issues/72
 [#88]: https://github.com/jwilger/eventcore/issues/88
