@@ -96,6 +96,12 @@ pub enum ProjectionRunOutcome {
 ///    the poll interval, captures a new mark and repeats from step 3 until the
 ///    token is cancelled.
 ///
+/// After a completed run or a clean rollback, the runner waits for leadership
+/// release before returning. A final unlock or close failure emits a warning
+/// without replacing the outcome or the original error. A broken session or
+/// indeterminate commit is discarded instead; a replacement runner may see
+/// `LeadershipBusy` until PostgreSQL notices the disconnect.
+///
 /// `source` and `store` may use the same database and even the same pool. The
 /// run pins one `store` connection for its whole life and borrows a `source`
 /// connection for each page, so a shared pool needs at least two connections
@@ -187,9 +193,36 @@ where
     S: ProjectionSource,
 {
     let projector_name = projector.name().clone();
-    let mut after = load_validated_progress(
+    let result = run_cycles(
+        &mut projector,
+        source,
+        &config,
         &mut leader,
         &projector_name,
+    )
+    .await;
+    // Do not send more SQL when transaction completion is uncertain. The
+    // connection is already marked close-on-drop, never returned to the pool.
+    if !matches!(
+        result,
+        Err(TransactionalProjectionError::LeadershipLost { .. }
+            | TransactionalProjectionError::CommitIndeterminate { .. })
+    ) {
+        leader.release_best_effort(&projector_name).await;
+    }
+    result
+}
+
+async fn run_cycles<P: PostgresProjector, S: ProjectionSource>(
+    projector: &mut P,
+    source: &S,
+    config: &PostgresProjectionConfig,
+    leader: &mut ProjectionLeader,
+    projector_name: &eventcore_types::ProjectorName,
+) -> Result<ProjectionRunOutcome, TransactionalProjectionError> {
+    let mut after = load_validated_progress(
+        leader,
+        projector_name,
         source.source_id(),
         config.selection().id(),
     )
@@ -199,11 +232,11 @@ where
 
     loop {
         let cycle = drain_cycle(
-            &mut projector,
-            &mut leader,
-            &projector_name,
+            projector,
+            leader,
+            projector_name,
             source,
-            &config,
+            config,
             &mut after,
             &mut processed,
             &mut skipped,
@@ -212,7 +245,6 @@ where
         let through = match cycle {
             DrainCycleOutcome::CaughtUp(through) => through,
             DrainCycleOutcome::Stopped(position) => {
-                leader.release().await?;
                 return Ok(ProjectionRunOutcome::Stopped {
                     position,
                     processed,
@@ -223,7 +255,6 @@ where
 
         match config.mode() {
             PostgresProjectionMode::Batch => {
-                leader.release().await?;
                 return Ok(ProjectionRunOutcome::CaughtUp {
                     processed,
                     skipped,
@@ -236,7 +267,6 @@ where
                         .poll_sleeper()
                         .sleep(config.continuous_poll_interval()) => {}
                     () = cancellation.cancelled() => {
-                        leader.release().await?;
                         return Ok(ProjectionRunOutcome::Cancelled { processed, skipped });
                     }
                 }

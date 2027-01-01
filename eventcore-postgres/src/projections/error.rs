@@ -36,13 +36,10 @@ pub enum TransactionalProjectionError {
     ///
     /// Raised when that connection cannot be obtained from the destination
     /// pool (after the pool's acquire timeout when the pool is exhausted), when
-    /// the lock query or a `BEGIN` fails, when a rollback fails, or when the
-    /// lock cannot be released at the end of a run. The lock and the ability to
-    /// write are tied to the one connection, so both are gone together. Run
-    /// again; if the pool was exhausted, enlarge it. A failed release is
-    /// reported after every event of the run has been committed, so it loses
-    /// no work, although the run returns this error in place of its outcome
-    /// ([#123](https://github.com/jwilger/eventcore/issues/123)).
+    /// the lock query or a `BEGIN` fails, or when a rollback fails. The lock
+    /// and the ability to write are tied to the same connection. Run again;
+    /// if the pool was exhausted, enlarge it. A failure during final lock
+    /// release is logged instead of replacing the run's result.
     #[error("transactional projection leadership was lost")]
     LeadershipLost {
         /// Underlying database error.

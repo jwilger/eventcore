@@ -176,7 +176,7 @@ caught up ([#87]), so no variant reports a cancelled run before then.
 | Variant | Occurs when | Retried | What to do |
 | --- | --- | --- | --- |
 | `LeadershipBusy` | Another process holds this projector's leadership lock | No | Treat as normal on a standby instance |
-| `LeadershipLost { source }` | The leader's database session was lost, or a rollback failed | No | Run again |
+| `LeadershipLost { source }` | The runner could not obtain the leader session, acquire the lock, begin a transaction or roll back. A final release failure only logs a warning; it does not replace the run result | No | Check pool capacity and connectivity, then run again |
 | `Source { source }` | The event source could not provide a page or a high-water mark | No | Run again |
 | `Decode { position, source }` | `PostgresProjector::decode` returned an error for a selected event | No | Fix `decode` or the stored payload, then run again |
 | `Application { position, source }` | `apply` failed and `on_error` returned `Fatal`, which is the default | No | Fix the cause and run again. The event's transaction was rolled back |

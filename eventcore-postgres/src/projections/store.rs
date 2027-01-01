@@ -262,6 +262,12 @@ impl ProjectionLeader {
         Ok(())
     }
 
+    pub(crate) async fn release_best_effort(self, projector: &ProjectorName) {
+        if let Err(error) = self.release().await {
+            tracing::warn!(projector = %projector, error = ?error, "Failed to release projection leadership");
+        }
+    }
+
     pub(crate) async fn release(mut self) -> Result<(), TransactionalProjectionError> {
         let Some(mut connection) = self.connection.take() else {
             return Ok(());

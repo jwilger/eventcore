@@ -24,6 +24,9 @@ use super::{
 /// the new ones. Between the two calls nothing holds leadership, so make sure
 /// no instance with the old configuration can start in that gap.
 ///
+/// A rejected reset waits for lock release after a confirmed rollback. If
+/// cleanup fails, it logs a warning and returns the original reset error.
+///
 /// To reset and replay under one leadership grant, use
 /// [`reset_and_replay_transactional_projection`].
 ///
@@ -95,7 +98,7 @@ where
         if let Err(error) =
             reset_with_leader(reset, projector_name, source_id, selection_id, &mut leader).await
         {
-            drop(leader);
+            release_after_reset_error(leader, projector_name, &error).await;
             return Err(error);
         }
         leader.release().await.map_err(map_leadership_error)
@@ -193,13 +196,29 @@ where
         )
         .await
         {
-            drop(leader);
+            release_after_reset_error(leader, &projector_name, &error).await;
             return Err(ProjectionResetAndReplayError::Reset(error));
         }
 
         run_transactional_projection_with_leader(projector, source, config, leader)
             .await
             .map_err(ProjectionResetAndReplayError::Replay)
+    }
+}
+
+// A failed rollback or lost commit acknowledgement leaves the session in
+// doubt. Only issue an explicit unlock after a confirmed rollback.
+async fn release_after_reset_error(
+    leader: ProjectionLeader,
+    projector_name: &ProjectorName,
+    error: &ProjectionResetError,
+) {
+    if !matches!(
+        error,
+        ProjectionResetError::LeadershipLost { .. }
+            | ProjectionResetError::CommitIndeterminate { .. }
+    ) {
+        leader.release_best_effort(projector_name).await;
     }
 }
 

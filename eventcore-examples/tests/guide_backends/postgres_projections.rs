@@ -359,10 +359,13 @@ async fn project_the_catalog(database_url: String) -> Result<(), Box<dyn Error>>
         PostgresProjectionConfig::new(every_stream.clone()),
     )
     .await;
-    assert!(matches!(
-        run,
-        Err(TransactionalProjectionError::SelectionIdentityMismatch { .. })
-    ));
+    assert!(
+        matches!(
+            run,
+            Err(TransactionalProjectionError::SelectionIdentityMismatch { .. })
+        ),
+        "unexpected run result: {run:?}"
+    );
     let replay = reset_and_replay_transactional_projection(
         catalog_projector(&desks)?,
         &mut EmptyCatalog,
@@ -371,12 +374,15 @@ async fn project_the_catalog(database_url: String) -> Result<(), Box<dyn Error>>
         PostgresProjectionConfig::new(every_stream.clone()),
     )
     .await;
-    assert!(matches!(
-        replay,
-        Err(ProjectionResetAndReplayError::Reset(
-            ProjectionResetError::SelectionIdentityMismatch { .. }
-        ))
-    ));
+    assert!(
+        matches!(
+            replay,
+            Err(ProjectionResetAndReplayError::Reset(
+                ProjectionResetError::SelectionIdentityMismatch { .. }
+            ))
+        ),
+        "unexpected replay result: {replay:?}"
+    );
     assert_eq!(
         due_date(&read_models, "7").await?.as_deref(),
         Some("2026-03-23")

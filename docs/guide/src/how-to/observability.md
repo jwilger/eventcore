@@ -56,8 +56,12 @@ deserialize, or stops. A fatal stop returns an error without the projector's
 own error and logs nothing, a known defect
 ([#59](https://github.com/jwilger/eventcore/issues/59)), so your `on_error`
 is the one place that sees every failure with its cause: log and count there.
-The transactional projection runner in `eventcore::postgres::projections`
-emits no tracing output.
+
+The transactional PostgreSQL runner emits `Failed to release projection
+leadership` at WARN with `projector` and `error` when final cleanup fails.
+The same warning can follow a rejected reset. The call returns its original
+outcome or error. A standalone reset that committed but failed to release
+leadership returns `ProjectionResetError::LeadershipLost` instead.
 
 ### Backends
 

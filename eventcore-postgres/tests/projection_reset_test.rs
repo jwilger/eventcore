@@ -1684,6 +1684,112 @@ async fn cancelling_proxy_task_closes_frontend_connection() {
     assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
 }
 
+#[tokio::test]
+async fn rejected_runs_and_resets_finish_leader_cleanup_before_returning() {
+    assert_reset_fixture(|fixture| {
+        Box::pin(async move {
+            // Given progress that rejects all three entry points before user code
+            let position = fixture.append_reset_values(&[7]).await?[0];
+            let old = ProjectionSelectionId::try_new("old-selection").expect("valid selection");
+            fixture
+                .seed_reset_progress_identity(fixture.source_id.clone(), old.clone(), position)
+                .await?;
+            // A separate pool makes the leader's lifetime observable without
+            // counting the source or fixture connections. Keep the same schema.
+            let leaders = fixture
+                .database
+                .pool
+                .options()
+                .clone()
+                .max_connections(1)
+                .connect(&fixture.database.connection_string)
+                .await?;
+            let store = PostgresProjectionStore::from_pool(leaders.clone());
+
+            // When recovery follows each mismatch without yielding to background cleanup
+            let run = run_transactional_projection(
+                fixture.projector(None),
+                &fixture.source,
+                &store,
+                fixture.config(),
+            )
+            .await;
+            assert!(
+                matches!(
+                    run,
+                    Err(TransactionalProjectionError::SelectionIdentityMismatch { .. })
+                ),
+                "{run:?}"
+            );
+            assert_eq!(
+                leaders.size(),
+                0,
+                "runner left its leader connection outstanding"
+            );
+
+            let mut reset = fixture.resetter(ProjectionResetBehavior::Succeed);
+            let replay = reset_and_replay_transactional_projection(
+                fixture.projector(None),
+                &mut reset,
+                &fixture.source,
+                &store,
+                fixture.config(),
+            )
+            .await;
+            assert!(
+                matches!(
+                    replay,
+                    Err(ProjectionResetAndReplayError::Reset(
+                        ProjectionResetError::SelectionIdentityMismatch { .. }
+                    ))
+                ),
+                "{replay:?}"
+            );
+            assert_eq!(
+                leaders.size(),
+                0,
+                "replay left its leader connection outstanding"
+            );
+
+            let result = reset_transactional_projection(
+                &mut reset,
+                &fixture.projector_name,
+                &fixture.source_id,
+                fixture.selection.id(),
+                &store,
+            )
+            .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(ProjectionResetError::SelectionIdentityMismatch { .. })
+                ),
+                "{result:?}"
+            );
+            assert_eq!(
+                leaders.size(),
+                0,
+                "reset left its leader connection outstanding"
+            );
+
+            // Then the right selection is accepted immediately, with no earlier callback
+            assert_eq!(fixture.reset_callback_attempt_count().await?, 0);
+            reset_transactional_projection(
+                &mut reset,
+                &fixture.projector_name,
+                &fixture.source_id,
+                &old,
+                &store,
+            )
+            .await?;
+            assert_eq!(fixture.reset_callback_attempt_count().await?, 1);
+            leaders.close().await;
+            Ok(())
+        })
+    })
+    .await;
+}
+
 // Break caught: mapping a lost reset COMMIT acknowledgement to rollback, success, or a generic
 // leadership error would let recovery code misclassify an atomically committed reset.
 #[tokio::test]

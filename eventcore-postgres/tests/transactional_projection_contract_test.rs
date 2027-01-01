@@ -529,6 +529,7 @@ struct IncrementProjector {
     hook_log: Arc<Mutex<Vec<ProjectionHookLogEntry>>>,
     hook_attempts: Arc<AtomicU64>,
     leader_pid_sender: Option<oneshot::Sender<i32>>,
+    disconnect_after_commit: bool,
 }
 
 #[derive(Clone)]
@@ -544,6 +545,7 @@ struct RecordingAfterCommit {
     hook_log: Arc<Mutex<Vec<ProjectionHookLogEntry>>>,
     hook_attempts: Arc<AtomicU64>,
     should_fail: bool,
+    disconnect_pid: Option<i32>,
 }
 
 #[derive(Debug, Error)]
@@ -574,6 +576,16 @@ impl AfterCommit for RecordingAfterCommit {
             return Err(FixtureAfterCommitError::Database(sqlx::Error::Protocol(
                 "after-commit action observed uncommitted effect or progress".to_owned(),
             )));
+        }
+        if let Some(pid) = self.disconnect_pid {
+            let terminated: bool = query_scalar("SELECT pg_terminate_backend($1, 2000)")
+                .bind(pid)
+                .fetch_one(&self.destination_pool)
+                .await?;
+            assert!(
+                terminated,
+                "the committed transaction's session must be gone"
+            );
         }
         if self.should_fail {
             return Err(FixtureAfterCommitError::Sentinel(
@@ -683,7 +695,17 @@ impl PostgresProjector for IncrementProjector {
                 "fixture application mutation failed after applying its effect".to_owned(),
             ));
         }
+        let disconnect_pid = if self.disconnect_after_commit {
+            Some(
+                query_scalar("SELECT pg_backend_pid()")
+                    .fetch_one(&mut **transaction)
+                    .await?,
+            )
+        } else {
+            None
+        };
         Ok(RecordingAfterCommit {
+            disconnect_pid,
             position,
             projector_name: self.name.clone(),
             destination_pool: self.destination_pool.clone(),
@@ -851,6 +873,7 @@ impl PostgresAtomicFixture {
             hook_log: self.hook_log.clone(),
             hook_attempts: self.hook_attempts.clone(),
             leader_pid_sender,
+            disconnect_after_commit: false,
         }
     }
 
@@ -1974,6 +1997,89 @@ async fn after_commit_observes_committed_state_and_is_suppressed_on_rollback() {
 #[tokio::test]
 async fn after_commit_failure_reports_committed_position_without_replay() {
     assert_fixture_contract(|fixture| Box::pin(after_commit_failure_contract(fixture))).await;
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn final_release_failure_preserves_the_committed_batch_outcome() {
+    assert_fixture_contract(|fixture| {
+        Box::pin(async move {
+            // Given a hook that closes only its own leader session after the final commit
+            let through = fixture.append_values(&[serde_json::json!({})]).await?[0];
+            let mut projector = fixture.projector(None, None);
+            projector.disconnect_after_commit = true;
+
+            // When the run finishes without another destination write
+            let outcome = run_transactional_projection(
+                projector,
+                &fixture.source,
+                &fixture.store,
+                PostgresProjectionConfig::new(fixture.selection.clone()),
+            )
+            .await?;
+
+            // Then the caller gets the actual outcome, and cleanup is observable
+            assert_eq!(
+                outcome,
+                ProjectionRunOutcome::CaughtUp {
+                    processed: 1,
+                    skipped: 0,
+                    through: Some(through)
+                }
+            );
+            assert_eq!(fixture.effect_count().await?, 1);
+            assert_eq!(
+                fixture
+                    .store
+                    .progress(&fixture.projector_name)
+                    .await?
+                    .expect("committed")
+                    .position(),
+                through
+            );
+            Ok(())
+        })
+    })
+    .await;
+    assert!(logs_contain("Failed to release projection leadership"));
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn final_release_failure_preserves_the_original_hook_error() {
+    assert_fixture_contract(|fixture| {
+        Box::pin(async move {
+            // Given a hook that fails after closing its leader session
+            let position = fixture.append_values(&[serde_json::json!({})]).await?[0];
+            fixture.select_application_behavior(ProjectionApplicationBehavior::AfterCommitFail);
+            let mut projector = fixture.projector(None, None);
+            projector.disconnect_after_commit = true;
+
+            // When both the hook and the subsequent release fail
+            let error = run_transactional_projection(
+                projector,
+                &fixture.source,
+                &fixture.store,
+                PostgresProjectionConfig::new(fixture.selection.clone()),
+            )
+            .await
+            .expect_err("the hook failure must reach the caller");
+
+            // Then the caller can still identify the committed work and the cause
+            let TransactionalProjectionError::AfterCommitFailed {
+                committed_position,
+                source,
+            } = error
+            else {
+                panic!("expected hook error, got {error:?}");
+            };
+            assert_eq!(committed_position, position);
+            assert_eq!(source.to_string(), AFTER_COMMIT_FAILURE_SENTINEL);
+            Ok(())
+        })
+    })
+    .await;
+    assert!(logs_contain("Failed to release projection leadership"));
 }
 
 // Break caught: deriving fixture projector names from a constant lets independent schemas collide

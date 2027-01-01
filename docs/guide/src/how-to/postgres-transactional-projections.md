@@ -298,8 +298,16 @@ nothing to do afterwards sets `type AfterCommit = NoopAfterCommit`.
 One runner at a time may project under a given name. The runner holds a
 session advisory lock, derived from the projector name, on one connection
 from the destination pool and runs every read-model transaction on that
-connection. If the connection is lost, the lock and the ability to write go
-together, and the run ends with `LeadershipLost`.
+connection. Losing that session loses both the lock and the ability to write.
+A failed `BEGIN` or rollback reports `LeadershipLost`; a lost commit
+acknowledgement reports `CommitIndeterminate`.
+
+After a clean rollback the runner or reset waits for lock release before
+returning, so you can correct a selection mismatch and try again immediately.
+If only the final unlock or connection close fails, the runner logs a warning
+and returns the original result, including any counts. Do not replay a
+completed batch because of that warning. A broken connection is discarded;
+PostgreSQL may take time to notice the disconnect and release its lock.
 
 A second runner for the same name gets
 `TransactionalProjectionError::LeadershipBusy` at once, so instances that
