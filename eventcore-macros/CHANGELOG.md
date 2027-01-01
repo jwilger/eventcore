@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v1.0.1
 
 ## [Unreleased]
 
+## [4.0.0](https://github.com/jwilger/eventcore/compare/eventcore-macros-v3.1.0...eventcore-macros-v4.0.0) - 2027-01-01
+
+### Bug Fixes
+
+- *(macros)* preserve generic commands and format refusals lazily
+
+### Documentation
+
+- rewrite the API documentation for every crate
+
 ### Changed
 
 - `Command` preserves generic parameters and `where` clauses. A `#[stream]` field can now be any `StreamIdentity`, including domain IDs. `StreamIdentity` no longer requires `experimental-modeling` ([#119](https://github.com/jwilger/eventcore/issues/119), [#146](https://github.com/jwilger/eventcore/issues/146)).
