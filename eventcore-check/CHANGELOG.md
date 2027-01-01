@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.0](https://github.com/jwilger/eventcore/compare/eventcore-check-v3.1.0...eventcore-check-v4.0.0) - 2027-01-01
+
+### Bug Fixes
+
+- *(ci)* gate documentation and check feature-specific Rustdoc
+- *(projection)* account for every selected row before advancing
+- *(stores)* [**breaking**] replay stored JSON incrementally without rounding integers
+- *(stores)* [**breaking**] preserve backend causes and identify the failed operation
+- *(build)* declare and verify Rust 1.95 and document optional APIs
+- *(cli)* replay the full demo history and handle checker options
+
+### Documentation
+
+- rewrite the API documentation for every crate
+- retire the old manual and point the READMEs at the guide
+
 ### Experimental TEML checker
 
 - Use `-h`/`--help` and `-V`/`--version` without a model. Flags can follow the path. Unknown flags now produce a usage error; use `--` before a path starting with `-`.
