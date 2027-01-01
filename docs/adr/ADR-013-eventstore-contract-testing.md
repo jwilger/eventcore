@@ -93,6 +93,12 @@ All EventStore implementations (in-tree or external) MUST:
 2. **Pass All Contract Tests**: Treat contract test failures as implementation bugs
 3. **Document Test Compliance**: Reference contract test suite in backend documentation
 
+**Clarification (#77):** The snapshot contract depends on the backend's
+capability. `backend_contract_tests!` checks persistence and monotonicity by
+default. A backend using the `EventStore` snapshot defaults must instead
+specify `snapshots = disabled`, which checks that a successful save leaves
+no snapshot. Neither mode skips a contract.
+
 **Documentation Enhancements:**
 
 1. **EventStore Trait Documentation**: Explicitly document version checking requirements

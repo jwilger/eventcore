@@ -3,7 +3,7 @@
 //! Uses the unified `backend_contract_tests!` macro to run ALL contract tests.
 //! When new tests are added to eventcore-testing, they automatically run here.
 
-use eventcore_memory::InMemoryEventStore;
+use eventcore_memory::{InMemoryCheckpointStore, InMemoryEventStore, InMemoryProjectorCoordinator};
 use eventcore_testing::contract::{
     backend_contract_tests, test_command_state_snapshot_round_trip_and_monotonic,
     test_coordination_leadership_released_on_guard_drop, test_empty_append_validates_versions,
@@ -16,11 +16,63 @@ use eventcore_types::{
     StreamWrites,
 };
 
+fn make_store() -> InMemoryEventStore {
+    InMemoryEventStore::new()
+}
+
+// The suites exercise a neighboring function, an imported type in a closure
+// and imported paths.
 backend_contract_tests! {
     suite = in_memory,
-    make_store = eventcore_memory::InMemoryEventStore::new,
-    make_checkpoint_store = eventcore_memory::InMemoryCheckpointStore::new,
-    make_coordinator = eventcore_memory::InMemoryProjectorCoordinator::new,
+    make_store = make_store,
+    make_checkpoint_store = InMemoryCheckpointStore::new,
+    make_coordinator = InMemoryProjectorCoordinator::new,
+}
+
+struct ReplayOnly(InMemoryEventStore);
+
+impl EventStore for ReplayOnly {
+    async fn read_stream<E: Event>(&self, id: StreamId) -> Result<EventStream<E>, EventStoreError> {
+        self.0.read_stream(id).await
+    }
+
+    async fn append_events(
+        &self,
+        writes: StreamWrites,
+    ) -> Result<EventStreamSlice, EventStoreError> {
+        self.0.append_events(writes).await
+    }
+}
+
+impl EventReader for ReplayOnly {
+    type Error = EventStoreError;
+
+    async fn read_events<E: Event>(
+        &self,
+        filter: EventFilter,
+        page: EventPage,
+    ) -> Result<Vec<(E, StreamPosition)>, Self::Error> {
+        self.0.read_events(filter, page).await
+    }
+}
+
+backend_contract_tests! {
+    suite = replay_only,
+    make_store = || ReplayOnly(InMemoryEventStore::new()),
+    make_checkpoint_store = InMemoryCheckpointStore::new,
+    make_coordinator = InMemoryProjectorCoordinator::new,
+    snapshots = disabled,
+}
+
+#[tokio::test]
+async fn disabled_snapshot_contract_rejects_stores_that_retain_snapshots() {
+    // Given a store that persists command-state snapshots,
+    // when it declares that it uses the no-storage defaults,
+    let failure = eventcore_testing::test_command_state_snapshot_disabled(make_store)
+        .await
+        .expect_err("a stored snapshot contradicts the declaration");
+    // Then the contract must have attempted a save, not just checked a missing ID.
+    assert!(failure.to_string().contains("returned a saved snapshot"));
 }
 
 #[tokio::test]
@@ -89,7 +141,7 @@ fn a_poisoned_lock_is_not_leadership_contention() {
         message: "another instance holds the lock".into(),
     };
     assert!(!InMemoryEventStore::is_contention(&error));
-    assert!(!eventcore_memory::InMemoryProjectorCoordinator::is_contention(&error));
+    assert!(!InMemoryProjectorCoordinator::is_contention(&error));
 }
 
 struct ReversedConflict(InMemoryEventStore);

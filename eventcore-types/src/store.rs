@@ -287,10 +287,10 @@ impl Default for StreamWrites {
 /// The `backend_contract_tests!` macro in `eventcore-testing` generates a
 /// test suite that every shipped backend passes. It races single-stream and
 /// overlapping multi-stream appends against one shared store. Test separate
-/// connections or processes as well if your backend supports them. The suite
-/// fails a store that keeps the default snapshot methods although this trait
-/// permits them
-/// ([#77](https://github.com/jwilger/eventcore/issues/77)).
+/// connections or processes as well if your backend supports them. If you keep
+/// the default snapshot methods, pass `snapshots = disabled` after the three
+/// factories. This checks that a successful save still leaves the snapshot
+/// absent. Otherwise the suite requires persistent, monotonic snapshots.
 ///
 /// # Examples
 ///

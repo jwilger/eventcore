@@ -224,10 +224,12 @@ still works there and replays in full every time. The store wrappers in
 not forward the snapshot methods and fall back to those defaults, a known
 defect ([#92]): a test that runs a snapshotted command through either one
 exercises full replay and never touches a snapshot. Test snapshot behavior
-against the store itself, as the test above does. The backend contract suite,
-for its part, fails a custom store that relies on the defaults, also a known
-defect ([#77]), which
-[Write an event store backend](../how-to/custom-backend.md) covers.
+against the store itself, as the test above does.
+
+For a custom store that keeps the defaults, pass `snapshots = disabled` to
+[`backend_contract_tests!`](../how-to/custom-backend.md#prove-it-with-the-contract-suite).
+The suite checks that a save succeeds but a subsequent load still returns
+`None`. Otherwise it checks that the newest snapshot survives a stale save.
 
 Snapshot storage is on the execution path. A storage failure stops the
 command before `handle` runs, even if all events are readable. Look for
@@ -300,5 +302,4 @@ choose stream IDs.
 shows how to start a new stream for each period.
 
 [#63]: https://github.com/jwilger/eventcore/issues/63
-[#77]: https://github.com/jwilger/eventcore/issues/77
 [#92]: https://github.com/jwilger/eventcore/issues/92

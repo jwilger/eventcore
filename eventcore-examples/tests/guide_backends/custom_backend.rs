@@ -251,16 +251,19 @@ impl ProjectorCoordinator for LedgerStore {
 mod contract {
     use eventcore_testing::contract::backend_contract_tests;
 
+    use super::LedgerStore;
+
     backend_contract_tests! {
         suite = ledger_store,
-        make_store = crate::custom_backend::LedgerStore::default,
-        make_checkpoint_store = crate::custom_backend::LedgerStore::default,
-        make_coordinator = crate::custom_backend::LedgerStore::default,
+        make_store = LedgerStore::default,
+        make_checkpoint_store = LedgerStore::default,
+        make_coordinator = LedgerStore::default,
+        snapshots = persistent,
     }
 
     #[tokio::test]
     async fn positioned_decode_failure() {
-        eventcore_testing::contract::test_positioned_decode_failure(super::LedgerStore::default)
+        eventcore_testing::contract::test_positioned_decode_failure(LedgerStore::default)
             .await
             .expect("positioned decode failure");
     }

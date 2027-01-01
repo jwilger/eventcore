@@ -14,21 +14,21 @@
 //! the generated module and three factories:
 //!
 //! ```
+//! use eventcore_memory::InMemoryEventStore;
 //! use eventcore_testing::backend_contract_tests;
 //!
 //! backend_contract_tests! {
 //!     suite = in_memory,
-//!     make_store = eventcore_memory::InMemoryEventStore::new,
-//!     make_checkpoint_store = eventcore_memory::InMemoryEventStore::new,
-//!     make_coordinator = eventcore_memory::InMemoryEventStore::new,
+//!     make_store = InMemoryEventStore::new,
+//!     make_checkpoint_store = InMemoryEventStore::new,
+//!     make_coordinator = InMemoryEventStore::new,
 //! }
 //! # fn main() {}
 //! ```
 //!
-//! Write each factory as a full path, or one that starts with `crate::`. The
-//! macro compiles the expression inside the module it generates, where a `use`
-//! from the test file is not in scope
-//! ([#135](https://github.com/jwilger/eventcore/issues/135)).
+//! Factory expressions can name functions and imports in the enclosing module.
+//! If your store uses the default snapshot methods, add `snapshots = disabled`
+//! after `make_coordinator`. The default is `snapshots = persistent`.
 //!
 //! Every function takes a factory instead of a store and calls it to get a
 //! store of its own. The `EventReader` tests read with an unfiltered or
@@ -59,7 +59,7 @@
 //!
 //! | Trait | Behavior checked |
 //! | --- | --- |
-//! | `EventStore` | A stream reads back what was appended, and only that stream's events. An unknown stream reads as empty. An append with a stale expected version on any registered stream, including one that receives no event, fails with `VersionConflict` and writes nothing to any stream. Stored JSON that does not decode into the requested type is an error and not an empty stream. `read_stream_after` leaves out the events up to the given version. A snapshot round-trips, a missing one loads as `None`, and an older snapshot does not replace a newer one. |
+//! | `EventStore` | A stream reads back what was appended, and only that stream's events. An unknown stream reads as empty. An append with a stale expected version on any registered stream, including one that receives no event, fails with `VersionConflict` and writes nothing to any stream. Stored JSON that does not decode into the requested type is an error and not an empty stream. `read_stream_after` leaves out the events up to the given version. A missing snapshot loads as `None`. Persistent snapshots round-trip without regression; disabled snapshots still load as `None` after saving. |
 //! | `EventReader` | `read_events` fails rather than omitting a selected row it cannot decode. Events of all streams come back in the order they were appended. `after_position` is exclusive. Current and previous names share a page limit unless an explicit name overrides them. Prefixes match literally and case-sensitively at the start of the stream ID. Glob patterns support `*`, `?` and character classes and are applied before the limit. |
 //! | `CheckpointStore` | A saved position loads back, a later save replaces it, an unknown name loads as `None`, and names are independent. |
 //! | `ProjectorCoordinator` | Leadership of a name is granted once, refused without waiting while held, independent between names, and available again after the guard is dropped. |
@@ -86,12 +86,6 @@
 //! check that a position assigned later compares greater when appends overlap.
 //! Durability, crash recovery and leadership across processes need tests of
 //! the backend's own.
-//!
-//! A store that keeps the default snapshot methods of `EventStore`, which the
-//! trait permits, fails
-//! [`test_command_state_snapshot_round_trip_and_monotonic`]
-//! ([#77](https://github.com/jwilger/eventcore/issues/77)). The macro cannot
-//! leave a test out, so such a backend calls the other functions one by one.
 //!
 //! [Write an event store backend](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/custom-backend.md)
 //! explains each obligation and shows a racing test.
@@ -270,6 +264,34 @@ where
     Ok(())
 }
 
+/// Checks that saving succeeds but loading the same ID still returns `None`.
+/// Use this for stores that rely on full replay rather than snapshot storage.
+pub async fn test_command_state_snapshot_disabled<F, S>(make_store: F) -> ContractTestResult
+where
+    F: Fn() -> S + Send + Sync + Clone + 'static,
+    S: EventStore + Send + Sync + 'static,
+{
+    const SCENARIO: &str = "command_state_snapshot_disabled";
+    let store = make_store();
+    let id = contract_snapshot_id(SCENARIO)?;
+    let (snapshot, _) = seed_snapshot_history(&store, SCENARIO).await?;
+    store
+        .save_command_state_snapshot(id.clone(), snapshot)
+        .await
+        .map_err(|error| ContractTestFailure::store_error(SCENARIO, "save_snapshot", error))?;
+    let loaded = store
+        .load_command_state_snapshot(id)
+        .await
+        .map_err(|error| ContractTestFailure::store_error(SCENARIO, "load_snapshot", error))?;
+    if loaded.is_some() {
+        return Err(ContractTestFailure::assertion(
+            SCENARIO,
+            "store declared snapshots disabled but returned a saved snapshot",
+        ));
+    }
+    Ok(())
+}
+
 /// Checks that a saved command-state snapshot loads back intact and is not
 /// replaced by an older one.
 ///
@@ -278,9 +300,7 @@ where
 /// On load the store must return the first snapshot's state, stream versions
 /// and replay checkpoints.
 ///
-/// A store that keeps the trait's default snapshot methods saves nothing and
-/// fails here, although the trait permits the defaults
-/// ([#77](https://github.com/jwilger/eventcore/issues/77)).
+/// For stores using the trait defaults, run [`test_command_state_snapshot_disabled`] instead.
 pub async fn test_command_state_snapshot_round_trip_and_monotonic<F, S>(
     make_store: F,
 ) -> ContractTestResult
@@ -292,22 +312,7 @@ where
 
     let store = make_store();
     let snapshot_id = contract_snapshot_id(SCENARIO)?;
-    let primary_stream = contract_stream_id(SCENARIO, "primary")?;
-    let secondary_stream = contract_stream_id(SCENARIO, "secondary")?;
-    // A backend may bind a snapshot to the actual history it covers.
-    let mut writes = StreamWrites::new();
-    for (stream, count) in [(&primary_stream, 4), (&secondary_stream, 9)] {
-        writes = register_contract_stream(SCENARIO, writes, stream, StreamVersion::new(0))?;
-        for _ in 0..count {
-            writes = append_contract_event(SCENARIO, writes, stream)?;
-        }
-    }
-    let _ = store
-        .append_events(writes)
-        .await
-        .map_err(|error| ContractTestFailure::store_error(SCENARIO, "append_events", error))?;
-    let newer = contract_snapshot(&primary_stream, &secondary_stream, 4, 9, 200);
-    let stale = contract_snapshot(&primary_stream, &secondary_stream, 3, 8, 100);
+    let (newer, stale) = seed_snapshot_history(&store, SCENARIO).await?;
 
     store
         .save_command_state_snapshot(snapshot_id.clone(), newer.clone())
@@ -336,6 +341,30 @@ where
         ));
     }
     Ok(())
+}
+
+// Backends can bind snapshots to the actual history they cover.
+async fn seed_snapshot_history(
+    store: &impl EventStore,
+    scenario: &'static str,
+) -> Result<(CommandStateSnapshot, CommandStateSnapshot), ContractTestFailure> {
+    let primary = contract_stream_id(scenario, "primary")?;
+    let secondary = contract_stream_id(scenario, "secondary")?;
+    let mut writes = StreamWrites::new();
+    for (stream, count) in [(&primary, 4), (&secondary, 9)] {
+        writes = register_contract_stream(scenario, writes, stream, StreamVersion::new(0))?;
+        for _ in 0..count {
+            writes = append_contract_event(scenario, writes, stream)?;
+        }
+    }
+    let _ = store
+        .append_events(writes)
+        .await
+        .map_err(|error| ContractTestFailure::store_error(scenario, "append_events", error))?;
+    Ok((
+        contract_snapshot(&primary, &secondary, 4, 9, 200),
+        contract_snapshot(&primary, &secondary, 3, 8, 100),
+    ))
 }
 
 /// Checks that `read_stream_after` returns only the events above the given
@@ -1151,21 +1180,25 @@ where
 /// Generates the whole backend contract suite as Tokio tests for one backend.
 ///
 /// ```
+/// use eventcore_memory::InMemoryEventStore;
 /// use eventcore_testing::backend_contract_tests;
+///
+/// fn make_store() -> InMemoryEventStore { InMemoryEventStore::new() }
 ///
 /// backend_contract_tests! {
 ///     suite = in_memory,
-///     make_store = eventcore_memory::InMemoryEventStore::new,
-///     make_checkpoint_store = eventcore_memory::InMemoryEventStore::new,
-///     make_coordinator = eventcore_memory::InMemoryEventStore::new,
+///     make_store = make_store,
+///     make_checkpoint_store = || InMemoryEventStore::new(),
+///     make_coordinator = InMemoryEventStore::new,
+///     snapshots = persistent,
 /// }
 /// # fn main() {}
 /// ```
 ///
 /// # Arguments
 ///
-/// The macro has one form. All four arguments are required, in this order,
-/// and a trailing comma is optional.
+/// Give these arguments in order. The first four are required. A trailing
+/// comma is optional.
 ///
 /// | Argument | Accepts | Requirement |
 /// | --- | --- | --- |
@@ -1173,6 +1206,7 @@ where
 /// | `make_store` | An expression callable with no arguments | Its result must implement `EventStore` and `EventReader`. |
 /// | `make_checkpoint_store` | An expression callable with no arguments | Its result must implement `CheckpointStore`. |
 /// | `make_coordinator` | An expression callable with no arguments | Its result must implement `ProjectorCoordinator`. |
+/// | `snapshots` | `persistent` (default) or `disabled` | Choose `disabled` if saving succeeds but the store always loads `None`. |
 ///
 /// Each factory expression is a closure or a function path. It must be
 /// `Fn() -> T + Send + Sync + Clone + 'static` and its result
@@ -1181,12 +1215,9 @@ where
 /// factory for a durable backend must return a store on fresh storage every
 /// time; the [module documentation](crate::contract) says why.
 ///
-/// The expression is compiled inside the generated `mod <suite>`, not where
-/// the macro is invoked, so names imported with `use` in the test file do not
-/// resolve in it ([#135](https://github.com/jwilger/eventcore/issues/135)). Write a function
-/// path in full (`my_backend::MyStore::new`) or from the crate root
-/// (`crate::common::make_store`). A closure follows the same rule for every
-/// name in its body.
+/// The generated module imports its parent's items. A factory can name a
+/// neighboring function or an imported type. Explicit `self::` and `super::`
+/// paths still start inside the generated module.
 ///
 /// # What is generated
 ///
@@ -1201,10 +1232,9 @@ where
 /// fails. Later releases may add tests, and a backend that uses the macro then
 /// runs them without a change to its test file.
 ///
-/// There is no way to leave a test out. A backend that cannot pass one, such
-/// as a store without snapshot support
-/// ([#77](https://github.com/jwilger/eventcore/issues/77)), calls the
-/// functions it can pass from tests of its own.
+/// `snapshots = disabled` replaces the round-trip and monotonicity check with
+/// [`test_command_state_snapshot_disabled`](crate::contract::test_command_state_snapshot_disabled).
+/// Both modes check missing snapshots, suffix reads and all other contracts.
 ///
 /// The concurrent append tests share a single `make_store()` result between
 /// tasks. The [module documentation](crate::contract) lists what a green run
@@ -1215,10 +1245,6 @@ where
 /// - An unresolved `tokio` in the expansion: the generated tests name
 ///   `tokio` directly. Add it to the calling crate's development
 ///   dependencies with the `macros` and `rt-multi-thread` features.
-/// - `cannot find type ... in this scope` or `cannot find function ... in
-///   this scope` on a factory expression: the expression names something
-///   through a `use` of the test file, which the generated module does not
-///   see. Write the path in full or from `crate::`.
 /// - `no rules expected ...`: an argument is missing, misspelled or out of
 ///   order.
 /// - An unsatisfied trait bound naming `EventStore`, `EventReader`,
@@ -1226,15 +1252,17 @@ where
 ///   not implement the trait that argument requires.
 #[macro_export]
 macro_rules! backend_contract_tests {
-    (suite = $suite:ident, make_store = $make_store:expr, make_checkpoint_store = $make_checkpoint_store:expr, make_coordinator = $make_coordinator:expr $(,)?) => {
+    (suite = $suite:ident, make_store = $make_store:expr, make_checkpoint_store = $make_checkpoint_store:expr, make_coordinator = $make_coordinator:expr $(, snapshots = $snapshots:ident)? $(,)?) => {
         #[allow(non_snake_case)]
         mod $suite {
+            // Callers using only absolute paths need no names from the parent.
+            #[allow(unused_imports)]
+            use super::*;
             use $crate::contract::{
                 test_basic_read_write, test_batch_limiting,
                 test_checkpoint_independent_subscriptions,
                 test_checkpoint_load_missing_returns_none, test_checkpoint_save_and_load,
                 test_checkpoint_update_overwrites, test_command_state_snapshot_load_missing,
-                test_command_state_snapshot_round_trip_and_monotonic,
                 test_concurrent_multi_stream_appends, test_concurrent_single_stream_appends,
                 test_conflict_preserves_atomicity, test_coordination_acquire_leadership,
                 test_coordination_independent_subscriptions,
@@ -1421,12 +1449,7 @@ macro_rules! backend_contract_tests {
                     .expect("command state snapshot contract failed");
             }
 
-            #[tokio::test(flavor = "multi_thread")]
-            async fn command_state_snapshot_round_trip_and_monotonic_contract() {
-                test_command_state_snapshot_round_trip_and_monotonic($make_store)
-                    .await
-                    .expect("command state snapshot contract failed");
-            }
+            $crate::backend_contract_tests!(@snapshot $make_store $(, $snapshots)?);
 
             #[tokio::test(flavor = "multi_thread")]
             async fn read_stream_after_excludes_reconstructed_events_contract() {
@@ -1492,6 +1515,22 @@ macro_rules! backend_contract_tests {
                     .await
                     .expect("coordinator contract failed");
             }
+        }
+    };
+    (@snapshot $make_store:expr $(, persistent)?) => {
+        #[tokio::test(flavor = "multi_thread")]
+        async fn command_state_snapshot_round_trip_and_monotonic_contract() {
+            $crate::contract::test_command_state_snapshot_round_trip_and_monotonic($make_store)
+                .await
+                .expect("command state snapshot contract failed");
+        }
+    };
+    (@snapshot $make_store:expr, disabled) => {
+        #[tokio::test(flavor = "multi_thread")]
+        async fn command_state_snapshot_disabled_contract() {
+            $crate::contract::test_command_state_snapshot_disabled($make_store)
+                .await
+                .expect("disabled snapshot contract failed");
         }
     };
 }

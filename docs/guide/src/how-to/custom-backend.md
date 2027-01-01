@@ -337,10 +337,9 @@ database, one per projector name.
 
 `eventcore-testing` packages the behavior every backend must have as one
 macro. Give it a name for the generated test module and three factories,
-each an expression that can be called with no arguments. The macro compiles
-each factory inside the module it generates, so write its path in full or
-from `crate::`; a name brought in by `use` in the test file does not resolve
-there.
+each an expression that can be called with no arguments. Factories can
+use imported types or functions defined next to the macro. Absolute paths
+work too. Explicit `super::` paths start inside the generated module.
 
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_backends/custom_backend.rs:contract_suite}}
@@ -378,12 +377,11 @@ The writer omits a required field when serializing, so reading the event as
 the writer's own type must fail. A compatible type with a different name
 must be able to read the same JSON.
 
-A store that keeps the default snapshot methods fails the suite, although
-the trait permits the defaults, a known defect ([#77]). The macro has no
-switch to leave a test out, so if you do not implement snapshots, write a
-test module that calls the suite's public functions one by one and omits
-`test_command_state_snapshot_round_trip_and_monotonic`. You then have to add
-new suite tests by hand when you upgrade.
+For a store that uses the default snapshot methods, change the last argument
+to `snapshots = disabled`. Instead of testing persistence and monotonicity,
+the suite checks that saving succeeds and loading the same ID still returns
+`None`. Both modes check missing snapshots and suffix reads. If you omit the
+argument, the macro still checks persistence, as it did in 3.1.0.
 
 ### What passing does not prove
 
@@ -432,5 +430,4 @@ Last, run your application's commands and a projection on the store through
 [event-filter]: https://docs.rs/eventcore-types/latest/eventcore_types/struct.EventFilter.html
 [contract-suite]: https://docs.rs/eventcore-testing/latest/eventcore_testing/contract/index.html
 [#67]: https://github.com/jwilger/eventcore/issues/67
-[#77]: https://github.com/jwilger/eventcore/issues/77
 [#108]: https://github.com/jwilger/eventcore/issues/108
