@@ -673,9 +673,8 @@ pub struct RetryContext {
 /// A version conflict means another command appended to one of the streams
 /// this command read, after the read and before the append. Nothing was
 /// written, so [`execute`] can run the whole command again against the new
-/// history. The policy governs only that case. A refusal from `handle` and
-/// every other store failure end execution on the attempt where they occur,
-/// whatever the policy says.
+/// history. This includes conflicts while validating a no-op or multi-stream
+/// refusal. The policy does not retry a refusal itself or other store errors.
 ///
 /// Build a policy with [`RetryPolicy::new`] and adjust it with the chained
 /// setters. A policy is cheap to clone, so build one and clone it for each
@@ -792,11 +791,18 @@ fn apply_jitter(base_delay: u64, jitter_factor: f64) -> u64 {
     (base_delay as f64 * jitter_factor) as u64
 }
 
-pub(crate) fn build_stream_writes_from_events<C: CommandLogic>(
-    events: Vec<C::Event>,
+/// A multi-stream decision can combine reads that never coexisted. Keep the
+/// original refusal only if the store confirms the entire read set together.
+fn prepare_decision<E: Event>(
+    decision: Result<NewEvents<E>, CommandError>,
     expected_versions: HashMap<StreamId, StreamVersion>,
-) -> Result<StreamWrites, CommandError> {
-    expected_versions
+) -> Result<(StreamWrites, Option<CommandError>), CommandError> {
+    let (events, refusal) = match decision {
+        Ok(events) => (Vec::from(events), None),
+        Err(error) if expected_versions.len() > 1 => (Vec::new(), Some(error)),
+        Err(error) => return Err(error),
+    };
+    let writes = expected_versions
         .into_iter()
         .try_fold(
             StreamWrites::new(),
@@ -809,7 +815,8 @@ pub(crate) fn build_stream_writes_from_events<C: CommandLogic>(
                 .into_iter()
                 .try_fold(writes, |writes, event| writes.append(event))
         })
-        .map_err(CommandError::EventStoreError)
+        .map_err(CommandError::EventStoreError)?;
+    Ok((writes, refusal))
 }
 
 pub(crate) fn compute_retry_delay_ms(
@@ -858,10 +865,11 @@ pub(crate) fn compute_retry_delay_ms(
 ///    until the queue is empty. Nothing bounds this loop, so a resolver that
 ///    keeps naming new streams keeps `execute` reading
 ///    ([#69](https://github.com/jwilger/eventcore/issues/69)).
-/// 4. **Decide.** [`CommandLogic::handle`] receives the final state. If it
-///    returns an error, `execute` returns that error at once: nothing is
-///    written, nothing is retried, and the store is not consulted again.
-/// 5. **Append.** Every stream read in this attempt is registered with its
+/// 4. **Decide.** [`CommandLogic::handle`] receives the final state. An
+///    error after reading just one stream is returned immediately. After
+///    reading multiple distinct streams, `execute` holds the error until
+///    the store validates all their versions with an empty append.
+/// 5. **Validate and append.** Every stream read in this attempt is registered with its
 ///    expected version, whether or not an event is written to it. Each
 ///    returned event is routed to the stream named by [`Event::stream_id`],
 ///    and the whole write goes to the store in one call. The store stores
@@ -895,17 +903,12 @@ pub(crate) fn compute_retry_delay_ms(
 /// every stream the attempt read at the moment of the append. The returned
 /// [`ExecutionResponse`] reports only the number of attempts.
 ///
-/// Two results are weaker than they look:
-///
-/// - A refusal is returned without a version check
-///   ([#72](https://github.com/jwilger/eventcore/issues/72)). Streams are
-///   read one after another, so a rule that compares two streams can refuse
-///   on a combination of their contents that never existed together.
-/// - A command that returns no events succeeds and leaves the store
-///   unchanged, but only the in-memory store checks the expected versions of
-///   such a write
-///   ([#58](https://github.com/jwilger/eventcore/issues/58)). On the other
-///   stores `Ok` means the decision was made against the history as read.
+/// A successful no-op and a multi-stream refusal record no events, but
+/// their reads must agree at the same instant. If validation succeeds,
+/// `execute` returns the original decision, including any typed error. A
+/// conflict discards it and follows the same retry policy as a write. A
+/// different validation failure returns the store error instead. Streams
+/// can change again immediately after the check.
 ///
 /// `execute` has no timeout and no cancellation signal. Dropping its future
 /// during the append leaves the outcome unknown to the caller: the events may
@@ -934,7 +937,7 @@ pub(crate) fn compute_retry_delay_ms(
 ///
 /// | Error | Cause | Retried |
 /// | --- | --- | --- |
-/// | Whatever `handle` returns, normally [`CommandError::BusinessRuleViolation`] | The command refused. Nothing was written | No |
+/// | An error from `handle`, normally [`CommandError::BusinessRuleViolation`] | The command refused. No events were written | Only on a conflict validating a multi-stream decision |
 /// | [`CommandError::ConcurrencyError`]`(n)` | Every permitted attempt ended in a version conflict. `n` is the policy's `max_retries`. Nothing was written | It is the result of retrying |
 /// | [`CommandError::EventStoreError`] holding `StoreFailure` | The store could not complete a read, the append, or a snapshot load or save. After a failed append the outcome is unknown if the failure hit the commit itself | No |
 /// | [`CommandError::EventStoreError`] holding `DeserializationFailed` | A stored event in a stream the command read could not be decoded as the command's event type | No |
@@ -1127,11 +1130,13 @@ where
                 .map_err(CommandError::EventStoreError)?;
         }
 
-        let events = command.handle(state)?;
-        let writes = build_stream_writes_from_events::<C>(Vec::from(events), expected_versions)?;
+        let (writes, refusal) = prepare_decision(command.handle(state), expected_versions)?;
 
         match store.append_events(writes).await {
             Ok(_) => {
+                if let Some(error) = refusal {
+                    return Err(error);
+                }
                 return Ok(ExecutionResponse::new(
                     NonZeroU32::new(attempt + 1).expect("attempts are 1-based"),
                 ));

@@ -102,11 +102,12 @@ application as a different role that holds these privileges and no others.
 {{#include ../../../../eventcore-examples/tests/guide_backends/grants.sql:event_store}}
 ```
 
-Appends need `UPDATE` on `eventcore_events` although they update nothing, a
+Event inserts need `UPDATE` on `eventcore_events` although they update nothing, a
 known defect ([#106]). The version trigger locks the newest row of the stream
 with `SELECT ... FOR UPDATE`, which PostgreSQL allows only to a role that may
-update the table, so with `SELECT` and `INSERT` alone every append fails with
-`StoreFailure`. The update trigger still refuses every actual `UPDATE`, and
+update the table, so with `SELECT` and `INSERT` alone every event insert fails
+with `StoreFailure`. An empty append checks versions without firing the trigger.
+The update trigger still refuses every actual `UPDATE`, and
 withholding `DELETE` and `TRUNCATE` closes the gap the triggers leave. The
 other two tables hold checkpoints and snapshots, which the store inserts and
 overwrites.
@@ -270,7 +271,7 @@ the server's log second.
 | `try_migrate` fails, naming a migration version that is missing from the resolved migrations | The `_sqlx_migrations` ledger holds a row this EventCore version does not know: a shared ledger ([#86]), or a database migrated by a newer EventCore. | Separate the ledgers, or upgrade the application. |
 | `try_migrate` fails with "permission denied for schema" | The role may not create tables. | Migrate as the owning role. |
 | `CommandError::EventStoreError` wrapping `StoreFailure` | Any other database error: pool timeout, lost connection, missing table, insufficient privilege, disk full. | `execute` does not retry these. Read the logged error. |
-| The same on every append, with "permission denied for table" in the log | The role lacks a grant, most often `UPDATE` on `eventcore_events` ([#106]). | Grant it, as [described above](#give-the-application-a-restricted-role). |
+| The same on every event insert, with "permission denied for table" in the log | The role lacks a grant, most often `UPDATE` on `eventcore_events` ([#106]). | Grant it, as [described above](#give-the-application-a-restricted-role). |
 | The same on every command, right after deployment | The migrations have not run. The log says `relation "eventcore_events" does not exist`. | Run `try_migrate`. |
 | `CommandError::ConcurrencyError` on every execution of a command | A trigger or unique index of your own on `eventcore_events` refused the row. The store reports every SQLSTATE `23505` and `P0001` as `VersionConflict`, which `execute` retries until the policy is exhausted, a known defect ([#105]). | Read the `error` field of the logged `[postgres.version_conflict]` warning, which holds the database's message. |
 | `ProjectionError::LeadershipError` | Another runner leads this projector, or the pool had no connection to give. | Retry later; check pool size. |

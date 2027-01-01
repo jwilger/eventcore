@@ -5,7 +5,7 @@
 //! against the same events, or when your read models already live in
 //! PostgreSQL. Commands on different streams commit concurrently (until the
 //! [transactional projection source](projections::PostgresProjectionSource::migrate)
-//! is installed, after which every append queues briefly on one row), commands
+//! is installed, after which event inserts queue briefly on one row), commands
 //! on the same stream queue inside the server, and one projector leader is
 //! enforced across every process connected to the database. It is also the only
 //! backend with [transactional projections](projections), which commit a
@@ -144,7 +144,7 @@
 //! `UPDATE` on `eventcore_events` is required although appends update nothing:
 //! the version trigger locks the newest row of the stream with `SELECT ... FOR
 //! UPDATE`, which PostgreSQL allows only to a role that may update the table
-//! ([#106](https://github.com/jwilger/eventcore/issues/106)). Without it every append fails with
+//! ([#106](https://github.com/jwilger/eventcore/issues/106)). Without it every insert fails with
 //! [`EventStoreError::StoreFailure`]. The update trigger still refuses every
 //! actual `UPDATE`.
 //!
@@ -657,12 +657,11 @@ impl EventStore for PostgresEventStore {
     /// gets a UUIDv7 as its identifier. Appends that share no stream do not
     /// wait for each other, unless
     /// [`PostgresProjectionSource::migrate`](crate::projections::PostgresProjectionSource::migrate)
-    /// has been applied: from then on every append also locks one shared row
+    /// has been applied: from then on each event insert locks one shared row
     /// from its insert until its commit.
     ///
-    /// When `writes` contains no events the method returns `Ok` at once without
-    /// opening a transaction, so the expected versions are not checked
-    /// ([#58](https://github.com/jwilger/eventcore/issues/58)).
+    /// With no events, the transaction still locks and checks every
+    /// registered stream. There is no insert or delivery position.
     ///
     /// # Errors
     ///
@@ -673,7 +672,7 @@ impl EventStore for PostgresEventStore {
     /// same way ([#105](https://github.com/jwilger/eventcore/issues/105)).
     ///
     /// [`EventStoreError::StoreFailure`] reports every other database error.
-    /// A role without `UPDATE` on `eventcore_events` fails here on every append
+    /// A role without `UPDATE` on `eventcore_events` fails here on every insert
     /// ([#106](https://github.com/jwilger/eventcore/issues/106)).
     #[instrument(name = "postgres.append_events", skip(self, writes))]
     async fn append_events(
@@ -682,10 +681,6 @@ impl EventStore for PostgresEventStore {
     ) -> Result<EventStreamSlice, EventStoreError> {
         let expected_versions = writes.expected_versions().clone();
         let entries = writes.into_entries();
-
-        if entries.is_empty() {
-            return Ok(EventStreamSlice);
-        }
 
         info!(
             stream_count = expected_versions.len(),

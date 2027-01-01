@@ -20,10 +20,19 @@ An issue number in a row marks a tracked defect that affects it.
 
 | Variant | Occurs when | Retried | What to do |
 | --- | --- | --- | --- |
-| `BusinessRuleViolation(Box<dyn Error + Send + Sync>)` | `handle` refuses the command, through `require!`, through `?` on a `String` or `&str`, or by boxing your own error type | No | Report the refusal to the user. Downcast the boxed error to recover your own type |
+| `BusinessRuleViolation(Box<dyn Error + Send + Sync>)` | `handle` refuses the command, through `require!`, through `?` on a `String` or `&str`, or by boxing your own error type | Only on a version conflict during the check below | Report the refusal to the user. Downcast the boxed error to recover your own type |
 | `ConcurrencyError(u32)` | Every attempt allowed by the `RetryPolicy` ended in a version conflict. The number is the policy's `max_retries` | Already retried | Try again later, raise `max_retries`, or reduce contention on the stream |
 | `EventStoreError(EventStoreError)` | The store failed to read or append for a reason other than a version conflict, or failed to load or save a command-state snapshot. A snapshot that cannot be read fails the command on every attempt ([#71]) | No | Match on the inner variant, listed in the next table |
 | `ValidationError(String)` | A command declares a snapshot ID without implementing `serialize_command_state_snapshot` or `deserialize_command_state_snapshot`, or your own code returns it | No | Fix the command |
+
+If `handle` returns an error after the command read more than one distinct
+stream, `execute` checks all the versions with an empty append. This applies
+with or without a command-state snapshot. If the check succeeds, `execute`
+returns the original error, preserving its type. The streams can change
+again immediately after the check. On a version conflict, `execute` discards
+the decision and retries under the usual policy, or returns `ConcurrencyError`
+if the policy is exhausted. Any other store error reaches the caller instead
+of the `handle` error. For a single-stream refusal, `execute` skips the check.
 
 `BusinessRuleMessage` is the boxed error that `require!` and the `String`
 conversions put inside `BusinessRuleViolation`: a public struct in
@@ -41,7 +50,7 @@ re-exported by `eventcore` ([#64]). It reaches an application inside
 
 | Variant | Occurs when | Retried | What to do |
 | --- | --- | --- | --- |
-| `VersionConflict { stream_id, expected, actual }` | An append finds a stream at a different version than the command read. PostgreSQL also reports unrelated database errors this way, on the stream `unknown-conflict-stream` with both versions 0: any unique violation and any `RAISE EXCEPTION` from a trigger ([#105]). An append with no events checks versions only in memory ([#58]) | Yes, by `execute` | Do nothing under `execute`, which rereads and reruns the command. Reread and retry yourself when you call a store directly |
+| `VersionConflict { stream_id, expected, actual }` | An append finds a stream at a different version than the command read, even if there are no events to write. PostgreSQL also reports unrelated database errors this way, on the stream `unknown-conflict-stream` with both versions 0: any unique violation and any `RAISE EXCEPTION` from a trigger ([#105]) | Yes, by `execute` | Do nothing under `execute`, which rereads and reruns the command. Reread and retry yourself when you call a store directly |
 | `ConflictingExpectedVersions { stream_id, first_version, second_version }` | One write batch registers the same stream with two different expected versions | No | Fix the code that builds `StreamWrites`. Applications that use `execute` never build it |
 | `UndeclaredStream { stream_id }` | A write batch holds an event for a stream that was not registered with an expected version. Through `execute`, `handle` emitted an event to a stream the command did not declare | No | Declare the stream with `#[stream]` or discover it through a `StreamResolver` |
 | `SerializationFailed { stream_id, detail }` | An event could not be serialized for storage | No | Fix the event type's `Serialize` implementation |
@@ -280,7 +289,6 @@ for invalid input and a list of `Finding` values for scenario mismatches, both
 covered in
 [Checking scenarios with eventcore-check](../experimental/eventcore-check.md).
 
-[#58]: https://github.com/jwilger/eventcore/issues/58
 [#62]: https://github.com/jwilger/eventcore/issues/62
 [#64]: https://github.com/jwilger/eventcore/issues/64
 [#68]: https://github.com/jwilger/eventcore/issues/68

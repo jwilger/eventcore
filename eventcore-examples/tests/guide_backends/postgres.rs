@@ -27,7 +27,7 @@ use eventcore_types::{
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
-use crate::differences::append_nothing_after_a_stale_read;
+use crate::differences::{append_nothing_after_a_stale_read, is_version_conflict};
 use crate::domain::{
     AcquireCopy, Availability, Catalog, CatalogProjector, JoinLibrary, LendCopy, availability,
     copy_stream, due_day, lending_day, member_stream,
@@ -350,7 +350,7 @@ async fn the_migrator_rejects_a_ledger_it_shares_with_other_migrations() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn postgres_accepts_a_stale_read_that_records_nothing() {
+async fn postgres_rejects_a_stale_read_that_records_nothing() {
     let Some(database) = TestDatabase::create().await else {
         return;
     };
@@ -361,7 +361,7 @@ async fn postgres_accepts_a_stale_read_that_records_nothing() {
     }
     .await;
     database.drop_database().await;
-    outcome.expect("an append without events skips the version check");
+    assert!(is_version_conflict(&outcome));
 }
 
 /// The grants the two PostgreSQL chapters show, for a role named

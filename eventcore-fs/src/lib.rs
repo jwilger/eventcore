@@ -516,9 +516,8 @@ impl EventStore for FileEventStore {
     /// newest transactions the store knew as parents, and the expected version
     /// of every registered stream.
     ///
-    /// When `writes` contains no events the method returns `Ok` without
-    /// checking the expected versions and without writing a file
-    /// ([#58](https://github.com/jwilger/eventcore/issues/58)).
+    /// With no events, the same version check runs under the append lock,
+    /// but no transaction file or ingestion entry is created.
     ///
     /// # Errors
     ///
@@ -543,10 +542,6 @@ impl EventStore for FileEventStore {
 
         let expected = writes.expected_versions().clone();
         let entries = writes.into_entries();
-        if entries.is_empty() {
-            return Ok(EventStreamSlice);
-        }
-
         let transaction_id = Uuid::now_v7();
         let (header, envelopes, new_events) = {
             let index = self
@@ -566,6 +561,10 @@ impl EventStore for FileEventStore {
                         actual: current,
                     });
                 }
+            }
+
+            if entries.is_empty() {
+                return Ok(EventStreamSlice);
             }
 
             let parent_transaction_ids = index.tips.clone();

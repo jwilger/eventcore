@@ -32,8 +32,9 @@ event has no message, both known defects
 apart in traces, open your own span around the call with the fields you want;
 the `execute` span and the backend's output nest inside it.
 
-A command that is refused or fails on a store error emits nothing from the
-`eventcore` crate; the error is returned and logging it is up to you.
+The `eventcore` crate emits no event for a refusal or store failure itself;
+logging the returned error is up to you. You can still see retry warnings
+if an earlier attempt conflicted, even on an empty append.
 Commands that use
 [command-state snapshots](../concepts/snapshots.md) emit the `execute` span
 and none of the three events, a known defect
@@ -97,7 +98,8 @@ leadership.
 | `[sqlite.coordination_guard] lock poisoned, cannot release leadership` | ERROR | `subscription` |
 
 Reads through `read_stream_after`, which snapshot-enabled commands use, log
-nothing, and neither does an append that carries no events.
+nothing. Do not count appends as events written: an empty append checks
+versions without recording an event.
 
 `EventStoreError::StoreFailure { operation }` names the step that failed and
 drops the cause ([#95](https://github.com/jwilger/eventcore/issues/95)). For

@@ -108,23 +108,20 @@ minute once a clone has written 2,000 commands
 ## Where the backends disagree
 
 All four stores pass the same
-[contract suite](custom-backend.md#prove-it-with-the-contract-suite). The
-differences below lie outside it, and each is a known defect.
+[contract suite](custom-backend.md#prove-it-with-the-contract-suite). All
+four check every expected version even when a command
+[emits nothing](../concepts/command-execution.md#commands-that-emit-nothing),
+so a stale read triggers the same retry on each.
 
-| Situation | In-memory | SQLite, PostgreSQL, file store |
-| --- | --- | --- |
-| A command emits no events after another command changed a stream it read ([#58]) | version conflict, so `execute` retries | success, with no version check |
-| `read_stream` asks for an event type other than the stored one, and the stored JSON happens to fit it ([#62]) | error | the events are returned as the other type |
+Two known differences lie outside the suite. If `read_stream` asks for an
+event type other than the stored one and the stored JSON happens to fit it,
+the in-memory store returns an error but SQLite, PostgreSQL and the file
+store return the events as the other type ([#62]).
 
-By the first row, a test of a "nothing to do" decision that passes on the
-in-memory store describes a retry your durable store does not perform;
-[Commands that emit nothing](../concepts/command-execution.md#commands-that-emit-nothing)
-has the full account.
-
-One more defect divides the stores differently. The in-memory and file
-stores build a whole stream in memory before `read_stream` returns, where
-SQLite and PostgreSQL yield events as the command folds them ([#107]), so on
-those two a command's memory grows with the length of the streams it reads.
+The in-memory and file stores build a whole stream in memory before
+`read_stream` returns, so a command's memory use grows with the length of
+the streams it reads. SQLite and PostgreSQL yield events as the command
+folds them ([#107]).
 
 **Upgrading from 3.1.0:** SQL readers now match prefixes literally and
 case-sensitively. If a model built by a direct `EventReader` caller could
@@ -144,7 +141,6 @@ shows how to build your own and hold it to the same suite.
 [sqlite-store]: https://docs.rs/eventcore-sqlite/latest/eventcore_sqlite/struct.SqliteEventStore.html
 [postgres-store]: https://docs.rs/eventcore-postgres/latest/eventcore_postgres/struct.PostgresEventStore.html
 [file-store]: https://docs.rs/eventcore-fs/latest/eventcore_fs/struct.FileEventStore.html
-[#58]: https://github.com/jwilger/eventcore/issues/58
 [#62]: https://github.com/jwilger/eventcore/issues/62
 [#68]: https://github.com/jwilger/eventcore/issues/68
 [#79]: https://github.com/jwilger/eventcore/issues/79

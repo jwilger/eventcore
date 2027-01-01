@@ -31,9 +31,9 @@ skip lets the checkpoint advance without a successful apply. On PostgreSQL
 none are, across every stream they target. See
 [Streams and consistency boundaries](../concepts/streams.md#the-consistency-boundary).
 
-**Attempt.** One pass of `execute` through a command, from reading its streams
-to appending its events. A version conflict ends the attempt and starts
-another. See
+**Attempt.** One pass of `execute` through a command, including its reads,
+decision and any append. A version conflict ends the attempt and starts
+another if the retry policy allows it. See
 [How a command executes](../concepts/command-execution.md#the-lifecycle-of-one-attempt).
 
 **Automation.** The Event Modeling pattern in which a process reacts to
@@ -102,7 +102,8 @@ append is a version conflict, not a `ConcurrencyError`. See
 [Concurrency and retries](../concepts/concurrency.md).
 
 **Consistency boundary.** The set of streams a command read, declared plus
-discovered, all of which are version-checked when it writes. See
+discovered, all of which are version-checked on every append, even an empty
+one. See
 [Streams and consistency boundaries](../concepts/streams.md#the-consistency-boundary).
 
 **Continuous mode.** The mode of `run_projection` in which it keeps polling
@@ -173,15 +174,13 @@ ones. A to-do list, and so an automation, lags in the same way. See
 [Event sourcing from first principles](../foundations/event-sourcing.md#eventual-consistency).
 
 **`execute`.** The function that runs a command against a store: it reads the
-command's streams, folds state, calls `handle`, appends the result, and makes
-another attempt after a version conflict. See
+command's streams, folds state, calls `handle`, and appends any events. It
+retries version conflicts under the command's retry policy. See
 [How a command executes](../concepts/command-execution.md).
 
-**Expected version.** The version a stream had when a command read it. The
-store appends the command's events only if every stream the command read is
-still at its expected version. A command that returns no events is checked
-only by the in-memory store, a known defect
-([#58](https://github.com/jwilger/eventcore/issues/58)). See
+**Expected version.** The version a stream had when a command read it. All
+four stores check every expected version on append, even when the command
+returns no events. A mismatch is a version conflict. See
 [Concurrency and retries](../concepts/concurrency.md).
 
 **Experimental feature.** An API behind a Cargo feature whose name starts with
@@ -326,9 +325,10 @@ the rebuilt projector runs under a new name. See
 [Projections](../concepts/projections.md#rebuilding-a-read-model).
 
 **Refusal.** The outcome of a command whose `handle` found that the request
-breaks a business rule: nothing is recorded, nothing is retried, and `execute`
-returns `CommandError::BusinessRuleViolation`. A store that rejects an append
-reports a version conflict, and an infrastructure error is a failure. See
+breaks a business rule. No event is recorded. For a single stream, `execute`
+returns `CommandError::BusinessRuleViolation` directly. After reading more
+than one distinct stream, it first checks their versions with an empty
+append. A conflict triggers the usual retry policy. See
 [Errors](../concepts/errors.md#businessruleviolation).
 
 **Replay checkpoint.** Inside a command-state snapshot of a multi-stream

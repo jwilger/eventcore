@@ -23,9 +23,11 @@ is the third argument to `execute`. `RetryPolicy::new()` and
 | Metrics hook | `with_metrics_hook(impl MetricsHook)` | None | Any [`MetricsHook`](https://docs.rs/eventcore/3.1.0/eventcore/trait.MetricsHook.html) |
 
 The default policy makes at most five attempts: one plus four retries.
-EventCore retries only when an append reports a version conflict. When the
-retries run out, `execute` returns `CommandError::ConcurrencyError` carrying
-the `max_retries` value.
+EventCore retries only when an append reports a version conflict. The same
+policy applies to empty appends, whether the command emitted no events or
+`handle` returned an error after the command read multiple distinct streams.
+When the retries run out, `execute` returns `CommandError::ConcurrencyError`
+carrying the `max_retries` value.
 
 ### `BackoffStrategy`
 

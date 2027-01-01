@@ -9,13 +9,13 @@ use std::{
 };
 
 use eventcore::{
-    CommandLogic, CommandStreams, Event, NewEvents, RetryPolicy, StreamDeclarations, StreamId,
-    execute,
+    CommandError, CommandLogic, CommandStateSnapshot, CommandStateSnapshotId, CommandStreams,
+    Event, NewEvents, RetryPolicy, StreamDeclarations, StreamId, execute,
 };
 use eventcore_memory::InMemoryEventStore;
 use eventcore_types::{
-    EventStore, EventStoreError, EventStream, EventStreamSlice, StreamVersion, StreamWrites,
-    collect_events,
+    EventStore, EventStoreError, EventStream, EventStreamSlice, Operation, StreamVersion,
+    StreamWrites, collect_events,
 };
 use nutype::nutype;
 use serde::{Deserialize, Serialize};
@@ -246,10 +246,7 @@ impl CommandLogic for SeedDeposit {
         state
     }
 
-    fn handle(
-        &self,
-        _state: Self::State,
-    ) -> Result<NewEvents<Self::Event>, eventcore::CommandError> {
+    fn handle(&self, _state: Self::State) -> Result<NewEvents<Self::Event>, CommandError> {
         Ok(vec![TestDomainEvents::Credited {
             account_id: self.account_id.clone(),
             amount: self.amount,
@@ -328,10 +325,7 @@ impl CommandLogic for TransferMoney {
         state
     }
 
-    fn handle(
-        &self,
-        _state: Self::State,
-    ) -> Result<NewEvents<Self::Event>, eventcore::CommandError> {
+    fn handle(&self, _state: Self::State) -> Result<NewEvents<Self::Event>, CommandError> {
         Ok(vec![
             TestDomainEvents::Debited {
                 account_id: self.from.clone(),
@@ -359,6 +353,244 @@ async fn seed_account_balance(
     let _ = execute(store, command, RetryPolicy::new())
         .await
         .expect("initial balance seed to succeed");
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("combined balance is only {0}")]
+struct InsufficientBalance(i32);
+
+#[derive(Clone)]
+struct RequireCombinedBalance {
+    accounts: Vec<StreamId>,
+    minimum: i32,
+    snapshot: Option<CommandStateSnapshotId>,
+}
+
+impl CommandStreams for RequireCombinedBalance {
+    fn stream_declarations(&self) -> StreamDeclarations {
+        StreamDeclarations::try_from_streams(self.accounts.clone()).expect("declared accounts")
+    }
+}
+
+impl CommandLogic for RequireCombinedBalance {
+    type Event = TestDomainEvents;
+    type State = i32;
+
+    fn apply(&self, balance: i32, event: &TestDomainEvents) -> i32 {
+        match event {
+            TestDomainEvents::Credited { amount, .. } => balance + i32::from(*amount),
+            TestDomainEvents::Debited { amount, .. } => balance - i32::from(*amount),
+            TestDomainEvents::Audit { .. } => balance,
+        }
+    }
+
+    fn handle(&self, balance: i32) -> Result<NewEvents<Self::Event>, CommandError> {
+        if balance < self.minimum {
+            return Err(CommandError::business_rule_violated(InsufficientBalance(
+                balance,
+            )));
+        }
+        Ok(NewEvents::default())
+    }
+
+    fn command_state_snapshot_id(&self) -> Option<CommandStateSnapshotId> {
+        self.snapshot.clone()
+    }
+
+    fn serialize_command_state_snapshot(
+        &self,
+        state: &i32,
+    ) -> Result<serde_json::Value, CommandError> {
+        Ok((*state).into())
+    }
+
+    fn deserialize_command_state_snapshot(
+        &self,
+        state: serde_json::Value,
+    ) -> Result<i32, CommandError> {
+        serde_json::from_value(state)
+            .map_err(|error| CommandError::ValidationError(error.to_string()))
+    }
+}
+
+struct TransferBetweenReads {
+    inner: InMemoryEventStore,
+    transfer: Mutex<Option<TransferMoney>>,
+    fail_validation: bool,
+}
+
+impl EventStore for TransferBetweenReads {
+    async fn read_stream<E: Event>(&self, id: StreamId) -> Result<EventStream<E>, EventStoreError> {
+        let transfer = self
+            .transfer
+            .lock()
+            .expect("transfer lock")
+            .take_if(|t| t.from == id);
+        if let Some(transfer) = transfer {
+            let _ = execute(&self.inner, transfer, RetryPolicy::new())
+                .await
+                .expect("atomic transfer");
+        }
+        self.inner.read_stream(id).await
+    }
+
+    async fn load_command_state_snapshot(
+        &self,
+        id: CommandStateSnapshotId,
+    ) -> Result<Option<CommandStateSnapshot>, EventStoreError> {
+        self.inner.load_command_state_snapshot(id).await
+    }
+
+    async fn save_command_state_snapshot(
+        &self,
+        id: CommandStateSnapshotId,
+        snapshot: CommandStateSnapshot,
+    ) -> Result<(), EventStoreError> {
+        self.inner.save_command_state_snapshot(id, snapshot).await
+    }
+
+    async fn append_events(
+        &self,
+        writes: StreamWrites,
+    ) -> Result<EventStreamSlice, EventStoreError> {
+        if self.fail_validation {
+            return Err(EventStoreError::StoreFailure {
+                operation: Operation::AppendEvents,
+            });
+        }
+        self.inner.append_events(writes).await
+    }
+}
+
+async fn racing_balance_check(snapshot: bool) -> (TransferBetweenReads, RequireCombinedBalance) {
+    let inner = InMemoryEventStore::new();
+    let a = test_account_id();
+    let b = test_account_id();
+    for id in [&a, &b] {
+        seed_account_balance(&inner, id, test_amount(100)).await;
+    }
+    let transfer = TransferMoney {
+        from: b.clone(),
+        to: a.clone(),
+        amount: test_amount(50),
+    };
+    let store = TransferBetweenReads {
+        inner,
+        transfer: Mutex::new(Some(transfer)),
+        fail_validation: false,
+    };
+    let command = RequireCombinedBalance {
+        accounts: vec![a, b],
+        minimum: 200,
+        snapshot: snapshot.then(|| {
+            CommandStateSnapshotId::try_new("combined-balance".to_owned()).expect("snapshot id")
+        }),
+    };
+    (store, command)
+}
+
+#[tokio::test]
+async fn a_refusal_from_a_torn_read_is_retried_in_both_execution_paths() {
+    for snapshot in [false, true] {
+        // Given the accounts always total 200, but mixing old A and new B yields 150
+        let (store, command) = racing_balance_check(snapshot).await;
+        // When the transfer commits between reads, the first refusal is stale
+        let response = execute(store, command, RetryPolicy::new())
+            .await
+            .expect("consistent balance");
+        // Then the second attempt sees both halves of the transfer
+        assert_eq!(response.attempts(), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_stale_refusal_from_a_warm_snapshot_replays_the_changed_prefix() {
+    // Given a persisted snapshot of both accounts before the transfer
+    let (store, mut command) = racing_balance_check(true).await;
+    for _ in 0..98 {
+        seed_account_balance(&store.inner, &command.accounts[0], test_amount(1)).await;
+    }
+    command.minimum = 298;
+    let id = command.snapshot.clone().expect("snapshot enabled");
+    let _ = execute(&store.inner, command.clone(), RetryPolicy::new())
+        .await
+        .expect("warm snapshot");
+    let before = store
+        .load_command_state_snapshot(id.clone())
+        .await
+        .expect("load")
+        .expect("persisted");
+    assert_eq!(before.state, 298);
+
+    // When the transfer commits between the two tail reads
+    let response = execute(&store, command, RetryPolicy::new())
+        .await
+        .expect("consistent balance");
+
+    // Then the retry repairs the checkpoint for A and replays B in full
+    assert_eq!(response.attempts(), 2);
+    let after = store
+        .load_command_state_snapshot(id)
+        .await
+        .expect("load")
+        .expect("refreshed");
+    assert_eq!(after.replay_checkpoints[0].state, 248);
+    assert_eq!(after.state, 298);
+}
+
+#[tokio::test]
+async fn a_stale_refusal_with_no_retries_left_reports_a_conflict() {
+    for snapshot in [true, false] {
+        // Given the first decision is based on a torn read
+        let (store, command) = racing_balance_check(snapshot).await;
+        // When the caller disallows retries, then no spurious refusal escapes
+        let result = execute(store, command, RetryPolicy::new().max_retries(0)).await;
+        assert!(matches!(result, Err(CommandError::ConcurrencyError(0))));
+    }
+}
+
+#[tokio::test]
+async fn only_the_validated_typed_refusal_reaches_the_caller() {
+    for snapshot in [false, true] {
+        // Given even the true balance is insufficient
+        let (store, mut command) = racing_balance_check(snapshot).await;
+        command.minimum = 201;
+        // When both attempts refuse, then the caller gets the second typed error
+        let result = execute(store, command, RetryPolicy::new()).await;
+        assert!(
+            matches!(result, Err(CommandError::BusinessRuleViolation(source))
+            if matches!(source.downcast_ref::<InsufficientBalance>(), Some(InsufficientBalance(200))))
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_multi_stream_refusals_depend_on_the_validation_call() {
+    for snapshot in [false, true] {
+        // Given a store whose reads work but validation fails
+        let (mut store, mut command) = racing_balance_check(snapshot).await;
+        store.fail_validation = true;
+        // When only one stream was read, then its refusal needs no validation
+        command.accounts.truncate(1);
+        let result = execute(store, command, RetryPolicy::new()).await;
+        assert!(matches!(
+            result,
+            Err(CommandError::BusinessRuleViolation(_))
+        ));
+
+        // When two streams were read, then the store failure takes precedence
+        let (mut store, command) = racing_balance_check(snapshot).await;
+        store.fail_validation = true;
+        let result = execute(store, command, RetryPolicy::new()).await;
+        assert!(matches!(
+            result,
+            Err(CommandError::EventStoreError(
+                EventStoreError::StoreFailure {
+                    operation: Operation::AppendEvents,
+                }
+            ))
+        ));
+    }
 }
 
 /// Scenario 1 (Happy Path): Multi-stream transfer succeeds when each account has sufficient funds.
@@ -627,8 +859,7 @@ async fn concurrent_transfers_never_expose_partial_state() {
                     .expect("collecting destination events"),
             };
 
-            let mut guard = poller_snapshots.lock().await;
-            guard.push(snapshot);
+            poller_snapshots.lock().await.push(snapshot);
 
             tokio::time::sleep(Duration::from_millis(5)).await;
         }

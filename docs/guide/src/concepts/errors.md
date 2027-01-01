@@ -19,9 +19,10 @@ has four variants, and they sort failures by who has to act next.
 | `EventStoreError` | The store, or the executor while building the write | No | Infrastructure failed or the code has a defect. Log it and do not show it to the user. |
 | `ValidationError` | Your code, and two default methods | No | A command or snapshot was malformed. |
 
-In every case where `execute` returns an error and the append did not run,
-nothing was written. The one ambiguous case is a store failure during the
-append itself, discussed under [`EventStoreError`](#eventstoreerror).
+`execute` never retries an error just because `handle` returned it. It can
+retry a **version conflict** while checking that decision, though. A store
+failure during an append that carries events can leave the outcome unknown,
+as discussed under [`EventStoreError`](#eventstoreerror).
 
 ## `BusinessRuleViolation`
 
@@ -73,12 +74,15 @@ step. Keep strings for rules that can only ever be shown or logged. Matching
 on message text is fragile, and the type that wraps the string is an
 implementation detail.
 
-A refusal is returned as soon as `handle` produces it, without a version
-check, a known defect ([#72]). It reflects the history as the command read it,
-which may be a moment old and, for a rule that spans streams, may be a
-combination that never existed.
+If the command read just one stream, `execute` returns the refusal without
+checking the version again. After reading more than one distinct stream,
+`execute` checks every expected version with an empty append. This applies
+to **any** error from `handle`. If the check succeeds, the original error
+reaches the caller with its type intact. A version conflict triggers the
+usual retry or `ConcurrencyError` if retries have run out. Any other store
+error reaches the caller as `EventStoreError` instead of the refusal.
 [What `handle` can rely on](command-execution.md#what-handle-can-rely-on)
-explains the consequence.
+shows why the check matters.
 
 ## `ConcurrencyError`
 
@@ -143,11 +147,10 @@ or log the value; to match on the inner variants, add `eventcore-types` as a
 dependency. Most applications do not need to, because the useful response to
 all of them is to log the error with its message and return a generic failure.
 
-A `StoreFailure` during the append leaves the outcome unknown when the failure
-hit the commit itself, because the store may have committed before the
-connection was lost. If you retry the command in that situation, it may be
-applied a second time. An [idempotent](concurrency.md#idempotency) command
-makes that retry safe.
+A `StoreFailure` while committing events can leave the outcome unknown,
+because the store may have committed before the connection was lost. If you
+retry the command in that situation, it may be applied a second time. An
+[idempotent](concurrency.md#idempotency) command makes that retry safe.
 
 ## `ValidationError`
 
@@ -199,7 +202,6 @@ Restarting without fixing an incompatible payload or a permanent projector
 error will stop at the same place.
 
 [#64]: https://github.com/jwilger/eventcore/issues/64
-[#72]: https://github.com/jwilger/eventcore/issues/72
 [#88]: https://github.com/jwilger/eventcore/issues/88
 [#94]: https://github.com/jwilger/eventcore/issues/94
 [#95]: https://github.com/jwilger/eventcore/issues/95

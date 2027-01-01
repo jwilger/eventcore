@@ -109,17 +109,12 @@ longer on the shelf, and records nothing.
 [Test for conflicts and failures](testing-failures.md#test-an-automations-crash-windows)
 shows a test for each gap.
 
-Recording nothing has a cost on durable backends. An append with no events is
-not version-checked by the SQLite, PostgreSQL or file store, a known defect
-([#58]; see
-[Commands that emit nothing](../concepts/command-execution.md#commands-that-emit-nothing)),
-so "nothing to do" can be decided on a stream that changed after it was
-read, and `execute` does not retry it. This automation loses nothing by
-that. Whatever changed the stream was an event, the projection applies it,
-and if it leaves the copy on the shelf with a hold waiting, the copy is
-listed and a later pass reserves it. The protection would fail if the loop
-treated `Ok` from `execute` as "done" and removed the item itself. Let
-events, and nothing else, take items off the list.
+Even when `ReserveCopy` [emits nothing](../concepts/command-execution.md#commands-that-emit-nothing),
+the store checks the copy's version. If it changed since the read, `execute`
+retries under the same policy as for a write. But the copy can change again
+as soon as the check passes. If the projection lists it for a new hold, a
+loop that treats the earlier `Ok` as "done" could delete that new work.
+Let events, and nothing else, take items off the list.
 
 ## Run more than one instance
 
@@ -198,7 +193,6 @@ when lag reads zero. Instead, [fix the decoder](schema-evolution.md) and
 restart: the checkpoint still precedes the return. If an older reader
 already passed it, [rebuild the list](projections-in-production.md#rebuild-a-read-model).
 
-[#58]: https://github.com/jwilger/eventcore/issues/58
 [#68]: https://github.com/jwilger/eventcore/issues/68
 [#74]: https://github.com/jwilger/eventcore/issues/74
 [#88]: https://github.com/jwilger/eventcore/issues/88

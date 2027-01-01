@@ -80,7 +80,7 @@
 //! `StoreFailure`, and the stream ends with one event.
 //!
 //! The suite also does not restart the store, use a second process, interrupt
-//! an append, append with no events, attempt to modify a stored event, or
+//! an append, attempt to modify a stored event, or
 //! check that a position assigned later compares greater when appends overlap.
 //! Durability, crash recovery and leadership across processes need tests of
 //! the backend's own.
@@ -510,6 +510,56 @@ where
             "expected version conflict but append succeeded",
         )),
     }
+}
+
+/// Checks that an append with no events validates the whole read set and
+/// leaves every stream at the same version, even when repeated.
+pub async fn test_empty_append_validates_versions<F, S>(make_store: F) -> ContractTestResult
+where
+    F: Fn() -> S,
+    S: EventStore,
+{
+    const SCENARIO: &str = "empty_append_validates_versions";
+    let store = make_store();
+    let changed = contract_stream_id(SCENARIO, "changed")?;
+    let untouched = contract_stream_id(SCENARIO, "untouched")?;
+    let zero = StreamVersion::new(0);
+    let one = StreamVersion::new(1);
+    let read_set = |version| {
+        let writes = register_contract_stream(SCENARIO, StreamWrites::new(), &untouched, zero)?;
+        register_contract_stream(SCENARIO, writes, &changed, version)
+    };
+
+    // Given one stream that advanced while another stayed empty
+    let seed = append_contract_event(SCENARIO, read_set(zero)?, &changed)?;
+    let _ = store
+        .append_events(seed)
+        .await
+        .map_err(|error| ContractTestFailure::store_error(SCENARIO, "seed", error))?;
+
+    // When a stale decision emits nothing, it still conflicts on that stream
+    match store.append_events(read_set(zero)?).await {
+        Err(EventStoreError::VersionConflict {
+            stream_id,
+            expected,
+            actual,
+        }) if (&stream_id, expected, actual) == (&changed, zero, one) => {}
+        _ => {
+            return Err(ContractTestFailure::assertion(
+                SCENARIO,
+                "expected conflict on changed stream at version 1, expected 0",
+            ));
+        }
+    }
+
+    // Then checking a fresh decision succeeds without advancing either stream
+    for _ in 0..2 {
+        let _ = store
+            .append_events(read_set(one)?)
+            .await
+            .map_err(|error| ContractTestFailure::store_error(SCENARIO, "validate", error))?;
+    }
+    Ok(())
 }
 
 /// Checks that a stale expected version on a stream that receives no event
@@ -1012,7 +1062,7 @@ where
 ///
 /// # What is generated
 ///
-/// The macro expands to `mod <suite>` containing 30 functions marked
+/// The macro expands to `mod <suite>` containing 31 functions marked
 /// `#[tokio::test(flavor = "multi_thread")]`, one per required contract.
 /// Run [`test_positioned_decode_failure`](crate::contract::test_positioned_decode_failure)
 /// separately for readers that support per-row errors. A generated test is named after the
@@ -1063,8 +1113,8 @@ macro_rules! backend_contract_tests {
                 test_coordination_leadership_released_on_guard_drop,
                 test_coordination_second_instance_blocked,
                 test_current_read_only_participant_allows_write,
-                test_event_ordering_across_streams, test_event_type_aliases,
-                test_literal_stream_prefix, test_missing_stream_reads,
+                test_empty_append_validates_versions, test_event_ordering_across_streams,
+                test_event_type_aliases, test_literal_stream_prefix, test_missing_stream_reads,
                 test_position_based_resumption,
                 test_read_only_participant_conflict_preserves_atomicity,
                 test_read_stream_after_excludes_reconstructed_events,
@@ -1084,6 +1134,13 @@ macro_rules! backend_contract_tests {
             #[tokio::test(flavor = "multi_thread")]
             async fn concurrent_version_conflicts_contract() {
                 test_concurrent_version_conflicts($make_store)
+                    .await
+                    .expect("event store contract failed");
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn empty_append_validates_versions_contract() {
+                test_empty_append_validates_versions($make_store)
                     .await
                     .expect("event store contract failed");
             }

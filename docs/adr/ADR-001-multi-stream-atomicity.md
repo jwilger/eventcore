@@ -29,6 +29,18 @@ EventCore will implement multi-stream atomicity by leveraging the underlying sto
 3. **Consistent Version Checking**: Version conflicts are detected before any writes occur
 4. **Transaction Isolation**: Appropriate isolation levels to prevent dirty reads and phantom events
 
+### Clarification: decisions that record no events
+
+Separate stream reads can straddle an atomic transfer. A rule could see the
+old balance of the receiving account and the new balance of the paying
+account, and refuse on a total that never existed. Atomic writes alone do
+not protect that caller. `execute` therefore validates a multi-stream
+`handle` error against the entire read set before returning it. Successful
+no-ops also validate all read versions, even for one stream. The store checks
+them together without recording events. This guarantees a consistent view
+at validation, not that the streams remain unchanged afterward. See
+[ADR-007](ADR-007-optimistic-concurrency-control.md) for retry behavior.
+
 ## Rationale
 
 **Why Storage-Native Transactions:**

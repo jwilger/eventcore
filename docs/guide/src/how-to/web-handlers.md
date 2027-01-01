@@ -67,8 +67,8 @@ The date is an input too: `LendCopy` computes the due date from `today`, and
 the handler is where the clock is read.
 
 A 400 from this step says the request could not be understood and no command
-ran. A refusal from `execute` says the request was understood, the current
-state was read, and a rule said no.
+ran. A refusal from `execute` says the request was understood, but a
+business rule prevented the loan in the state the command read.
 
 ## Execute and map the result
 
@@ -102,11 +102,16 @@ A rule raised with a string, as in `require!(condition, "message")`, carries
 only its message and gives you nothing to downcast to. Use typed errors for
 every refusal a client must tell apart.
 
+`LendCopy` reads both the member and the copy. Before returning a refusal,
+`execute` checks both versions with an empty append. If either changed,
+`execute` retries the command under its usual policy. For example, if the
+member returned a loan in the meantime, the retry might lend the copy.
+
 `ConcurrencyError` means every attempt the retry policy allowed met a version
 conflict, and nothing was written. The example answers 503 because the
 client did nothing wrong and the identical request may succeed a moment
 later. Some APIs answer 409; if you do, keep it distinct from the 409 of a
-refusal, which will not succeed on retry.
+refusal, which tells the client a rule prevented the loan.
 
 `EventStoreError` (imported from `eventcore-types`, which `eventcore` does
 not re-export; [#64](https://github.com/jwilger/eventcore/issues/64)) needs
@@ -219,17 +224,11 @@ one addition to the tutorial's `LendCopy` and `CopyLent`:
 {{#include ../../../../eventcore-examples/tests/guide_howto/library.rs:lend_copy_logic}}
 ```
 
-On a repeat, `apply` has already put the key into the state, `handle` returns
-no events, and `execute` reports success without writing, so the repeat is
-answered as the original was.
-
-An empty result is not version-checked on the SQLite, PostgreSQL or file
-stores, a known defect
-([#58](https://github.com/jwilger/eventcore/issues/58); see
-[Commands that emit nothing](../concepts/command-execution.md#commands-that-emit-nothing)),
-so a decision to record nothing can rest on a stale read. That is sound here
-because a key, once recorded, stays recorded. It is not sound for a "nothing
-to do" that a concurrent write could invalidate.
+On a repeat, `apply` has already put the key into the state and `handle`
+[returns no events](../concepts/command-execution.md#commands-that-emit-nothing).
+If all the versions still match, `execute` reports success without writing,
+so the repeat is answered as the original was. A version conflict makes
+`execute` retry, checking the key again against the new state.
 
 The pattern has limits. The state remembers a key only as long as your
 `apply` keeps it: this example keeps the key of the copy's latest loan,

@@ -5,7 +5,8 @@
 
 use eventcore_memory::InMemoryEventStore;
 use eventcore_testing::contract::{
-    backend_contract_tests, test_positioned_decode_failure, test_selected_decode_failure,
+    backend_contract_tests, test_empty_append_validates_versions, test_positioned_decode_failure,
+    test_selected_decode_failure,
 };
 use eventcore_types::{
     Event, EventFilter, EventPage, EventReader, EventStore, EventStoreError, EventStream,
@@ -24,6 +25,48 @@ async fn positioned_decode_failure() {
     test_positioned_decode_failure(InMemoryEventStore::new)
         .await
         .expect("positioned decode failure");
+}
+
+struct ReversedConflict(InMemoryEventStore);
+
+impl EventStore for ReversedConflict {
+    async fn read_stream<E: Event>(&self, id: StreamId) -> Result<EventStream<E>, EventStoreError> {
+        self.0.read_stream(id).await
+    }
+
+    async fn append_events(
+        &self,
+        writes: StreamWrites,
+    ) -> Result<EventStreamSlice, EventStoreError> {
+        match self.0.append_events(writes).await {
+            Err(EventStoreError::VersionConflict {
+                stream_id,
+                expected,
+                actual,
+            }) => Err(EventStoreError::VersionConflict {
+                stream_id,
+                expected: actual,
+                actual: expected,
+            }),
+            result => result,
+        }
+    }
+}
+
+#[tokio::test]
+async fn empty_append_contract_rejects_the_wrong_conflict_versions() {
+    // Given a store that swaps the expected and actual versions
+    let factory = || ReversedConflict(InMemoryEventStore::new());
+    // When validating a stale read with no events
+    let failure = test_empty_append_validates_versions(factory)
+        .await
+        .expect_err("swapped versions");
+    // Then a conflict alone is not enough to satisfy the contract
+    assert!(
+        failure
+            .to_string()
+            .contains("expected conflict on changed stream")
+    );
 }
 
 /// A backend with the old behavior: a failed decode looks like an empty page.

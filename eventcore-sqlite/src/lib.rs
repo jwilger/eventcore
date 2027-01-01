@@ -791,9 +791,8 @@ impl EventStore for SqliteEventStore {
     /// current version with the expected one, then inserts the events with
     /// consecutive versions and a UUIDv7 each as their global position.
     ///
-    /// When `writes` contains no events the method returns `Ok` at once without
-    /// opening a transaction, so the expected versions are not checked
-    /// ([#58](https://github.com/jwilger/eventcore/issues/58)).
+    /// With no events, the same transaction checks all registered versions
+    /// against one database snapshot without inserting rows.
     ///
     /// # Errors
     ///
@@ -813,10 +812,6 @@ impl EventStore for SqliteEventStore {
     ) -> Result<EventStreamSlice, EventStoreError> {
         let expected_versions = writes.expected_versions().clone();
         let entries = writes.into_entries();
-
-        if entries.is_empty() {
-            return Ok(EventStreamSlice);
-        }
 
         info!(
             stream_count = expected_versions.len(),

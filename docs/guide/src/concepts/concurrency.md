@@ -35,9 +35,9 @@ and in your metrics.
 
 ## What conflicts and what does not
 
-Two commands conflict when one of them commits an event to a stream that the
-other has read and not yet appended against. The stream does not have to be
-one the second command writes to. Reading it is enough, as
+An append conflicts if any stream the command read has changed since that
+read. This holds even for an empty append. The stream does not have to be
+one the command writes to. Reading it is enough, as
 [the `PlaceHold` example](streams.md#the-consistency-boundary) shows.
 
 The following do not conflict:
@@ -80,8 +80,11 @@ long it waits between attempts. `RetryPolicy::new()` and
 attempt, which is at most 5 attempts, with exponential backoff from a 10 ms
 base and no metrics hook.
 
-Only version conflicts are retried. A refusal from `handle` and any other
-store failure end execution on the attempt where they occur.
+Only a version conflict at append triggers a retry. The same policy applies
+when `handle` returns no events and when `execute` checks an error from
+`handle` after reading more than one distinct stream. In both cases the
+append is empty. A conflict discards the decision; any other store failure
+ends execution. A single-stream refusal needs no append and returns at once.
 
 `BackoffStrategy::Exponential { base_ms }` doubles the delay each time: it
 waits `base_ms` before the first retry, twice that before the second, and so
@@ -161,12 +164,12 @@ one copy sees little traffic.
 
 A stream that many commands read and none of them write follows the same
 arithmetic. Reading it costs almost nothing while it is rarely written. Every
-write to it conflicts with every command that is in flight with the stream in
-its boundary, so a shared stream that is written often becomes a point of
-contention for the whole system. A `settings` stream that every command reads
-for the loan period is cheap if settings change twice a year and expensive if
-something appends to it every second. A value of that kind can also be passed
-in as a command field, which takes the stream out of the boundary altogether.
+write to it invalidates the expected version of every command that has read
+it but not yet appended, so a shared stream that is written often becomes a
+point of contention for the whole system. A `settings` stream that every
+command reads for the loan period is cheap if settings change twice a year
+and expensive if something appends to it every second. You can also pass the
+value as a command field, taking the stream out of the boundary altogether.
 
 Fairness is not guaranteed. Under sustained contention on one stream, a given
 command can lose every race and exhaust its retries while others succeed.

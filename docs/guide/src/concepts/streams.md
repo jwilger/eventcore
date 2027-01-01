@@ -145,26 +145,21 @@ explains.
 ## The consistency boundary
 
 A command's consistency boundary is the set of streams it read: the streams
-it declared plus any it discovered. All of them are version-checked when the
-command writes. The guarantee is this:
+it declared plus any it discovered. The guarantee is this:
 
-> When `execute` returns `Ok` for a command that recorded at least one event,
-> those events were appended atomically, and at the moment of the append every
-> stream in the boundary had exactly the events the command folded into its
-> state.
+> When `execute` returns `Ok`, every stream in the boundary was still at its
+> expected version at the instant of the append. The store appended any new
+> events atomically with that check.
 
 Atomically means all of the command's events are stored or none are, across
-every stream they target. The second half means no other writer slipped an
-event into any stream of the boundary between the command's read and its
-write. If one did, the store rejects the append with a version conflict and
-the command runs again from the beginning.
+every stream they target. If another writer slipped an event into any stream
+between its read and the append, the store reports a version conflict, even
+for [commands that emit nothing](command-execution.md#commands-that-emit-nothing).
+The command runs again if the retry policy allows it.
 
-The guarantee covers only a command that recorded events. A command that
-returns no events is version-checked only by the in-memory store, a known
-defect ([#58]) described in
-[Commands that emit nothing](command-execution.md#commands-that-emit-nothing).
-A command that is refused never reaches the append, so the state behind the
-refusal is not checked at all, also a known defect ([#72]); see
+If `handle` returns an error, `execute` checks the same boundary with an
+empty append unless the command read just one distinct stream. The check
+covers only the instant of the append, not what happens afterwards. See
 [What `handle` can rely on](command-execution.md#what-handle-can-rely-on).
 
 The boundary includes streams the command reads and does not write, which
@@ -189,8 +184,8 @@ tools for provoking conflicts in tests.
 
 The conflict in that test protected nothing: a new loan does not change
 whether Grace is a member. The version check works on streams, not on the
-facts a decision used, so any write to a stream in the boundary forces a
-retry. Declare the streams the decision needs and no others;
+facts a decision used, so even an unrelated change can force a retry.
+Declare the streams the decision needs and no others;
 [Concurrency and retries](concurrency.md#stream-design-decides-contention)
 weighs the cost of reading a stream that is written often.
 
@@ -256,8 +251,6 @@ This is a programming error, returned as `CommandError::EventStoreError` and
 not retried. It usually means a `#[stream]` attribute is missing, or an
 event's `stream_id` returns a different field than the one you intended.
 
-[#58]: https://github.com/jwilger/eventcore/issues/58
 [#64]: https://github.com/jwilger/eventcore/issues/64
 [#69]: https://github.com/jwilger/eventcore/issues/69
-[#72]: https://github.com/jwilger/eventcore/issues/72
 [#75]: https://github.com/jwilger/eventcore/issues/75

@@ -132,9 +132,9 @@ An implementation must do all of the following.
    change one of those streams in between. A `SELECT` of the current version
    followed by an `INSERT`, in a transaction at the default isolation level
    of most databases, does not satisfy this, because two transactions can
-   both pass the check. Use a lock per stream, a serializable transaction,
-   or a unique constraint on `(stream_id, version)` that turns the second
-   insert into an error you map to `VersionConflict`.
+   both pass the check. Use a lock per stream or a serializable transaction.
+   A unique constraint on `(stream_id, version)` alone cannot protect a
+   stream that receives no insert.
 4. **Assign versions without gaps**, and positions in commit order.
 5. **Report other failures as `StoreFailure`**, with the `Operation` that
    failed. The error carries no cause ([#95]), so log the cause yourself.
@@ -148,11 +148,12 @@ An implementation must do all of the following.
 `LedgerStore` satisfies all five by holding one mutex from the first check to
 the last push. The return value, `EventStreamSlice`, is a unit struct.
 
-When the call carries expected versions and no events, check the versions
-regardless, as `LedgerStore` and the in-memory store do. The PostgreSQL,
-SQLite and file stores return `Ok` at once, a known defect ([#58]);
-[Commands that emit nothing](../concepts/command-execution.md#commands-that-emit-nothing)
-explains what a command loses by it.
+Do not return early when there are no events. Check all expected versions
+atomically and return success without writing only if they all match.
+`execute` uses this empty append both for
+[commands that emit nothing](../concepts/command-execution.md#commands-that-emit-nothing)
+and for errors from `handle` after reading more than one distinct stream.
+A `VersionConflict` in either case lets `execute` retry the decision.
 
 The trait's documentation also asks that stored events never be modified or
 deleted, and that you enforce it with whatever your database offers.
@@ -268,7 +269,7 @@ there.
 {{#include ../../../../eventcore-examples/tests/guide_backends/custom_backend.rs:contract_suite}}
 ```
 
-[`backend_contract_tests!`][contract-suite] expands to 30 Tokio tests on a
+[`backend_contract_tests!`][contract-suite] expands to 31 Tokio tests on a
 multi-threaded runtime, and later releases may add more. Each test calls a
 factory and expects a store to itself, so a durable backend's factory must
 return a store on fresh storage, such as a new temporary directory or a
@@ -284,6 +285,8 @@ map, all-or-nothing multi-stream appends, errors for incompatible events in
 `read_stream` and `read_events`, paging and filtering, round trips for snapshots
 and checkpoints with no older snapshot replacing a newer one, and leadership
 that is granted once without blocking and released when the guard drops.
+The suite also checks that an append with no events rejects a stale expected
+version and succeeds with current versions.
 
 A store that keeps the default snapshot methods fails the suite, although
 the trait permits the defaults, a known defect ([#77]). The macro has no
@@ -298,7 +301,7 @@ The suite never runs two appends at the same time, a known defect ([#108]).
 Its test named `concurrent_version_conflicts` appends twice in sequence, the
 second time with a stale expected version. A store that checks the version
 and then writes without any lock, the mistake obligation 3 describes, passes
-all 30 tests. Write a racing test of your own and run it against the real
+all 31 tests. Write a racing test of your own and run it against the real
 storage:
 
 ```rust,ignore
@@ -318,9 +321,8 @@ reader's page and checks that only the middle result is an error. This test
 is separate because the default method only supports page-level errors.
 
 The suite also does not start a second process, restart your store, cut a
-connection in mid-transaction, append with no events, or try to modify a
-stored event. Durability, crash recovery and cross-process leadership need
-tests of your own;
+connection in mid-transaction or try to modify a stored event. Durability,
+crash recovery and cross-process leadership need tests of your own;
 [Test for conflicts and failures](testing-failures.md) shows the wrappers
 that inject store failures into commands.
 
@@ -338,7 +340,6 @@ Last, run your application's commands and a projection on the store through
 [event-page]: https://docs.rs/eventcore-types/latest/eventcore_types/struct.EventPage.html
 [event-filter]: https://docs.rs/eventcore-types/latest/eventcore_types/struct.EventFilter.html
 [contract-suite]: https://docs.rs/eventcore-testing/latest/eventcore_testing/contract/index.html
-[#58]: https://github.com/jwilger/eventcore/issues/58
 [#62]: https://github.com/jwilger/eventcore/issues/62
 [#67]: https://github.com/jwilger/eventcore/issues/67
 [#68]: https://github.com/jwilger/eventcore/issues/68

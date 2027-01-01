@@ -554,10 +554,11 @@ pub trait CommandLogic: CommandStreams + Send + Sync {
     /// Return [`CommandError::BusinessRuleViolation`] to refuse the command.
     /// A `&str`, a `String`, or any type with a `From` conversion into
     /// [`CommandError`] works with `?`, `.into()` and the `require!` macro of
-    /// the `eventcore` crate. Whatever error `handle` returns is passed back
-    /// to the caller of `execute` as it is, without a retry and without a
-    /// check that the streams are still at the versions that were read
-    /// ([#72](https://github.com/jwilger/eventcore/issues/72)).
+    /// the `eventcore` crate. For a single stream, `execute` returns the
+    /// error immediately. If the attempt read several distinct streams,
+    /// `execute` validates their versions before returning the original
+    /// error. A version conflict discards the decision and can run `handle`
+    /// again. Other validation failures return the store error instead.
     fn handle(&self, state: Self::State) -> Result<NewEvents<Self::Event>, CommandError>;
 
     /// Returns the resolver that adds streams at run time, if the command has

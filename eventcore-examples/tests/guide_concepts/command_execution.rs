@@ -169,12 +169,11 @@ async fn the_in_memory_store_checks_versions_even_when_nothing_is_written() {
 }
 
 #[tokio::test]
-async fn the_sqlite_store_skips_the_check_when_nothing_is_written() {
+async fn the_sqlite_store_checks_versions_even_when_nothing_is_written() {
     let store = SqliteEventStore::in_memory().expect("in-memory SQLite opens");
     store.migrate().await.expect("schema is created");
 
-    // The empty append succeeds unchecked. The copy is on the shelf with
-    // Grace waiting, and nothing has reserved it.
-    assert_eq!(reserve_while_the_copy_comes_back(&store).await, (1, false));
+    // SQLite sees the same conflict and reserves the copy on the retry.
+    assert_eq!(reserve_while_the_copy_comes_back(&store).await, (2, true));
 }
 // ANCHOR_END: empty_command

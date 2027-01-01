@@ -92,14 +92,15 @@ with these steps:
    after the version the snapshot recorded. If any stream has new events, fold
    them in and save a replacement snapshot. If none has, use the stored state
    as it is and save nothing.
-4. **Continue as usual**: call `handle`, append with the expected versions,
-   and retry on a version conflict.
+4. **Continue as usual**: call `handle` and follow the same
+   [append and retry rules](command-execution.md#the-lifecycle-of-one-attempt)
+   as for a full replay.
 
 The threshold governs only the first snapshot. Once a snapshot exists, it is
 replaced whenever an execution finds new events, however few.
 
 The snapshot is saved before `handle` runs, and it is kept whatever `handle`
-then decides. It records what the streams contained, which stays true even if
+then decides. It records how far the command read in each stream, even if
 this command is refused, returns no events, or loses a race. The test below
 runs `ReserveCopy` twice against a copy with a long history. The second run
 records nothing, and the snapshot still moves forward:
@@ -151,9 +152,11 @@ full replay. A stale snapshot cannot cause a stale decision, because the tail
 is always read. The file store is the exception after a merge, described
 [below](#which-backends-store-snapshots).
 
-After a version conflict, the retry loads the snapshot again and reads the
-tail again, which makes retries cheaper than without a snapshot: only the
-events that caused the conflict are folded.
+The store checks every expected version even when `handle` returns no
+events. If `handle` returns an error, `execute` makes the same check with an
+empty append whenever the attempt read more than one distinct stream. A
+version conflict in either case follows the usual retry policy. Each retry
+loads the snapshot again and catches up from the first changed stream.
 
 A store replaces a stored snapshot only when the new one covers at least the
 stored version of every stream the stored one lists. A slow attempt that read

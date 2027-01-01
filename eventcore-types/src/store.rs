@@ -501,10 +501,10 @@ pub trait EventStore: Sync {
     /// be atomic with respect to other appends, and the write must be all or
     /// nothing across streams.
     ///
-    /// When `writes` carries expected versions and no events, the versions
-    /// should still be checked. Of the shipped backends only the in-memory
-    /// one does so; the others return `Ok` without looking at the versions
-    /// ([#58](https://github.com/jwilger/eventcore/issues/58)).
+    /// With no events, the store must still check all registered versions
+    /// at a single point in time, without advancing any stream. The executor
+    /// uses this check for successful no-ops and before returning a refusal
+    /// based on more than one stream.
     ///
     /// The returned [`EventStreamSlice`] carries no information.
     ///

@@ -99,7 +99,10 @@ enum Phase<C: CommandLogic> {
         state: C::State,
     },
     /// Waiting for append result.
-    AwaitingAppend { stream_ids: Vec<StreamId> },
+    AwaitingAppend {
+        stream_ids: Vec<StreamId>,
+        refusal: Option<CommandError>,
+    },
     /// Waiting for retry sleep to complete.
     AwaitingRetrySleep,
     /// Terminal state: the pipeline has produced its outcome.
@@ -189,24 +192,16 @@ impl<C: CommandLogic> ExecutePipeline<C> {
                 stream_ids,
                 expected_versions,
                 state,
-            } => {
-                match self.command.handle(state) {
-                    Ok(events) => {
-                        // Build stream writes from events
-                        match crate::build_stream_writes_from_events::<C>(
-                            Vec::from(events),
-                            expected_versions,
-                        ) {
-                            Ok(writes) => {
-                                self.phase = Phase::AwaitingAppend { stream_ids };
-                                PipelineStep::Yield(StoreEffect::AppendEvents { writes })
-                            }
-                            Err(e) => PipelineStep::Done(PipelineOutcome::Error(e)),
-                        }
-                    }
-                    Err(e) => PipelineStep::Done(PipelineOutcome::Error(e)),
+            } => match crate::prepare_decision(self.command.handle(state), expected_versions) {
+                Ok((writes, refusal)) => {
+                    self.phase = Phase::AwaitingAppend {
+                        stream_ids,
+                        refusal,
+                    };
+                    PipelineStep::Yield(StoreEffect::AppendEvents { writes })
                 }
-            }
+                Err(error) => PipelineStep::Done(PipelineOutcome::Error(error)),
+            },
 
             Phase::AwaitingAppend { .. } => {
                 panic!("step() called while awaiting a result — call resume() instead")
@@ -290,7 +285,10 @@ impl<C: CommandLogic> ExecutePipeline<C> {
                 }
             }
 
-            Phase::AwaitingAppend { stream_ids } => {
+            Phase::AwaitingAppend {
+                stream_ids,
+                refusal,
+            } => {
                 let append_result = match result {
                     StoreEffectResult::EventsAppended(r) => r,
                     _ => panic!("expected EventsAppended result"),
@@ -298,6 +296,9 @@ impl<C: CommandLogic> ExecutePipeline<C> {
 
                 match append_result {
                     Ok(_) => {
+                        if let Some(error) = refusal {
+                            return PipelineStep::Done(PipelineOutcome::Error(error));
+                        }
                         tracing::info!("command execution succeeded");
                         PipelineStep::Done(PipelineOutcome::Success(ExecutionResponse::new(
                             std::num::NonZeroU32::new(self.attempt + 1)

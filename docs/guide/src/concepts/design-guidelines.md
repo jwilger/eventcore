@@ -138,17 +138,16 @@ because the projector that feeds it delivers at least once.
 [Run automations in production](../how-to/automations.md) covers operating
 one.
 
-## Do not build on a refusal or an empty result
+## Check a rule in the command that needs it
 
-`execute` checks versions when it appends events. A refusal appends nothing
-and is returned as `handle` decided it, from streams that were read one after
-another and not at one instant ([#72]). A command that returns no events is
-checked only by the in-memory store ([#58]). Both are known defects. An `Ok`
-with events proves the decision was made against current history, and the
-other two outcomes prove less. Do not record the refusal of a cross-stream
-rule as a fact, and do not use an empty result to mean "nothing has changed".
+A successful `ReserveCopy` that recorded nothing found nothing to reserve at
+its version check. A return can land a moment later. Likewise, `execute`
+checks a multi-stream refusal before returning it, but the member who hit
+the loan limit can return a book before the desk sees the refusal. A
+single-stream refusal reflects the read alone. If a later command depends
+on the same rule, give it the streams it needs to decide for itself.
 [How a command executes](command-execution.md#what-handle-can-rely-on)
-explains both.
+explains what the version check covers.
 
 ## Enforce uniqueness with a stream for each claimed value
 
@@ -311,6 +310,4 @@ moves.
 [`Event::event_type_name()`]: https://docs.rs/eventcore/latest/eventcore/trait.Event.html#tymethod.event_type_name
 [`Projector::name()`]: https://docs.rs/eventcore/latest/eventcore/trait.Projector.html#tymethod.name
 [`command_state_snapshot_id`]: https://docs.rs/eventcore/latest/eventcore/trait.CommandLogic.html#method.command_state_snapshot_id
-[#58]: https://github.com/jwilger/eventcore/issues/58
-[#72]: https://github.com/jwilger/eventcore/issues/72
 [#101]: https://github.com/jwilger/eventcore/issues/101

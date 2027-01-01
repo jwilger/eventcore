@@ -16,18 +16,19 @@ and each command chooses its own consistency boundary:
 1. The command declares the streams its decision depends on.
 2. [`execute`] reads each of those streams in full and folds their events into
    one state value that belongs to this command alone.
-3. The command decides from that state and returns events. Each event names
-   its stream, which must be one of the streams that were read.
-4. The store appends all the events in one atomic write, on condition that
-   every stream that was read is still at the version it was read at. That
-   includes streams the command appends nothing to.
-5. If any of them has changed, nothing is written and `execute` runs the
+3. The command returns events or an error. Each event names its stream,
+   which must be one of the streams that were read. An error after reading
+   just one stream returns immediately. After reading several streams,
+   `execute` holds the error until it has checked the decision.
+4. The store checks every expected version and appends any events in one
+   atomic operation. It checks even an empty append, whether the command
+   found nothing to do or refused.
+5. If any stream has changed, nothing is written and `execute` runs the
    command again from step 1, up to the limit in its retry policy.
 
 The streams a command read are its consistency boundary.
 [Streams and consistency boundaries](../concepts/streams.md#the-consistency-boundary)
-states the guarantee. It covers commands that record events: one that returns
-none is version-checked only by the in-memory store, a known defect ([#58]).
+states the guarantee. It holds at the instant of the check, not beyond it.
 
 Take the rule "a member has at most three open loans, and a copy is out to at
 most one member". With one stream per aggregate and single-stream appends, you
@@ -78,8 +79,7 @@ each stream:
 
 `LibraryError` is a `thiserror` enum with a `From` conversion into
 `CommandError::BusinessRuleViolation`, which is what [`require!`] returns when
-its condition is false. A command that ends this way is refused: nothing is
-written and nothing is retried.
+its condition is false. A refusal records no events.
 
 In the next test two desks lend different copies to a member who already has
 two loans. The commands append to different copy streams, and both read the
@@ -92,9 +92,9 @@ B's command after desk A has read its streams and before it appends.
 
 Desk A's append carries an out-of-date version for `member-12`, so the store
 rejects it. `execute` runs desk A again, and the second attempt counts three
-open loans and is refused. A refusal, unlike an append, is returned unchecked,
-a known defect ([#72]) that matters for rules comparing streams other commands
-change together; see
+open loans. Before returning the refusal, `execute` checks both streams with
+an empty append. If either had changed again, that too would have been a
+version conflict. See
 [What `handle` can rely on](../concepts/command-execution.md#what-handle-can-rely-on).
 
 ## What maps to what
@@ -152,12 +152,12 @@ decision needs is a field of the command, which is why `LendCopy` carries
 
 ### Streams you only read still guard the write
 
-A command that reads a stream and appends nothing to it still fails its
-version check and runs again when that stream changes. Conversely, an event
-addressed to a stream the command did not read fails the command with
+A change to a stream the command only read still causes the append to fail
+its version check. Conversely, an event addressed to a stream the command
+did not read fails the command with
 `EventStoreError::UndeclaredStream`. The cost is that conflicts are per
-stream: any append to a stream you read forces another attempt, whether or not
-the new event matters to your decision.
+stream: a change between read and append can force another attempt even if
+the new event does not matter to your decision.
 [Concurrency and retries](../concepts/concurrency.md) gives the retry defaults
 and what happens when they run out.
 
@@ -343,10 +343,11 @@ order projections deliver.
 EventCore is at version 3.1.
 [Experimental features](../experimental/overview.md) are outside the stable
 API's compatibility promise. The `backend_contract_tests!` macro in
-`eventcore-testing` runs the same 30 tests against all four backends
-(in-memory, SQLite, PostgreSQL and file), including a test for selected
-payloads that fail to decode. The suite never runs two appends at once, so it
-does not test that a backend's version check is atomic ([#108]).
+`eventcore-testing` runs the same 31 tests against all four backends
+(in-memory, SQLite, PostgreSQL and file), including checks for stale versions
+on empty appends and selected payloads that fail to decode. The suite never
+runs two appends at once, so it does not test that a backend's version check
+is atomic ([#108]).
 The contribution rules require zero surviving mutants under `cargo mutants`,
 which CI runs on release pull requests. The sources need Rust 1.88, which no crate declares as its
 `rust-version` ([#109]). Known defects are tracked as
@@ -364,12 +365,10 @@ links the issue wherever it describes the behavior.
 [`StreamResolver`]: https://docs.rs/eventcore/latest/eventcore/trait.StreamResolver.html
 [`Event::event_type_name`]: https://docs.rs/eventcore/latest/eventcore/trait.Event.html#tymethod.event_type_name
 [`TestScenario`]: https://docs.rs/eventcore-testing/latest/eventcore_testing/struct.TestScenario.html
-[#58]: https://github.com/jwilger/eventcore/issues/58
 [#64]: https://github.com/jwilger/eventcore/issues/64
 [#67]: https://github.com/jwilger/eventcore/issues/67
 [#68]: https://github.com/jwilger/eventcore/issues/68
 [#69]: https://github.com/jwilger/eventcore/issues/69
-[#72]: https://github.com/jwilger/eventcore/issues/72
 [#79]: https://github.com/jwilger/eventcore/issues/79
 [#89]: https://github.com/jwilger/eventcore/issues/89
 [#108]: https://github.com/jwilger/eventcore/issues/108

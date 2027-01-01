@@ -189,12 +189,10 @@ broken rule. The test runs two passes and expects one reservation:
 {{#include ../../../../eventcore-examples/tests/guide_coming_from/reserve_copy.rs:automation_test}}
 ```
 
-On the SQLite, PostgreSQL and file stores, a command that returns no events is
-not version-checked, a known defect ([#58]) that
-[How a command executes](../concepts/command-execution.md#commands-that-emit-nothing)
-explains. For `ReserveCopy` it means that a return or a hold that lands while
-the command is deciding "nothing to do" goes unnoticed by that run. The event
-puts the copy on the to-do list, and the next pass reserves it.
+Even "nothing to do" is a decision. If a return lands between the read and
+the [empty append](../concepts/command-execution.md#commands-that-emit-nothing),
+the version check catches it and `execute` retries under the usual policy.
+A return that lands after the check is work for the next pass.
 
 An automation is the right pattern when the reaction depends on something
 outside the triggering command's boundary, such as time passing or another
@@ -285,4 +283,3 @@ compatibility guarantee; see
 [`Projector`]: https://docs.rs/eventcore/latest/eventcore/trait.Projector.html
 [`run_projection`]: https://docs.rs/eventcore/latest/eventcore/fn.run_projection.html
 [`TestScenario`]: https://docs.rs/eventcore-testing/latest/eventcore_testing/struct.TestScenario.html
-[#58]: https://github.com/jwilger/eventcore/issues/58

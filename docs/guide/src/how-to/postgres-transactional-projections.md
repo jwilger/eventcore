@@ -111,7 +111,7 @@ schema, then grant the application role the following before any process
 appends again. The tables named here exist only once the source migration
 has run. The migration installs a trigger that runs as the appending role, so every process that appends
 events needs these grants, whether or not it runs a projector. Without them
-every append fails with `StoreFailure`.
+every event insert fails with `StoreFailure`.
 
 ```sql
 {{#include ../../../../eventcore-examples/tests/guide_backends/grants.sql:projection_source}}
@@ -157,8 +157,9 @@ streams, such as one that expects `MemberJoined` on `member-12` before a
 `CopyLent` naming that member on `copy-7`, must tolerate that for the
 backfilled part.
 
-After the migration, every append also locks a single row, the delivery
-frontier, from its insert until its commit. That makes delivery positions
+After the migration, every nonempty append also locks a single row, the
+delivery frontier, from its first insert until its commit. Empty appends
+check stream versions without locking the frontier. That makes delivery positions
 follow commit order without gaps, and it makes appends to unrelated streams,
 which otherwise commit in parallel, wait for each other at that point. At a
 write rate where that might matter, measure before you adopt transactional

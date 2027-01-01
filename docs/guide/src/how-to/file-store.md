@@ -82,11 +82,10 @@ library/
 
 Each append that carries events produces exactly one file in `events/`,
 named after a fresh UUIDv7, however many streams it writes to, and the file
-appears by a rename, so a multi-stream write is whole or absent. A command that emits no events writes
-nothing, and its expected versions are not checked, a known defect
-([#58](https://github.com/jwilger/eventcore/issues/58);
-[Commands that emit nothing](../concepts/command-execution.md#commands-that-emit-nothing)
-gives the consequences).
+appears by a rename, so a multi-stream write is whole or absent. An append
+[without events](../concepts/command-execution.md#commands-that-emit-nothing)
+checks every expected version against this clone's history but creates no
+transaction file.
 
 The file is JSON Lines. Its first line is a header that names the clone that
 wrote it by its replica identity, the transactions that were the newest

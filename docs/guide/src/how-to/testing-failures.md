@@ -158,13 +158,15 @@ on the schedule: which three loans commit differs from run to run. A loser
 here is refused by the rule and does not run out of retries, because each
 retry reads the loans that beat it.
 
-The in-memory store is enough for this, because every backend checks stream
-versions atomically when an append carries events. An append with no events
-is checked only by the in-memory store, a known defect
-([#58](https://github.com/jwilger/eventcore/issues/58)), so a command that
-decides to record nothing is guarded in this test and not on a durable
-backend. For a backend's own locking, run the test against that backend; on
-SQLite, expect a race lost between two connections to surface as
+The in-memory store is enough to test the rule. All four backends check
+every expected version even on an empty append. To test a decision that
+records nothing, use `RacingStore` to change a stream just before that
+check. For a no-op or a refusal after reading multiple distinct streams,
+assert that the retry decides from the new state. A single-stream refusal
+makes no append, so it will not trigger the rival write.
+
+For a backend's own locking, run the test against that backend. On SQLite,
+expect a race lost between two connections to surface as
 `StoreFailure` ([#88](https://github.com/jwilger/eventcore/issues/88)).
 
 ## Test a projector's failure strategy

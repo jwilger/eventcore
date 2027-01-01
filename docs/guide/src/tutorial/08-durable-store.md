@@ -89,12 +89,9 @@ before that event. Read [Evolve event schemas](../how-to/schema-evolution.md)
 before changing an event that has been stored, and treat the string returned by
 `event_type_name` as permanent.
 
-A command that records nothing is no longer version-checked
-([#58](https://github.com/jwilger/eventcore/issues/58)). `ReserveCopy` is such
-a command, and [Automations](06-automations.md#a-command-that-is-safe-to-repeat)
-explained why its automation tolerates that. Commands that record at least
-one event get the atomic append and the version check you have relied on
-throughout.
+The version check works as it did in memory. Even when `ReserveCopy` finds
+[nothing to reserve](06-automations.md#a-command-that-is-safe-to-repeat),
+SQLite checks the copy's version before reporting success.
 
 A database file must be opened once. The version check works between commands
 that share one `SqliteEventStore` value. Two values on the same file, in one

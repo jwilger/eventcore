@@ -66,12 +66,16 @@ Complete execution follows a structured multi-phase pattern:
 - Invoke CommandLogic::handle with reconstructed state
 - Business logic validates rules and produces events
 - Events prepared but not yet committed
+- A single-stream refusal returns immediately. A refusal based on multiple
+  distinct streams proceeds to Phase 5 with no events, just like a successful
+  no-op. This prevents a decision based on reads that never coexisted.
 
 **Phase 5 - Atomic Write with Version Check:**
 
 - Attempt EventStore::append with expected versions
 - Backend verifies ALL stream versions match expectations atomically
-- Success: events committed, execution complete
+- Success: events committed, or the empty append confirmed all versions.
+  Return the original decision, including any typed refusal.
 - ConcurrencyError: proceed to retry logic
 - Other error: propagate immediately (no retry)
 
@@ -125,7 +129,9 @@ Executor distinguishes error categories per ADR-004:
 - ValidationError: Invalid command data
 - CommandError::BusinessRuleViolation: Business logic rejection
 - EventStoreError::Permanent: Non-retriable storage failures
-- Propagate immediately to caller, no retry attempts
+- Do not retry the refusal itself. A conflict in Phase 5 discards an
+  unverified refusal and retries the whole attempt. Other validation-store
+  failures take precedence over that refusal. See [ADR-007](ADR-007-optimistic-concurrency-control.md).
 
 **6. Configuration and Extensibility**
 

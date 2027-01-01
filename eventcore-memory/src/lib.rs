@@ -319,9 +319,8 @@ impl EventStore for InMemoryEventStore {
     /// check and the write happen under one lock, so no other append can come
     /// between them.
     ///
-    /// The check also runs when `writes` contains no events. The SQLite,
-    /// PostgreSQL and file backends skip it in that case ([#58](https://github.com/jwilger/eventcore/issues/58)), so a
-    /// command that emits nothing can be retried here and succeed there.
+    /// The check also runs when `writes` contains no events, as on the
+    /// durable backends.
     ///
     /// Each event receives a UUIDv7 as its position in the global order that
     /// [`read_events`](EventReader::read_events) follows.

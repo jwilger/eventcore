@@ -258,12 +258,12 @@ behind the design are recorded in [`docs/adr`](docs/adr/README.md).
 ## Status
 
 EventCore is at version 3.1 and follows semantic versioning. All four stores
-pass the same contract test suite.
+pass the same contract test suite. On `main`, even a command that emits no
+events checks its read versions. A refusal based on multiple streams also
+checks them together before returning the error. See
+[command execution](docs/guide/src/concepts/command-execution.md).
 
-It also has known defects, and some change what you can rely on. For example,
-on the three durable stores a command that emits no events is not checked
-against concurrent changes
-([#58](https://github.com/jwilger/eventcore/issues/58)), and merging in the
+Some known defects change what you can rely on. For example, merging in the
 file store has defects that
 [its chapter](docs/guide/src/how-to/file-store.md#merge-two-clones) describes.
 Every known defect is tracked in the

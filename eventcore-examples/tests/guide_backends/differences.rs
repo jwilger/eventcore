@@ -1,5 +1,4 @@
-//! The behavioral difference "Choose a backend" warns about: what a store
-//! does with a command that read stale state and then recorded nothing.
+//! Every backend must reject a stale decision even if it records nothing.
 
 use eventcore::sqlite::SqliteEventStore;
 use eventcore::{RetryPolicy, execute};
@@ -33,7 +32,7 @@ pub(crate) async fn append_nothing_after_a_stale_read<S: EventStore>(
 }
 // ANCHOR_END: stale_no_op
 
-fn is_version_conflict(result: &Result<(), Box<dyn std::error::Error>>) -> bool {
+pub(crate) fn is_version_conflict(result: &Result<(), Box<dyn std::error::Error>>) -> bool {
     result.as_ref().is_err_and(|error| {
         matches!(
             error.downcast_ref::<EventStoreError>(),
@@ -52,25 +51,32 @@ async fn the_memory_store_rejects_a_stale_read_that_records_nothing() {
 }
 
 #[tokio::test]
-async fn sqlite_accepts_a_stale_read_that_records_nothing() -> Result<(), Box<dyn std::error::Error>>
+async fn sqlite_rejects_a_stale_read_that_records_nothing() -> Result<(), Box<dyn std::error::Error>>
 {
     let store = SqliteEventStore::in_memory()?;
     store.migrate().await?;
 
     let result = append_nothing_after_a_stale_read(&store).await;
 
-    assert!(result.is_ok());
+    assert!(is_version_conflict(&result));
     Ok(())
 }
 
 #[tokio::test]
-async fn the_file_store_accepts_a_stale_read_that_records_nothing()
+async fn the_file_store_rejects_a_stale_read_that_records_nothing()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let store = FileEventStore::open(directory.path())?;
 
     let result = append_nothing_after_a_stale_read(&store).await;
 
-    assert!(result.is_ok());
+    assert!(is_version_conflict(&result));
+    // A successful check also leaves just the original transaction file.
+    let current = StreamWrites::new().register_stream(copy_stream("7"), StreamVersion::new(1))?;
+    let _ = store.append_events(current).await?;
+    assert_eq!(
+        std::fs::read_dir(directory.path().join("events"))?.count(),
+        1
+    );
     Ok(())
 }

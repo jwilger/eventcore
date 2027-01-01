@@ -42,8 +42,9 @@ pub struct BusinessRuleMessage(String);
 ///
 /// The executor retries one condition only, a version conflict reported by
 /// the append, and reports it as `ConcurrencyError` once the retry policy is
-/// exhausted. Every other error ends the execution at once. When the error
-/// arose before the append, nothing was written.
+/// exhausted. An empty append checks a no-op or a multi-stream refusal;
+/// a conflict there also discards the decision. Other store errors end
+/// execution immediately.
 ///
 /// The guide chapter
 /// [Errors](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/errors.md)
@@ -91,8 +92,9 @@ pub enum CommandError {
     /// [`handle`](crate::CommandLogic::handle) to say no. The boxed value is
     /// the application's own error, or a [`BusinessRuleMessage`] when the
     /// refusal was built from a string, and the variant displays as that
-    /// error's message with no prefix. The executor returns it without a
-    /// retry and nothing is written. Show the reason to whoever issued the
+    /// error's message with no prefix. A refusal records no events. For a
+    /// multi-stream decision the executor returns it only after validating
+    /// the versions it read. Show the reason to whoever issued the
     /// command, and use `downcast_ref` on the box to recover a typed error.
     #[error(transparent)]
     BusinessRuleViolation(Box<dyn std::error::Error + Send + Sync>),

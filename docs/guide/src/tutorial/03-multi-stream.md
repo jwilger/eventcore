@@ -150,7 +150,10 @@ has no objection; the member's history does. Add to `src/lending_test.rs`:
 ```
 
 The same holds the other way round: when the copy is out, the member's stream
-is left alone.
+is left alone. Since `LendCopy` read two streams, `execute` checks both
+versions before returning either refusal. It does that with an *empty
+append*: the store compares the versions but records no events. With just
+one stream, as in `AcquireCopy`, a refusal goes straight back to the caller.
 
 ## Two desks at once
 

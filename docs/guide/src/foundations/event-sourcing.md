@@ -112,9 +112,9 @@ for something to happen, and it can be refused.
 Handling a command takes three steps:
 
 1. Read the relevant history and fold it into the state the decision needs.
-2. Decide. Either the request breaks a rule and is refused, or it is accepted
-   and the decision produces one or more new events.
-3. Append those events to their streams.
+2. Decide. Either the request breaks a rule and is refused, or it is accepted.
+   An accepted request can produce new events or find nothing left to do.
+3. Append any new events to their streams.
 
 For `LendCopy` on copy 7, step 1 folds `copy-7` into "out", and step 2 refuses:
 a copy that is out cannot be lent. Nothing is appended.
@@ -362,8 +362,11 @@ streams stay small: a loan to member 12 conflicts only with other activity on
 that member or that copy.
 
 The version check covers every stream the decision read, including one it
-appends nothing to. A command that only needs to confirm something about a
-stream is still protected against that stream changing under it.
+appends nothing to. EventCore makes the check even when a command succeeds
+without recording an event. It also checks a refusal if the command read
+several streams. Otherwise a loan recorded between two reads could leave the
+desk seeing the copy still on the shelf but the loan already on the member's
+record. If the command read just one stream, a refusal needs no second check.
 
 Sometimes the set of streams is not known when the command arrives. When a book
 comes back, the desk scans a barcode and knows only the copy; which member
