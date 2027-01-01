@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
-use eventcore_fs::{FileEventStore, FsConfig, FsyncPolicy, TransactionId};
+use eventcore_fs::{FileEventStore, FsConfig, FsEventStoreError, FsyncPolicy, TransactionId};
 use eventcore_types::{Event, EventStore, StreamId, StreamVersion, StreamWrites, collect_events};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
@@ -60,6 +60,33 @@ fn transaction_files(events_dir: &Path) -> Vec<PathBuf> {
 fn transaction_id_of(path: &Path) -> TransactionId {
     let stem = path.file_stem().and_then(|s| s.to_str()).expect("stem");
     TransactionId::new(Uuid::parse_str(stem).expect("uuid stem"))
+}
+
+#[tokio::test]
+async fn open_reports_a_parent_cycle_instead_of_returning_partial_history() {
+    // Given one valid root and a second transaction with a circular parent link
+    let dir = TempDir::new().expect("temp dir");
+    let account = StreamId::try_new("account-1").expect("stream id");
+    {
+        let store = FileEventStore::open(dir.path()).expect("open");
+        append(&store, &account, 0, "root").await;
+        append(&store, &account, 1, "child").await;
+    }
+    let files = transaction_files(&dir.path().join("events"));
+    let child = &files[1];
+    let contents = std::fs::read_to_string(child).expect("read transaction");
+    let cycle = contents.replace(
+        &transaction_id_of(&files[0]).to_string(),
+        &transaction_id_of(child).to_string(),
+    );
+    std::fs::write(child, cycle).expect("change parent");
+
+    // When reopening the store, even the valid prefix must not be served
+    let result = FileEventStore::open(dir.path());
+    // Then the caller can distinguish an invalid graph from missing parents
+    assert!(
+        matches!(result, Err(FsEventStoreError::Corrupted { detail, .. }) if detail.contains("cycle"))
+    );
 }
 
 #[tokio::test]

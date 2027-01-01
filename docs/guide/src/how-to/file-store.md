@@ -406,10 +406,12 @@ history. In one measurement a clone that had written 500 transactions waited
 known defect ([#140](https://github.com/jwilger/eventcore/issues/140)). Until it is fixed, plan for no
 more than a few thousand commands from each clone in a store you merge.
 
-Opening has a ceiling of its own. `open` walks each transaction's ancestors
-recursively, and in a release build it overflowed the stack and aborted the
-process between 20,000 and 30,000 transactions when called on a Tokio worker
-thread ([#139](https://github.com/jwilger/eventcore/issues/139)).
+`open` processes the transaction history one depth at a time. A long chain
+no longer requires a larger thread stack. When `status` succeeds,
+`store.status()?.dangling()` lists missing parents. A replica identity conflict
+can prevent that check. A cycle has no valid order, so `open` returns
+`FsEventStoreError::Corrupted` instead of serving a partial history.
+Restore the affected transaction files from a known-good copy.
 
 A directory has one writer at a time, and every append takes a single lock,
 so the store offers no write concurrency.

@@ -36,8 +36,9 @@ pub enum FsEventStoreError {
     /// A file the store depends on does not have the expected content.
     ///
     /// Raised when a transaction file, the replica identity or the ingestion
-    /// log does not parse. Restore the named file from git history or a
-    /// backup. A line of `index/ingestion.log` cut short by a crash raises
+    /// log does not parse. A cycle in the transaction graph names the
+    /// `events/` directory instead of one file. Restore the affected files from
+    /// git history or a backup. A line of `index/ingestion.log` cut short by a crash raises
     /// this too ([#138](https://github.com/jwilger/eventcore/issues/138)). The files under `index/` can be deleted and are
     /// rebuilt, but the rebuilt order renumbers every position
     /// ([#137](https://github.com/jwilger/eventcore/issues/137)), so delete `checkpoints/` with them and let every projector

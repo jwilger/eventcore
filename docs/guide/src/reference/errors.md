@@ -244,7 +244,7 @@ None of these errors is retried.
 | --- | --- | --- | --- |
 | [`FsEventStoreError`](https://docs.rs/eventcore-fs/3.1.0/eventcore_fs/enum.FsEventStoreError.html) | `InitFailed { path, source }` | The store directory could not be created or read | Check the path and permissions |
 | `FsEventStoreError` | `StoreLocked { path }` | Another process or handle holds the store's root lock | Share one `FileEventStore` for the root instead of opening a second |
-| `FsEventStoreError` | `Corrupted { path, detail }` | A persisted file could not be parsed | Read the named file and restore it from a backup or from `git` history |
+| `FsEventStoreError` | `Corrupted { path, detail }` | At open, a persisted file could not be parsed or transaction parents form a cycle | Restore the affected files from a backup or `git` history. A cycle names the `events/` directory |
 | `FsEventStoreError` | `ReplicaIdentityConflict { first, second, replica_id }` | Two concurrent transactions carry the same replica ID. A directory copied with its identity is one cause. Two known defects are others: `reconcile` can write merge transactions that collide ([#102]), and two git branches written in one clone collide when merged ([#103]) | Follow [Replica identity and copied directories](../how-to/file-store.md#replica-identity-and-copied-directories) |
 | [`FsCheckpointError`](https://docs.rs/eventcore-fs/3.1.0/eventcore_fs/enum.FsCheckpointError.html) | `Io(std::io::Error)` | A filesystem operation failed | Check the path and permissions |
 | `FsCheckpointError` | `Corrupted { path, detail }` | A checkpoint file holds an unparseable position | Repair or remove the checkpoint file. Removing it makes the projector start from the beginning |

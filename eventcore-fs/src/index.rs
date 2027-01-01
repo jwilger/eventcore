@@ -62,54 +62,48 @@ impl Index {
     }
 }
 
-/// Compute the number of ancestor transactions reachable via parent pointers.
-/// In single-writer mode (a chain) this is a strictly increasing total order.
-fn transaction_depth(
-    id: Uuid,
-    headers: &HashMap<Uuid, TransactionHeader>,
-    memo: &mut HashMap<Uuid, usize>,
-) -> usize {
-    if let Some(depth) = memo.get(&id) {
-        return *depth;
+/// Kahn's algorithm, one depth at a time. A child becomes ready in the
+/// layer after its deepest known parent. Missing links are reported separately
+/// by `status`; a cycle among known transactions has no canonical order.
+fn linearize(headers: &HashMap<Uuid, TransactionHeader>) -> Option<Vec<Uuid>> {
+    let mut children: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    let mut remaining = HashMap::new();
+    let mut ready = Vec::new();
+    for (&id, header) in headers {
+        let mut count = 0usize;
+        for parent in &header.parent_transaction_ids {
+            if headers.contains_key(parent) {
+                children.entry(*parent).or_default().push(id);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            ready.push(id);
+        } else {
+            let _ = remaining.insert(id, count);
+        }
     }
-    let depth = match headers.get(&id) {
-        None => 0,
-        Some(header) => {
-            let mut best = 0;
-            for parent in &header.parent_transaction_ids {
-                if headers.contains_key(parent) {
-                    best = best.max(transaction_depth(*parent, headers, memo) + 1);
+
+    let mut order = Vec::with_capacity(headers.len());
+    let mut next = Vec::new();
+    while !ready.is_empty() {
+        ready.sort_unstable_by_key(|id| {
+            let header = &headers[id];
+            (&header.created_at, header.replica_id, *id)
+        });
+        for id in ready.drain(..) {
+            order.push(id);
+            for child in children.get(&id).into_iter().flatten() {
+                let count = remaining.get_mut(child).expect("child has a known parent");
+                *count -= 1;
+                if *count == 0 {
+                    next.push(*child);
                 }
             }
-            best
         }
-    };
-    let _ = memo.insert(id, depth);
-    depth
-}
-
-/// Order transactions into the canonical linear sequence.
-///
-/// Transactions are sorted by ancestor depth (so every parent precedes its
-/// children — `depth(child) >= depth(parent) + 1` makes depth-order a valid
-/// topological order), with concurrent transactions (equal depth) broken by
-/// the deterministic tuple `(created_at, replica_id, transaction_id)`. Every
-/// component is an immutable recorded value, so all replicas holding the same
-/// file set compute the identical order (ADR-0039 convergence guarantee).
-fn linearize(headers: &HashMap<Uuid, TransactionHeader>) -> Vec<Uuid> {
-    let mut memo: HashMap<Uuid, usize> = HashMap::new();
-    let mut keyed: Vec<(Uuid, (usize, String, Uuid, Uuid))> = headers
-        .iter()
-        .map(|(id, header)| {
-            let depth = transaction_depth(*id, headers, &mut memo);
-            (
-                *id,
-                (depth, header.created_at.clone(), header.replica_id, *id),
-            )
-        })
-        .collect();
-    keyed.sort_by(|(_, left), (_, right)| left.cmp(right));
-    keyed.into_iter().map(|(id, _)| id).collect()
+        std::mem::swap(&mut ready, &mut next);
+    }
+    (order.len() == headers.len()).then_some(order)
 }
 
 /// The tip transactions are those no other transaction lists as a parent.
@@ -132,7 +126,7 @@ pub(crate) fn compute_tips(headers: &HashMap<Uuid, TransactionHeader>) -> Vec<Uu
 fn build_index(
     transactions: Vec<(TransactionHeader, Vec<EventEnvelope>)>,
     mut log: IngestionLog,
-) -> (Index, Vec<(Uuid, u64)>) {
+) -> Option<(Index, Vec<(Uuid, u64)>)> {
     let mut headers: HashMap<Uuid, TransactionHeader> = HashMap::new();
     let mut events_by_txn: HashMap<Uuid, Vec<EventEnvelope>> = HashMap::new();
     for (header, events) in transactions {
@@ -141,7 +135,7 @@ fn build_index(
         let _ = events_by_txn.insert(id, events);
     }
 
-    let order = linearize(&headers);
+    let order = linearize(&headers)?;
     let tips = compute_tips(&headers);
 
     // Walk events in canonical order to build the per-stream canonical view and
@@ -181,7 +175,7 @@ fn build_index(
     // events in the order this replica became aware of them.
     positioned.sort_by_key(|(position, _)| *position);
 
-    (
+    Some((
         Index {
             headers,
             by_ingestion: positioned,
@@ -191,7 +185,7 @@ fn build_index(
             integrity_failures: Vec::new(),
         },
         new_entries,
-    )
+    ))
 }
 
 /// Build event envelopes and their index entries for a transaction, assigning
@@ -257,7 +251,11 @@ pub(crate) fn scan_index(roots: &Roots) -> Result<Index, FsEventStoreError> {
         }
     }
     let log = IngestionLog::load(roots)?;
-    let (mut index, new_entries) = build_index(transactions, log);
+    let (mut index, new_entries) =
+        build_index(transactions, log).ok_or_else(|| FsEventStoreError::Corrupted {
+            path: roots.events.clone(),
+            detail: "cycle in transaction parent links".to_owned(),
+        })?;
     index.log.persist(roots, &new_entries)?;
     index.integrity_failures = integrity_failures;
     Ok(index)

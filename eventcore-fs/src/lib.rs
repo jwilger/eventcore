@@ -53,9 +53,8 @@
 //! transactions waited 1.5 seconds for `status`, 15 seconds at 1,000 and 81
 //! seconds at 2,000 ([#140](https://github.com/jwilger/eventcore/issues/140)). A store you merge is
 //! therefore practical up to a few thousand commands for each clone.
-//! Opening a store also has a ceiling: past a few tens of thousands of
-//! transactions [`FileEventStore::open`] can overflow the stack
-//! ([#139](https://github.com/jwilger/eventcore/issues/139)).
+//! Opening the store orders transactions iteratively, without a stack frame
+//! per ancestor.
 //!
 //! Merging is the reason to choose this store, and it has tracked defects that
 //! decide how you may merge. Read [Merging clones](#merging-clones) before you
@@ -322,10 +321,8 @@ impl FileEventStore {
     /// `git pull`, are not seen until the store is opened again
     /// ([#80](https://github.com/jwilger/eventcore/issues/80)).
     ///
-    /// Opening walks each transaction's ancestors recursively, and a long
-    /// enough history overflows the stack and aborts the process: in a release
-    /// build, between 20,000 and 30,000 transactions on a Tokio worker thread
-    /// ([#139](https://github.com/jwilger/eventcore/issues/139)).
+    /// Opening orders transactions by depth, counting only known parents.
+    /// Missing parents appear in [`StoreStatus::dangling`].
     ///
     /// # Errors
     ///
@@ -334,7 +331,8 @@ impl FileEventStore {
     /// - [`FsEventStoreError::InitFailed`] if a directory or file cannot be
     ///   created, read or locked.
     /// - [`FsEventStoreError::Corrupted`] if a transaction file, the replica
-    ///   identity or the ingestion log does not parse. A transaction file
+    ///   identity or the ingestion log does not parse, or if transaction
+    ///   parent links form a cycle. A transaction file
     ///   whose events merely fail their hash does not fail `open`; it is
     ///   reported by [`StoreStatus::integrity_failures`].
     ///
