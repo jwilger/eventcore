@@ -18,13 +18,16 @@
 //! - **Durability.** An append returns after SQLite has committed its
 //!   transaction. [`SqliteEventStore::new`] switches the file to write-ahead
 //!   logging and leaves SQLite's `synchronous` setting at its default.
-//! - **One process, one store value per file.** A second connection to the same
-//!   file, from this process or another, keeps the database intact but breaks
-//!   two things. An append that loses a race with the other connection fails
-//!   with [`EventStoreError::StoreFailure`], which `execute` does not retry,
-//!   where a version conflict would have been retried ([#88](https://github.com/jwilger/eventcore/issues/88)). And
-//!   projector leadership is a set in the store value's memory, so each store
-//!   value runs every projector ([#68](https://github.com/jwilger/eventcore/issues/68)).
+//! - **Share one store for writes.** An append that loses a race with another
+//!   connection can fail with [`EventStoreError::StoreFailure`], which `execute`
+//!   does not retry ([#88](https://github.com/jwilger/eventcore/issues/88)).
+//! - **Projector leadership.** File stores exclude other store values and
+//!   processes opening the same canonical path on one machine. Each projector
+//!   takes an OS advisory lock in `<database>.eventcore-locks/`. Keep this
+//!   directory writable and never remove or replace it or its files while
+//!   running. Use one path, not hard links or alternate mounts. Upgrade all
+//!   runners first: 3.1.0 did not take these locks. Private in-memory stores
+//!   coordinate only runners sharing that store.
 //! - **Checkpoints and snapshots** are rows in the same file as the events and
 //!   last as long as the file does.
 //! - **Stored events are not protected from edits.** The schema has no triggers
@@ -134,6 +137,8 @@
 //! backends.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -153,6 +158,7 @@ use eventcore_types::{
 pub use rusqlite;
 use rusqlite::OptionalExtension;
 use rusqlite::{params, params_from_iter};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::Mutex;
 use tracing::{error, info, instrument, warn};
@@ -230,8 +236,8 @@ pub enum SqliteCheckpointError {
 /// Error returned by the SQLite [`ProjectorCoordinator`] implementations.
 #[derive(Debug, Error)]
 pub enum SqliteCoordinationError {
-    /// A guard for `subscription_name` is alive on the same store or
-    /// coordinator value, so that projector is already running.
+    /// A guard for `subscription_name` is alive on the same database file
+    /// or local coordinator, so that projector is already running.
     ///
     /// This is the expected result of starting a projector twice. Leave the
     /// running projector alone, or try again after its guard has been dropped.
@@ -242,6 +248,11 @@ pub enum SqliteCoordinationError {
         /// The projector name whose leadership is held.
         subscription_name: String,
     },
+
+    /// The file lock could not be set up or requested. Check the database
+    /// path, directory permissions and support for local advisory locks.
+    #[error("SQLite projector lock failed: {0}")]
+    Io(#[from] io::Error),
 
     /// A thread panicked while holding the lock that guards the leadership set.
     ///
@@ -438,6 +449,38 @@ fn checkpoint_save(
 // Shared coordination helpers
 // ---------------------------------------------------------------------------
 
+enum Coordination {
+    Local(SqliteProjectorCoordinator),
+    File(PathBuf),
+    UnknownPath,
+}
+
+fn acquire_file_lock(
+    database: PathBuf,
+    name: String,
+) -> Result<SqliteCoordinationGuard, SqliteCoordinationError> {
+    let mut directory = database.canonicalize()?.into_os_string();
+    directory.push(".eventcore-locks");
+    fs::create_dir_all(&directory)?;
+    // A name is arbitrary UTF-8, not a path component. Use a stable, bounded
+    // filename across processes, including on case-insensitive filesystems.
+    let path = PathBuf::from(directory).join(format!("{:x}.lock", Sha256::digest(name.as_bytes())));
+    let file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    match fs4::FileExt::try_lock(&file) {
+        Ok(()) => Ok(SqliteCoordinationGuard {
+            _lock: Leadership::File(file),
+        }),
+        Err(fs4::TryLockError::WouldBlock) => Err(SqliteCoordinationError::LeadershipNotAcquired {
+            subscription_name: name,
+        }),
+        Err(fs4::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
 fn try_acquire_lock(
     locks: &std::sync::RwLock<HashSet<String>>,
     subscription_name: &str,
@@ -474,13 +517,12 @@ fn try_acquire_lock(
 /// except the constructors runs its SQL on Tokio's blocking thread pool and so
 /// needs a Tokio runtime.
 ///
-/// All operations share one connection and take turns on it. Open each database
-/// file through exactly one store value in exactly one process; the
-/// [crate documentation](crate#what-it-guarantees) lists what goes wrong
-/// otherwise.
+/// Database operations take turns on the connection. Share one store for
+/// writes; [projector locks](crate#what-it-guarantees) coordinate independent
+/// openers of a file but do not serialize their appends.
 pub struct SqliteEventStore {
     conn: Arc<Mutex<rusqlite::Connection>>,
-    locks: Arc<std::sync::RwLock<HashSet<String>>>,
+    coordination: Coordination,
 }
 
 impl std::fmt::Debug for SqliteEventStore {
@@ -522,10 +564,7 @@ impl SqliteEventStore {
     /// ```
     pub fn new(config: SqliteConfig) -> Result<Self, SqliteEventStoreError> {
         let conn = open_connection(&config.path, config.encryption_key.as_deref())?;
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-            locks: Arc::new(std::sync::RwLock::new(HashSet::new())),
-        })
+        Ok(Self::from_connection(conn))
     }
 
     /// Opens a private in-memory database that is discarded when the store is
@@ -541,11 +580,7 @@ impl SqliteEventStore {
     /// Returns [`SqliteEventStoreError::ConnectionFailed`] if SQLite cannot
     /// create the database.
     pub fn in_memory() -> Result<Self, SqliteEventStoreError> {
-        let conn = open_in_memory_connection()?;
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-            locks: Arc::new(std::sync::RwLock::new(HashSet::new())),
-        })
+        Ok(Self::from_connection(open_in_memory_connection()?))
     }
 
     /// Wraps a connection that you opened and configured.
@@ -572,9 +607,15 @@ impl SqliteEventStore {
     /// # }
     /// ```
     pub fn from_connection(conn: rusqlite::Connection) -> Self {
+        // Use SQLite's resolved main filename, not a possibly relative path or URI.
+        let coordination = match conn.path() {
+            Some("") => Coordination::Local(SqliteProjectorCoordinator::new()),
+            Some(path) => Coordination::File(PathBuf::from(path)),
+            None => Coordination::UnknownPath,
+        };
         Self {
             conn: Arc::new(Mutex::new(conn)),
-            locks: Arc::new(std::sync::RwLock::new(HashSet::new())),
+            coordination,
         }
     }
 
@@ -1280,33 +1321,39 @@ impl CheckpointStore for SqliteEventStore {
     }
 }
 
-/// Grants leadership for a projector name to one caller per store value.
-///
-/// The leadership set lives in this store value's memory and not in the
-/// database. A second `SqliteEventStore` on the same file, in this process or
-/// another, grants leadership for the same name independently, so both run the
-/// projector ([#68](https://github.com/jwilger/eventcore/issues/68)).
+/// Grants leadership per projector name across processes opening the same
+/// canonical local database path. For temporary or in-memory databases, only
+/// callers sharing this store value participate. This includes connections to
+/// named shared-memory databases: share one store for those. A file path
+/// SQLite cannot report as UTF-8 (including non-UTF-8 Unix paths) fails
+/// acquisition with [`SqliteCoordinationError::Io`].
 impl ProjectorCoordinator for SqliteEventStore {
     type Error = SqliteCoordinationError;
     type Guard = SqliteCoordinationGuard;
 
-    /// Takes leadership for `subscription_name` if nobody holds it on this
-    /// store value, without waiting and without touching the database.
-    ///
-    /// Leadership lasts until the returned guard is dropped.
+    /// Tries once without waiting for another leader. File stores use Tokio's
+    /// blocking pool to open and lock a sidecar, not a SQLite transaction.
     ///
     /// # Errors
     ///
-    /// [`SqliteCoordinationError::LeadershipNotAcquired`] if a guard for the
-    /// same name is alive, and [`SqliteCoordinationError::LockPoisoned`] if a
-    /// thread panicked while holding the leadership set's lock.
+    /// [`SqliteCoordinationError::LeadershipNotAcquired`] on contention,
+    /// [`SqliteCoordinationError::Io`] if the file lock cannot be requested,
+    /// or [`SqliteCoordinationError::LockPoisoned`] for a poisoned local set.
     #[instrument(name = "sqlite.coordinator.try_acquire", skip(self))]
     async fn try_acquire(&self, subscription_name: &str) -> Result<Self::Guard, Self::Error> {
-        try_acquire_lock(&self.locks, subscription_name)?;
-        Ok(SqliteCoordinationGuard {
-            subscription_name: subscription_name.to_string(),
-            locks: Arc::clone(&self.locks),
-        })
+        match &self.coordination {
+            Coordination::Local(local) => local.try_acquire(subscription_name).await,
+            Coordination::File(database) => {
+                let path = database.clone();
+                let name = subscription_name.to_owned();
+                tokio::task::spawn_blocking(move || acquire_file_lock(path, name))
+                    .await
+                    .map_err(io::Error::other)?
+            }
+            Coordination::UnknownPath => {
+                Err(io::Error::other("SQLite did not provide a usable main database path").into())
+            }
+        }
     }
 }
 
@@ -1318,24 +1365,45 @@ impl ProjectorCoordinator for SqliteEventStore {
 /// [`ProjectorCoordinator::try_acquire`] implementations.
 ///
 /// Dropping the guard releases leadership synchronously, with no need for an
-/// async runtime. If the leadership set's lock is poisoned at that moment the
-/// release is skipped and logged as an error, and the name stays taken on that
-/// store or coordinator value.
+/// async runtime. The guard unlocks explicitly and leaves the empty file in
+/// place. An unlock failure is logged; OS cleanup on close or process death
+/// can take time. A poisoned local set prevents release and is logged.
 #[derive(Debug)]
 pub struct SqliteCoordinationGuard {
-    subscription_name: String,
-    locks: Arc<std::sync::RwLock<HashSet<String>>>,
+    _lock: Leadership,
 }
 
-impl Drop for SqliteCoordinationGuard {
+#[derive(Debug)]
+enum Leadership {
+    File(File),
+    Local {
+        subscription_name: String,
+        locks: Arc<std::sync::RwLock<HashSet<String>>>,
+    },
+}
+
+impl Drop for Leadership {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.locks.write() {
-            let _ = guard.remove(&self.subscription_name);
-        } else {
-            error!(
-                subscription = %self.subscription_name,
-                "[sqlite.coordination_guard] lock poisoned, cannot release leadership"
-            );
+        match self {
+            Self::File(file) => {
+                // Closing the handle alone can defer unlock on Windows.
+                if let Err(error) = fs4::FileExt::unlock(file) {
+                    error!(%error, "[sqlite.coordination_guard] failed to unlock projector file");
+                }
+            }
+            Self::Local {
+                subscription_name,
+                locks,
+            } => {
+                if let Ok(mut guard) = locks.write() {
+                    let _ = guard.remove(subscription_name);
+                } else {
+                    error!(
+                        subscription = %subscription_name,
+                        "[sqlite.coordination_guard] lock poisoned, cannot release leadership"
+                    );
+                }
+            }
         }
     }
 }
@@ -1515,7 +1583,7 @@ impl CheckpointStore for SqliteCheckpointStore {
 /// coordinator of its own. Despite the name it never touches a database.
 /// Clones share one leadership set and so exclude each other. Separately
 /// created values, and other processes, do not see each other, so this type
-/// cannot keep a projector single across processes ([#68](https://github.com/jwilger/eventcore/issues/68)).
+/// cannot coordinate with the file locks taken by [`SqliteEventStore`].
 ///
 /// # Examples
 ///
@@ -1569,8 +1637,10 @@ impl ProjectorCoordinator for SqliteProjectorCoordinator {
     async fn try_acquire(&self, subscription_name: &str) -> Result<Self::Guard, Self::Error> {
         try_acquire_lock(&self.locks, subscription_name)?;
         Ok(SqliteCoordinationGuard {
-            subscription_name: subscription_name.to_string(),
-            locks: Arc::clone(&self.locks),
+            _lock: Leadership::Local {
+                subscription_name: subscription_name.to_string(),
+                locks: Arc::clone(&self.locks),
+            },
         })
     }
 }

@@ -233,8 +233,9 @@ None of these errors is retried.
 | [`SqliteCheckpointError`](https://docs.rs/eventcore-sqlite/3.1.0/eventcore_sqlite/enum.SqliteCheckpointError.html) | `DatabaseError(rusqlite::Error)` | A checkpoint query failed | Read the wrapped error |
 | `SqliteCheckpointError` | `CorruptedCheckpoint { position, source }` | A stored checkpoint is not a valid position | Repair or remove the stored checkpoint. Removing it makes the projector start from the beginning |
 | `SqliteCheckpointError` | `TaskFailed(String)` | The blocking task panicked or was cancelled | Read the message |
-| [`SqliteCoordinationError`](https://docs.rs/eventcore-sqlite/3.1.0/eventcore_sqlite/enum.SqliteCoordinationError.html) | `LeadershipNotAcquired { subscription_name }` | Another holder in this process, on the same coordinator value, has the projector's lock. The lock is not shared across processes ([#68]) | Treat as normal when the projector already runs |
-| `SqliteCoordinationError` | `LockPoisoned { message }` | A thread panicked while holding the coordinator's lock | Restart the process |
+| [`SqliteCoordinationError`](https://docs.rs/eventcore-sqlite/3.1.0/eventcore_sqlite/enum.SqliteCoordinationError.html) | `LeadershipNotAcquired { subscription_name }` | Another runner holds the projector's lock. For a database file this can be another store value or process using the same canonical path on the same machine | Treat as normal on a standby instance |
+| `SqliteCoordinationError` | `Io(std::io::Error)` | The store could not determine the database path, set up the [projector's lock file](../how-to/sqlite.md#projector-leadership) or request the lock. It does not fall back to in-memory coordination | Check the path, directory permissions and filesystem support for advisory locks. Do not delete the lock file |
+| `SqliteCoordinationError` | `LockPoisoned { message }` | A thread panicked while holding the in-memory coordinator's lock | Restart the process |
 
 ## File store
 
@@ -297,7 +298,6 @@ covered in
 
 [#62]: https://github.com/jwilger/eventcore/issues/62
 [#64]: https://github.com/jwilger/eventcore/issues/64
-[#68]: https://github.com/jwilger/eventcore/issues/68
 [#71]: https://github.com/jwilger/eventcore/issues/71
 [#75]: https://github.com/jwilger/eventcore/issues/75
 [#83]: https://github.com/jwilger/eventcore/issues/83

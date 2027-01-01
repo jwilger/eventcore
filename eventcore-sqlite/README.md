@@ -48,7 +48,7 @@ execute(&store, command, RetryPolicy::new()).await?;
 logging. `SqliteEventStore::in_memory()` opens a database that lives only as
 long as the store, which suits tests. The same store value serves
 `eventcore::run_projection`: it reads events, keeps checkpoints, and grants
-projector leadership within the process.
+projector leadership per database file or private in-memory store.
 
 ## Cargo features
 
@@ -106,12 +106,17 @@ included, must agree on the `libsqlite3-sys` version.
 
 ## What to know before you deploy
 
-- Open each database file once and share the store. Two processes, or two
-  `SqliteEventStore` values in one process, that open the same file each run
-  every projector
-  ([#68](https://github.com/jwilger/eventcore/issues/68)), and an append that
-  loses a race between them fails with `StoreFailure`, which `execute` does
-  not retry ([#88](https://github.com/jwilger/eventcore/issues/88)).
+- Share one store for writes. An append that loses a race between connections
+  can fail with `StoreFailure`, which `execute` does not retry
+  ([#88](https://github.com/jwilger/eventcore/issues/88)).
+- File-backed stores take an OS advisory lock per projector name across
+  processes using the same canonical database path on one machine. Keep
+  `<database>.eventcore-locks/` writable and its empty lock files in place.
+  The guard unlocks on drop; OS cleanup after process death may take time.
+  Use one UTF-8 path, not hard links or alternate mounts. Upgrade all runners before relying on
+  exclusion: 3.1.0 used only a local set. Exhaustive matches on
+  `SqliteCoordinationError` must now handle `Io` for lock setup failures.
+  The standalone `SqliteProjectorCoordinator` still coordinates only its clones.
 - The schema has no triggers that refuse `UPDATE` or `DELETE` on stored events
   ([#89](https://github.com/jwilger/eventcore/issues/89)). File permissions,
   and encryption where it applies, are the only protection against edits.

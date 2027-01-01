@@ -851,14 +851,18 @@ dependencies = [
  "async-stream",
  "eventcore-testing",
  "eventcore-types",
+ "fs4",
  "futures",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "thiserror",
  "tokio",
  "tracing",
  "uuid",
+ "wait-timeout",
 ]
 
 [[package]]

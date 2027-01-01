@@ -18,7 +18,7 @@ Each backend implements `EventStore`, `EventReader`, `CheckpointStore`, and `Pro
 | `EventStore`           | ACID transactions               | WAL mode                         | Mutex-guarded HashMap | One immutable JSONL file per transaction     |
 | `EventReader`          | SQL queries with UUID7 ordering | SQL queries                      | Global log scan       | Read-time linearization of a transaction DAG |
 | `CheckpointStore`      | Dedicated table                 | Dedicated table                  | HashMap               | Per-subscription JSON files (gitignored)     |
-| `ProjectorCoordinator` | Advisory locks (distributed)    | In-memory locks (single-process) | In-memory locks       | OS advisory file locks (`fs4`)               |
+| `ProjectorCoordinator` | Advisory locks (distributed)    | OS advisory locks for files      | In-memory locks       | OS advisory file locks (`fs4`)               |
 
 The file backend additionally exposes a **merge mode** — fork detection and domain-owned reconciliation of histories combined via `git merge` — as file-store-specific API _outside_ the shared traits (ADR-0045). See the [fs-merge-mode](fs-merge-mode.md) blueprint.
 
@@ -76,7 +76,10 @@ A per-row/per-event decode failure is yielded as `EventStoreError::Deserializati
   for bring-your-own-connection setups
 - WAL journaling mode for better read concurrency (applied to crate-built connections)
 - Manual version checking (no trigger-based validation)
-- In-memory coordination locks (single-process only)
+- File-backed event stores take a nonblocking OS lock per projector in
+  `<canonical database path>.eventcore-locks/` (see the [SQLite guide](../docs/guide/src/how-to/sqlite.md#projector-leadership)). In-memory and
+  temporary stores keep a local set. The standalone `SqliteProjectorCoordinator`
+  shares its set only with its clones.
 
 **Files:** `eventcore-sqlite/src/lib.rs`
 
@@ -153,8 +156,8 @@ combinatorial set of hand-written query strings.
 **Development/Testing:** InMemoryEventStore — zero dependencies, instant setup.
 
 **Embedded/Single-Process:** SqliteEventStore — persistence for CLI tools, desktop
-apps, single-instance servers. Optional SQLCipher encryption. In-memory coordination
-only (no distributed leader election).
+apps, single-instance servers. Optional SQLCipher encryption. Projector leadership
+covers processes opening the same local file path, not distributed deployments.
 
 **Production/Distributed:** PostgresEventStore — ACID transactions, advisory locks
 for distributed projector coordination, connection pooling.

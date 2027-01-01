@@ -2594,9 +2594,8 @@ where
 ///
 /// Both attempts go through one coordinator value in one process. The call
 /// must return: a `try_acquire` that waits for the holder hangs this test. The
-/// test says nothing about two coordinator values or two processes, which the
-/// shipped SQLite backend does not coordinate
-/// ([#68](https://github.com/jwilger/eventcore/issues/68)).
+/// test says nothing about two coordinator values or two processes. Test
+/// that scope separately, as the SQLite file leadership tests do.
 pub async fn test_coordination_second_instance_blocked<F, C>(
     make_coordinator: F,
 ) -> ContractTestResult

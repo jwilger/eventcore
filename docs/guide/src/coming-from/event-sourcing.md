@@ -199,9 +199,11 @@ A projector cannot select a stream, a category or a variant, so with one
 application enum every projector deserializes every event in the store.
 Delivery is at least once. Throughput is bounded by the loop: one leader and
 one poll loop for each projector name, applying and checkpointing one event
-at a time. Leadership reaches as far as the backend's lock, which on SQLite
-covers only runners sharing one store value ([#68]). There are no partitions,
-no competing consumers, and no projections that commit with the append.
+at a time. Leadership reaches as far as the backend's lock. For a
+[SQLite file](../how-to/sqlite.md#projector-leadership) that includes other
+processes on the same machine using the same canonical database path on
+local disk. There are no partitions, no competing consumers, and no
+projections that commit with the append.
 
 > **Deprecated on PostgreSQL:** `run_projection` uses a UUID position generated
 > before commit. With overlapping appends or clock skew an event can
@@ -367,7 +369,6 @@ links the issue wherever it describes the behavior.
 [`TestScenario`]: https://docs.rs/eventcore-testing/latest/eventcore_testing/struct.TestScenario.html
 [#64]: https://github.com/jwilger/eventcore/issues/64
 [#67]: https://github.com/jwilger/eventcore/issues/67
-[#68]: https://github.com/jwilger/eventcore/issues/68
 [#69]: https://github.com/jwilger/eventcore/issues/69
 [#79]: https://github.com/jwilger/eventcore/issues/79
 [#89]: https://github.com/jwilger/eventcore/issues/89

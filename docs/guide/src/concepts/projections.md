@@ -295,14 +295,15 @@ How far the lock reaches depends on the backend:
 | Backend | Lock | Reach |
 | --- | --- | --- |
 | `eventcore-memory` | A table inside the store value | Runners sharing that store value |
-| `eventcore-sqlite` | A set inside the store value | Runners sharing that store value. Other processes using the same file, and other store values in the same process, are not excluded ([#68]) |
+| `eventcore-sqlite` | An advisory file lock per name for a database file | All store values and processes using the same canonical database path on a shared local filesystem on one machine |
+| `eventcore-sqlite` (private in-memory or temporary database) | A set inside the store value | Runners sharing that store value |
 | `eventcore-postgres` | A session advisory lock keyed by a hash of the name | Every process connected to the database. It is released when the run ends or its connection closes |
 | `eventcore-fs` | An operating-system file lock in the coordinator's directory | Every process on the same machine using that directory. Processes on other machines are not excluded |
 
-On SQLite, then, two processes can run the same projector against one
-database file, each applying every event and overwriting the other's
-checkpoint, a known defect ([#68]). Run each projector in exactly one process and open
-the file once in that process.
+On SQLite the guard unlocks on drop. After process death, the operating
+system may take time to release the lock. It excludes another runner of the same name, not
+another writer. [Run on SQLite](../how-to/sqlite.md#projector-leadership)
+explains where the lock files live and how to upgrade existing runners.
 
 On PostgreSQL the release at the end of a run is unreliable on a
 current-thread Tokio runtime, a known defect ([#91]). The guard hands the
@@ -412,7 +413,6 @@ after the append, on its own schedule.
 
 [#64]: https://github.com/jwilger/eventcore/issues/64
 [#67]: https://github.com/jwilger/eventcore/issues/67
-[#68]: https://github.com/jwilger/eventcore/issues/68
 [#74]: https://github.com/jwilger/eventcore/issues/74
 [#80]: https://github.com/jwilger/eventcore/issues/80
 [#91]: https://github.com/jwilger/eventcore/issues/91

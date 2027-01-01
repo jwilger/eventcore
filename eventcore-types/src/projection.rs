@@ -1089,9 +1089,9 @@ impl<T: CheckpointStore + Sync> CheckpointStore for &T {
 ///
 /// The exclusion should reach every runner that can see the same events. The
 /// in-memory coordinators cover the runners sharing one value, which is all
-/// that can share an in-memory store. The SQLite backend covers only runners
-/// sharing one store value, so two processes on one database file are not
-/// excluded ([#68](https://github.com/jwilger/eventcore/issues/68)). The
+/// that can share an in-memory store. File-backed SQLite stores use OS
+/// advisory locks shared by processes on one machine opening the same
+/// canonical database path. The standalone SQLite coordinator is local. The
 /// PostgreSQL backend uses a session advisory lock that reaches every process
 /// connected to the database, and the filesystem backend an operating-system
 /// file lock that reaches every process on the same machine using the

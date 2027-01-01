@@ -53,7 +53,8 @@ SQLite checkpoints them into the main file.
 > shell, or stop the application and copy all three files.
 
 The write-ahead log does not work on a network file system, so keep the
-database on a local disk.
+database on a local disk. When you run a projector, EventCore also uses a
+[lock directory](#projector-leadership) next to the database.
 
 ## Use an in-memory database
 
@@ -127,29 +128,25 @@ keychain or a secret manager, not from a file next to the database or a
 constant in the source. EventCore offers no key rotation; SQLCipher's
 `PRAGMA rekey` is available through a connection of your own.
 
-## Concurrency: one process, one store value
+## Use one connection for writes
 
 The store owns a single connection behind an asynchronous mutex. Reads,
 appends, checkpoint saves and projection polls all take that mutex in turn,
-so within one process and one store value everything is correct and nothing
-runs in parallel. Two commands on unrelated streams commit one after the
-other. Throughput is bounded by how fast one connection commits, which with
-the default `synchronous = FULL` means a sync to disk per command. A long
-operation delays all others: a projector reading a large page of events holds
+so even two commands on unrelated streams commit one after the other.
+Throughput is bounded by how fast one connection commits, which with the
+default `synchronous = FULL` means a sync to disk per command. A long
+operation delays the rest: a projector reading a large page of events holds
 the mutex while it reads, and commands wait. `read_stream` holds it until
 the stream it returned is drained or dropped, so a stream of more than 64
-events that you keep without polling blocks every other call on the store, a
-known defect ([#121]).
+events that you keep without polling blocks every other use of the
+connection, a known defect ([#121]).
 
-> **Warning:** Do not open one database file from two processes, or through
-> two `SqliteEventStore` values in one process. SQLite's file locking keeps
-> the database itself intact, but two known defects follow. An append that
-> loses a race between connections fails on the unique index or on SQLite's
-> busy error, and the store reports both as `StoreFailure`, which `execute`
-> does not retry, where a `VersionConflict` would have been retried ([#88]).
-> And projector leadership is a set in the store's memory, invisible to any
-> other store value, so each one runs every projector ([#68]). Open the file
-> once and share the store.
+> **Warning:** Share one `SqliteEventStore` for writes, including checkpoint
+> saves. An append that loses a race between connections can fail on the
+> unique index or with SQLite's busy error. The store reports both as
+> `StoreFailure`, which `execute` does not retry, where a `VersionConflict`
+> would have been retried ([#88]). Projector leadership does not serialize
+> writes.
 
 The SQLite schema has no triggers that refuse `UPDATE` or `DELETE` on stored
 events, another known defect ([#89]). Anyone who can open the file can
@@ -177,14 +174,44 @@ selected rows with noncanonical IDs as `StoreFailure` instead. Check the
 source of the import and rebuild from a corrected copy before resuming.
 
 Checkpoints are rows in `eventcore_subscription_versions`, in the same file
-as the events, so the same backup covers them. Leadership stops you from
-starting the same projector twice on one store value, and no further: the
-second `run_projection` returns `ProjectionError::LeadershipError` while the
-first is running.
+as the events, so the same backup covers them. The crate also exports
+`SqliteCheckpointStore` if you keep checkpoints in a different file.
 
-The crate also exports `SqliteCheckpointStore` and
-`SqliteProjectorCoordinator` for code that calls those traits directly or
-keeps checkpoints in a different file from the events.
+### Projector leadership
+
+For a database file, `SqliteEventStore` takes an exclusive advisory file
+lock for each projector name, whether you opened the store with `new` or
+`from_connection`. On one machine, all store values and processes that open
+the same canonical database path on a shared local filesystem compete for
+that lock. Use the same path everywhere: hard links and alternate mounts can
+lead runners to different lock files.
+
+For `/data/library.db`, the lock file is
+`/data/library.db.eventcore-locks/<hash>.lock`. EventCore appends
+`.eventcore-locks` to the canonical database path. The hash is the SHA-256
+of the projector name's UTF-8 bytes, written in lowercase hexadecimal.
+Keep the directory writable and never remove or replace it or its files
+while the store is in use. The guard unlocks the file on drop. After a crash,
+the OS releases it, possibly after a delay. The empty file stays behind; its presence
+does not mean a projector is running.
+
+`try_acquire` does not wait. If another runner holds the lock it returns
+`SqliteCoordinationError::LeadershipNotAcquired`. Other file lock failures
+return `SqliteCoordinationError::Io`; the store never falls back to a lock
+in memory. Use a database path SQLite can report as UTF-8. A non-UTF-8
+Unix path can work for writes but fails leadership acquisition with `Io`.
+`run_projection` reports either error as
+`ProjectionError::LeadershipError`, so check the message before assuming
+another runner is active.
+
+Private in-memory and temporary databases keep a set of names in the store
+value instead. The standalone `SqliteProjectorCoordinator::new()` also
+uses memory only: its clones share the set, but a second call to `new`
+creates an independent one.
+
+> **Upgrading from 3.1.0:** Upgrade every runner before relying on the file
+> lock. Older runners check only their own store value ([#68]) and can run
+> alongside a new leader.
 
 [store]: https://docs.rs/eventcore-sqlite/latest/eventcore_sqlite/struct.SqliteEventStore.html
 [config]: https://docs.rs/eventcore-sqlite/latest/eventcore_sqlite/struct.SqliteConfig.html

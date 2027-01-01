@@ -225,7 +225,8 @@ configuration.
 | --- | --- |
 | Journal mode | Write-ahead log, set by `new` and `in_memory` |
 | Schema creation | Not automatic. Call `migrate` |
-| Projector coordination | `SqliteProjectorCoordinator` holds its locks in memory, so it does not coordinate across processes or across coordinator values ([#68](https://github.com/jwilger/eventcore/issues/68)) |
+| Projector coordination | For a file, `SqliteEventStore` uses one [advisory lock](../how-to/sqlite.md#projector-leadership) per name in `<canonical database path>.eventcore-locks`, shared across processes on one machine. Private in-memory and temporary stores coordinate only within one store value |
+| Standalone coordinator | `SqliteProjectorCoordinator::new()` and its clones share a set in memory, independent of the store and of other calls to `new` |
 
 ## File store
 

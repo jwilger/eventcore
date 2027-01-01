@@ -39,7 +39,7 @@ signature, the same trait brought into scope to call `read_stream` or
 | `eventcore-memory` | In-memory event store, checkpoint store, and projector coordinator. Needs no external service | Applications, for tests and development | Yes |
 | `eventcore-fs` | File-based event store that a `git` repository can version and merge | Applications | Yes |
 | `eventcore-postgres` | PostgreSQL event store, checkpoint store, advisory-lock coordinator, and transactional projection runner | Applications, usually through the `postgres` feature of `eventcore` | Yes |
-| `eventcore-sqlite` | SQLite event store, checkpoint store, and in-process coordinator, with optional SQLCipher encryption | Applications, usually through the `sqlite` feature of `eventcore` | Yes |
+| `eventcore-sqlite` | SQLite event store, checkpoint store, and [projector coordination](../how-to/sqlite.md#projector-leadership) by file lock or in memory, with optional SQLCipher encryption | Applications, usually through the `sqlite` feature of `eventcore` | Yes |
 | `eventcore-testing` | Backend contract suites, a chaos store, a deterministic conflict store, an event collector, and a Given/When/Then scenario helper | Applications and backend implementers, as a dev-dependency | Yes |
 | `eventcore-check` | Experimental scenario checker: a library and the `eventcore-check` command-line tool | Applications, as a dev-dependency or installed binary | Yes |
 | `eventcore-examples` | Integration tests and the compiled examples this book includes. The library target is empty | Nobody | Yes |

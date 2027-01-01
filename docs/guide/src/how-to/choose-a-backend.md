@@ -17,22 +17,21 @@ write at once, and how much of the projection machinery comes with the store.
 | Crate | `eventcore-memory` | `eventcore-sqlite` | `eventcore-postgres` | `eventcore-fs` |
 | Reached through `eventcore` | no, add the crate | feature `sqlite`, as `eventcore::sqlite` | feature `postgres`, as `eventcore::postgres` | no, add the crate |
 | Events survive a restart | no | yes, in one database file | yes, in a database server | yes, one file per transaction |
-| Writers | one process | one process | many processes | one process per directory; clones merge through git |
+| Writers | one process | use one connection | many processes | one process per directory; clones merge through git |
 | How writes are ordered | one mutex | one connection behind a mutex | a transaction holding one advisory lock per stream | one append lock, plus an exclusive lock on the directory |
 | Checkpoints and projector leadership | on the store | on the store | on the store | separate types |
-| One projector leader across processes | no | no | yes | yes, on one machine |
+| One projector leader across processes | no | yes, for one database path on one machine | yes | yes, on one machine |
 | Command-state snapshots | yes, lost at exit | yes | yes | yes, local to one clone |
 | Schema setup | none | `migrate()` | `try_migrate()` | none |
 | Stored events protected from edits | not applicable | no ([#89]) | triggers refuse `UPDATE` and `DELETE`, not `TRUNCATE` ([#79]) | content hash checked on read |
 | Transactional projections | no | no | yes | no |
 | Operational needs | none | a writable path | a PostgreSQL server | a directory, usually in a git repository |
 
-The leadership row decides whether you may start the same projector in two
-processes. PostgreSQL and the file store turn the second one away. The
-in-memory and SQLite stores keep the lock inside the store value, so two
-processes that open one SQLite file both become leader, a known defect
-([#68]). [Projections](../concepts/projections.md#leadership) gives the scope
-of each lock.
+The leadership row tells you when a second process starting the same
+projector is turned away. For [SQLite](sqlite.md#projector-leadership),
+both processes must use the same canonical database path on a shared local
+filesystem. [Projections](../concepts/projections.md#leadership) gives the
+scope of each lock.
 
 The row above it decides what you pass to
 [`run_projection`][run-projection], which takes one value that reads events,
@@ -61,12 +60,11 @@ connection. There is no server to run, and optional SQLCipher encryption
 protects the file at rest.
 
 Choose it for a desktop or command-line application, an embedded device, or a
-single-instance service. Every operation takes the same connection mutex, so
+single-instance service. Reads and writes take the same connection mutex, so
 commands on unrelated streams still commit one at a time: rarely the limit
-for a single-user application, always the limit for a busy server. Use one
-process and one store value per file;
-[Run on SQLite](sqlite.md#concurrency-one-process-one-store-value) explains
-what goes wrong otherwise.
+for a single-user application, always the limit for a busy server. Share one
+store value for writes: [projector locks do not prevent races between
+writers](sqlite.md#use-one-connection-for-writes).
 
 ## PostgreSQL
 
@@ -150,7 +148,6 @@ shows how to build your own and hold it to the same suite.
 [postgres-store]: https://docs.rs/eventcore-postgres/latest/eventcore_postgres/struct.PostgresEventStore.html
 [file-store]: https://docs.rs/eventcore-fs/latest/eventcore_fs/struct.FileEventStore.html
 [#62]: https://github.com/jwilger/eventcore/issues/62
-[#68]: https://github.com/jwilger/eventcore/issues/68
 [#79]: https://github.com/jwilger/eventcore/issues/79
 [#89]: https://github.com/jwilger/eventcore/issues/89
 [#101]: https://github.com/jwilger/eventcore/issues/101

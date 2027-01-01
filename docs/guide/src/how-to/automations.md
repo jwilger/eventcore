@@ -44,7 +44,7 @@ item leaves the list only when a projected event says the work is done.
 The list has a SQLite file of its own. A second connection to the event
 store's file would compete with the store's appends for SQLite's write lock,
 and the store reports a lost lock as a `StoreFailure` ([#88]; see
-[Run on SQLite](sqlite.md#concurrency-one-process-one-store-value)). On
+[Run on SQLite](sqlite.md#use-one-connection-for-writes)). On
 PostgreSQL, put the tables in the event store's database and feed them with
 the [transactional runner](postgres-transactional-projections.md):
 `run_projection` can miss an event there
@@ -129,8 +129,9 @@ use for projections and one instance takes over when another stops.
 The acting half has no coordination of its own. Nothing in EventCore stops
 two processes from reading one to-do table and issuing the same commands, and
 tying the loop to the projection narrows that without closing it: a standby
-can finish a pass before its projection is turned away, and SQLite leadership
-does not reach across processes ([#68]). Two loops acting at once are safe
+can finish a pass before its projection is turned away. On SQLite the
+[file lock](sqlite.md#projector-leadership) covers only the projector, so
+keep writes on one connection ([#88]). Two loops acting at once are safe
 here only because `ReserveCopy` is safe to repeat; the cost is duplicate reads
 and version conflicts. If an item's work must not overlap, as with a call to
 another system, add your own exclusion, such as a row lock or a lease column
@@ -193,6 +194,5 @@ when lag reads zero. Instead, [fix the decoder](schema-evolution.md) and
 restart: the checkpoint still precedes the return. If an older reader
 already passed it, [rebuild the list](projections-in-production.md#rebuild-a-read-model).
 
-[#68]: https://github.com/jwilger/eventcore/issues/68
 [#74]: https://github.com/jwilger/eventcore/issues/74
 [#88]: https://github.com/jwilger/eventcore/issues/88

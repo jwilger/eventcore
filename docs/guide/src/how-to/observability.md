@@ -95,7 +95,7 @@ leadership.
 | `failed to release advisory lock on drop` (PostgreSQL) | WARN | `lock_key`, `error` |
 | `[sqlite.<operation>] ... failed`, one per failed database step | ERROR | `error` |
 | `[sqlite] spawn_blocking task failed` | ERROR | `error`, `operation` |
-| `[sqlite.coordination_guard] lock poisoned, cannot release leadership` | ERROR | `subscription` |
+| `[sqlite.coordination_guard] lock poisoned, cannot release leadership` (in-memory coordination only) | ERROR | `subscription` |
 
 Reads through `read_stream_after`, which snapshot-enabled commands use, log
 nothing. Do not count appends as events written: an empty append checks

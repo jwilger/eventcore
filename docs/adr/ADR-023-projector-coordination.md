@@ -83,7 +83,20 @@ Different backends have different primitives available:
 | PostgreSQL | Advisory locks | Released on disconnect |
 | In-Memory | Tokio mutex | Released on drop |
 | MySQL | GET_LOCK() | Released on disconnect |
-| SQLite | File locks | Released on close |
+| SQLite file | OS advisory lock per projector | Released on guard drop or process exit |
+
+**Historical clarification (#68).** See the [current SQLite guide](../guide/src/how-to/sqlite.md#projector-leadership)
+for the active protocol. Unlike 3.1.0, `SqliteEventStore` uses
+`fs4` for a nonblocking exclusive lock on an empty sidecar under
+`<canonical database path>.eventcore-locks/`. Its name is the lowercase
+hex SHA-256 of the UTF-8 projector name plus `.lock`. Separate opens,
+including supplied connections, agree on the lock without reserving SQLite's
+writer. The lock directory must be writable and stable; deleting lock files
+while in use could let a second process lock a different file. All runners
+must use the same canonical local path and the new protocol. Setup errors
+fail acquisition rather than falling back to a process-local lock. In-memory
+and temporary stores use a set per store, and the standalone coordinator
+shares its set only with its clones.
 
 Mandating external coordination (ZooKeeper, etcd) when the database already provides sufficient primitives adds operational complexity disproportionate to the problem.
 

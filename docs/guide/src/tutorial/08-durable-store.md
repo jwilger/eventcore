@@ -9,8 +9,8 @@ again without losing anything. You need the crate from
 implements, so commands, events and projectors do not change when the store
 does. The test helpers you wrote are generic over `EventStore` for the same
 reason. [Choose a backend](../how-to/choose-a-backend.md) compares the
-stores. This chapter uses SQLite, which keeps everything in one file and
-needs no server, and ends with the steps for PostgreSQL.
+stores. This chapter uses SQLite, which keeps the events in one database
+file and needs no server, and ends with the steps for PostgreSQL.
 
 ## Open a SQLite store
 
@@ -93,17 +93,17 @@ The version check works as it did in memory. Even when `ReserveCopy` finds
 [nothing to reserve](06-automations.md#a-command-that-is-safe-to-repeat),
 SQLite checks the copy's version before reporting success.
 
-A database file must be opened once. The version check works between commands
-that share one `SqliteEventStore` value. Two values on the same file, in one
-process or two, can race in a way the store reports as
-`EventStoreError::StoreFailure`, which `execute` does not retry, where a
+[Use one connection for writes](../how-to/sqlite.md#use-one-connection-for-writes).
+Open the file once and share the `SqliteEventStore`, as the desk below does.
+Two connections writing to the same file can race in a way the store reports
+as `EventStoreError::StoreFailure`, which `execute` does not retry, where a
 version conflict would have been retried
-([#88](https://github.com/jwilger/eventcore/issues/88)); and each value would
-run every projector, because leadership is not shared between them
-([#68](https://github.com/jwilger/eventcore/issues/68)). Open the file once and
-share the store, as the desk below does.
-[Run on SQLite](../how-to/sqlite.md#concurrency-one-process-one-store-value)
-has the details.
+([#88](https://github.com/jwilger/eventcore/issues/88)).
+
+[Projector leadership](../how-to/sqlite.md#projector-leadership) is separate.
+On one machine, a file lock stops two processes opening the same canonical
+path on local disk from running the same projector at once. Keep the
+`<database>.eventcore-locks` directory writable and leave its files in place.
 
 ## A checkpoint that outlives its read model
 

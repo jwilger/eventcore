@@ -122,10 +122,14 @@ outlives the instance that built it; see
 [the next section](#keep-the-read-model-and-the-checkpoint-together).
 
 [How far the lock reaches](../concepts/projections.md#leadership) depends on
-the backend. On SQLite it does not reach across processes, a known defect
-([#68](https://github.com/jwilger/eventcore/issues/68)), so run each
-SQLite-backed projector in one process. On PostgreSQL each running
-projection keeps one pooled connection checked out for its lock;
+the backend. For a SQLite file, upgrade all runners and have them open the
+same canonical database path on a shared local filesystem on one machine.
+Keep the [lock directory](sqlite.md#projector-leadership) writable and leave
+its files in place, even after a crash. The lock protects leadership, not
+appends: [use one connection for writes](sqlite.md#use-one-connection-for-writes).
+
+On PostgreSQL each running projection keeps one pooled connection checked
+out for its lock;
 [Run on PostgreSQL](postgres.md#size-it-for-what-holds-connections) covers
 sizing the pool for that.
 

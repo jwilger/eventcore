@@ -252,11 +252,11 @@ system itself must release the lock, as it does a database session lock or
 an operating-system file lock. A row in a table that says "taken" stays
 taken after a crash.
 
-`LedgerStore`'s coordinator, like those of the in-memory and SQLite stores,
-knows only about runners that share the same store value. If your storage is
-reachable from several processes, hold leadership in the storage, or two
-processes will project the same events side by side, as happens with SQLite
-today ([#68]).
+`LedgerStore`'s coordinator, like the in-memory store's, knows only about
+runners that share the same store value. If several processes can reach your
+storage, they must also share the lock. For example, a file-backed
+[SQLite store](sqlite.md#projector-leadership) locks a file next to the
+database, one per projector name.
 
 ## Prove it with the contract suite
 
@@ -344,7 +344,6 @@ Last, run your application's commands and a projection on the store through
 [contract-suite]: https://docs.rs/eventcore-testing/latest/eventcore_testing/contract/index.html
 [#62]: https://github.com/jwilger/eventcore/issues/62
 [#67]: https://github.com/jwilger/eventcore/issues/67
-[#68]: https://github.com/jwilger/eventcore/issues/68
 [#77]: https://github.com/jwilger/eventcore/issues/77
 [#88]: https://github.com/jwilger/eventcore/issues/88
 [#95]: https://github.com/jwilger/eventcore/issues/95
