@@ -127,6 +127,16 @@ fn equal_semantic_stream_ids_deduplicate_and_return_the_domain_error() {
         .build();
 
     assert_eq!(command.stream_declarations().len(), 1);
+    // Without opt-in the executor replays in full, and no codec is implied.
+    assert_eq!(command.command_state_snapshot_id(), None);
+    assert!(matches!(
+        command.serialize_command_state_snapshot(&Default::default()),
+        Err(eventcore::CommandError::ValidationError(_))
+    ));
+    assert!(matches!(
+        command.deserialize_command_state_snapshot(serde_json::Value::Null),
+        Err(eventcore::CommandError::ValidationError(_))
+    ));
     let error = match CommandLogic::handle(&command, Default::default()) {
         Ok(_) => panic!("equal stream identities must reach domain validation"),
         Err(error) => error,

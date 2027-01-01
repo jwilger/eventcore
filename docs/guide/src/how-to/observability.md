@@ -22,6 +22,7 @@ target each crate by its module path: `eventcore`, `eventcore_postgres`,
 | Kind | Level | Name or message | Fields | Emitted |
 | --- | --- | --- | --- | --- |
 | Span | INFO | `execute` | `command_type`, `declared_streams`, `attempts`, `outcome` | Around each command execution |
+| Event | DEBUG | `modeled command decided to record no events` | `command_type`, `reason` | For each [modeled command](../experimental/modeling.md) attempt returning an empty decision, before version validation; not proof of success |
 | Event | INFO | `command execution succeeded` | none | After the append commits and the command succeeds |
 | Event | WARN | `retrying command after concurrency conflict` | `attempt`, `delay_ms`, `streams` | Before each retry's backoff sleep |
 | Event | ERROR | `command failed after exhausting retries` | `max_retries`, `streams` | When the last permitted attempt conflicts |

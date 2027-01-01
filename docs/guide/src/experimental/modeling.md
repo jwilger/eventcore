@@ -187,9 +187,22 @@ implements `CommandLogic`: `evolve` replaces `apply`, `decide` replaces
 ```
 
 `ModeledEvents::one(event)` returns a single event, `push` appends more, and
-`ModeledEvents::none("reason")` returns none (the reason is not stored). To
+`ModeledEvents::none("reason")` returns none. If the list stays empty, the
+adapter emits the static reason at DEBUG for each attempt, before the store
+validates versions. Use a non-sensitive label. This is a decision trace, not
+a committed event or a model-check result. To
 [discover streams at run time](../tutorial/04-dynamic-streams.md), override
 `ModelCommandLogic::discover_related_streams`, which replaces `StreamResolver`.
+
+### Reuse a command-state snapshot
+
+The default is full replay. To opt into [command-state snapshots](../concepts/snapshots.md),
+implement `command_state_snapshot_id`, `serialize_command_state_snapshot`
+and `deserialize_command_state_snapshot` on `ModelCommandLogic`. The codecs
+receive `&Self::State` and return `Self::State`, respectively. The adapter
+unwraps and rewraps `Modeled` for you. Use an ID that covers the streams,
+fold inputs and schema version. Reject incompatible JSON to trigger full
+replay; the model check cannot verify that the codec preserved the state.
 
 ## Model a projection
 
@@ -222,6 +235,16 @@ The projection turns an event into an effect, or ignores it with
 database write goes. `InMemoryProjectionSink<R>` is a sink for tests that holds
 one read model value and applies effects through
 `ModelEffectApplication::apply_to`.
+
+By default a projection or sink error stops the run. Override
+`ModelProjection::on_error<S>` to [choose a strategy](../concepts/projections.md#when-apply-fails).
+Its `FailureContext<'_, CheckedProjectionError<Self::Error, S>>` contains the
+position, retry count and either `Projection` with your error or `Sink` with
+the paired sink's error. The hook must accept any `S`, so it cannot match
+specific sink error variants. `Retry` runs the projection again, so make sink
+writes idempotent. `Skip` advances the checkpoint without retrying or undoing
+any partial write. Decode failures occur before `project` and remain fatal.
+The adapter's context is `()`.
 
 What a screen or API response shows is a `ModelOutput`, rendered from a read
 model by a `ModelView`:
@@ -416,13 +439,6 @@ source when the model changed. To test what a decision does, write examples
 - **No generics.** `Model*` and `StreamIdentity` derives reject generic types.
 - **Structs with named fields only**, apart from the enum form described
   above. `#[model(...)]` and `#[stream]` are rejected on enum variants.
-- **No command-state snapshots.** `ModeledCommand` does not forward
-  `command_state_snapshot_id` or the snapshot serialization methods, so a
-  modeled command always replays its full history. See
-  [Command-state snapshots](../concepts/snapshots.md).
-- **Projection failures are always fatal.** The `Projector` that
-  `checked_projection` returns does not override `on_error`, so the skip and
-  retry strategies are not available. Its context type is `()`.
 - **A real sink is outside the graph.** Writes made by your own
   `ProjectionSink` are not checked unless you declare an assumption.
 - **`ModelView` is a convention.** Nothing in EventCore calls `render`.

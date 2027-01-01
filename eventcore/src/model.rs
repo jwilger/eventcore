@@ -161,10 +161,8 @@
 //!
 //! # Known limitations
 //!
-//! Modeled types cannot be generic. A [`ModeledCommand`] does not forward
-//! the command-state snapshot methods,
-//! so a modeled command always replays its streams in full. The projector
-//! that [`checked_projection`] returns treats every failure as fatal.
+//! Modeled types cannot be generic. The model check does not verify snapshot
+//! codecs or the effects of a projection's error policy.
 //! Nothing in EventCore calls [`ModelView::render`].
 //!
 //! The guide chapter [The modeling layer and model check] is the full
@@ -179,8 +177,8 @@ use std::{
 };
 
 use eventcore_types::{
-    CommandError, CommandLogic, CommandStreams, Event, NewEvents, Projector, StreamId,
-    StreamPosition, StreamResolver,
+    CommandError, CommandLogic, CommandStateSnapshotId, CommandStreams, Event, FailureContext,
+    FailureStrategy, NewEvents, Projector, StreamId, StreamPosition, StreamResolver,
 };
 use thiserror::Error;
 
@@ -382,8 +380,7 @@ pub trait ModelEvent {}
 pub trait ModelState: Send + Sized + 'static {
     /// Returns the state of a command that has seen no events.
     ///
-    /// [`execute`](crate::execute) starts each attempt of a modeled command
-    /// from this value.
+    /// [`execute`](crate::execute) starts here unless it restores a snapshot.
     fn initial() -> Modeled<Self>;
 }
 
@@ -442,6 +439,7 @@ pub trait ModelOutput {}
 /// **Experimental:** see the [module documentation](self).
 pub struct ModeledEvents<E: Event> {
     events: Vec<Modeled<E>>,
+    empty_reason: Option<&'static str>,
 }
 
 impl<E: Event> ModeledEvents<E> {
@@ -450,20 +448,26 @@ impl<E: Event> ModeledEvents<E> {
     pub fn one(event: Modeled<E>) -> Self {
         Self {
             events: vec![event],
+            empty_reason: None,
         }
     }
 
     /// Creates an empty list, for a command that finds nothing to record.
     ///
-    /// The reason documents the decision at the call site. It is not stored
-    /// or logged.
+    /// If the decision stays empty, [`ModeledCommand`] emits `reason` at
+    /// DEBUG for each attempt before version validation. Use a non-sensitive
+    /// label. It is not persisted as an event or included in a model check.
     #[must_use]
-    pub fn none(_reason: &'static str) -> Self {
-        Self { events: Vec::new() }
+    pub fn none(reason: &'static str) -> Self {
+        Self {
+            events: Vec::new(),
+            empty_reason: Some(reason),
+        }
     }
 
     /// Adds an event after those already in the list.
     pub fn push(&mut self, event: Modeled<E>) {
+        self.empty_reason = None;
         self.events.push(event);
     }
 
@@ -494,12 +498,12 @@ pub trait ModelCommandLogic: CommandStreams + Send + Sync + Sized + 'static {
     /// The event type the command reads and records.
     type Event: Event + ModelEvent;
 
-    /// The command state, which starts as [`ModelState::initial`].
+    /// The command state, initially [`ModelState::initial`] before any replay.
     type State: ModelState;
 
     /// Folds one past event into the state and returns the next state.
     ///
-    /// Called once for every event in the command's streams, stream by
+    /// Called for events not covered by a restored snapshot, stream by
     /// stream, oldest event first within a stream.
     fn evolve(&self, state: Modeled<Self::State>, event: &Self::Event) -> Modeled<Self::State>;
 
@@ -515,6 +519,45 @@ pub trait ModelCommandLogic: CommandStreams + Send + Sync + Sized + 'static {
         &self,
         state: Modeled<Self::State>,
     ) -> Result<ModeledEvents<Self::Event>, CommandError>;
+
+    /// Opts into [command-state snapshots](CommandLogic::command_state_snapshot_id).
+    /// The default is full replay. An ID must identify the complete fold,
+    /// including stream discovery, inputs and state schema version. Override
+    /// both codec methods when returning `Some`.
+    fn command_state_snapshot_id(&self) -> Option<CommandStateSnapshotId> {
+        None
+    }
+
+    /// Saves the inner state as JSON, including at stream boundaries.
+    ///
+    /// # Errors
+    ///
+    /// Serialization failures abort execution before `decide`. The default
+    /// fails if snapshots are enabled without providing a codec.
+    fn serialize_command_state_snapshot(
+        &self,
+        _state: &Self::State,
+    ) -> Result<serde_json::Value, CommandError> {
+        Err(CommandError::ValidationError(
+            "command declared a snapshot id without serializing its state".into(),
+        ))
+    }
+
+    /// Restores the inner state. The adapter wraps it in [`Modeled`] before
+    /// resuming the fold. The checker cannot validate a restored value.
+    ///
+    /// # Errors
+    ///
+    /// Reject an incompatible payload rather than guessing. An error (the
+    /// default) causes the executor to discard the snapshot and replay.
+    fn deserialize_command_state_snapshot(
+        &self,
+        _state: serde_json::Value,
+    ) -> Result<Self::State, CommandError> {
+        Err(CommandError::ValidationError(
+            "command declared a snapshot id without deserializing its state".into(),
+        ))
+    }
 
     /// Names further streams to read, given the state folded so far.
     ///
@@ -534,9 +577,8 @@ pub trait ModelCommandLogic: CommandStreams + Send + Sync + Sized + 'static {
 /// [`CommandStreams`] by delegating to `C`. Read the command's fields
 /// through [`AsRef`].
 ///
-/// The wrapper does not forward the command-state snapshot methods of
-/// [`CommandLogic`], so a modeled command never uses a snapshot and replays
-/// its streams in full on every attempt.
+/// The wrapper forwards the snapshot ID and codecs to [`ModelCommandLogic`].
+/// Commands replay in full unless they opt into snapshots.
 ///
 /// **Experimental:** see the [module documentation](self).
 #[repr(transparent)]
@@ -578,11 +620,39 @@ impl<C: ModelCommandLogic> CommandLogic for ModeledCommand<C> {
     }
 
     fn handle(&self, state: Self::State) -> Result<NewEvents<Self::Event>, CommandError> {
-        self.0.decide(state).map(ModeledEvents::into_new_events)
+        let decision = self.0.decide(state)?;
+        if let Some(reason) = decision.empty_reason {
+            tracing::debug!(
+                command_type = std::any::type_name::<C>(),
+                reason,
+                "modeled command decided to record no events"
+            );
+        }
+        Ok(decision.into_new_events())
     }
 
     fn stream_resolver(&self) -> Option<&(dyn StreamResolver<Self::State> + Sync)> {
         Some(self)
+    }
+
+    fn command_state_snapshot_id(&self) -> Option<CommandStateSnapshotId> {
+        self.0.command_state_snapshot_id()
+    }
+
+    fn serialize_command_state_snapshot(
+        &self,
+        state: &Self::State,
+    ) -> Result<serde_json::Value, CommandError> {
+        self.0.serialize_command_state_snapshot(state.as_ref())
+    }
+
+    fn deserialize_command_state_snapshot(
+        &self,
+        state: serde_json::Value,
+    ) -> Result<Self::State, CommandError> {
+        self.0
+            .deserialize_command_state_snapshot(state)
+            .map(Modeled::from_built)
     }
 }
 
@@ -779,12 +849,25 @@ pub trait ModelProjection: Send + 'static {
     /// # Errors
     ///
     /// An error fails the event. Run through [`checked_projection`], it
-    /// becomes [`CheckedProjectionError::Projection`] and ends the run.
+    /// becomes [`CheckedProjectionError::Projection`] for [`Self::on_error`].
     fn project(
         &mut self,
         event: Self::Event,
         position: StreamPosition,
     ) -> Result<ProjectionAction<Self::Effect>, Self::Error>;
+
+    /// Chooses how the runner handles a failed projection or sink write.
+    /// As with [`Projector::on_error`], the default is [`FailureStrategy::Fatal`].
+    /// The hook must work with any paired sink, so it can distinguish a sink
+    /// failure from a projection failure but cannot match a specific `S`.
+    /// A retry reruns `project` and may attempt the write again. Skip advances
+    /// the checkpoint without retrying or undoing any partial write.
+    fn on_error<S>(
+        &mut self,
+        _ctx: FailureContext<'_, CheckedProjectionError<Self::Error, S>>,
+    ) -> FailureStrategy {
+        FailureStrategy::Fatal
+    }
 }
 
 /// Where a modeled projection's effects are stored.
@@ -809,7 +892,7 @@ pub trait ProjectionSink<E: ModelEffect>: Send + 'static {
     /// # Errors
     ///
     /// An error fails the event. Run through [`checked_projection`], it
-    /// becomes [`CheckedProjectionError::Sink`] and ends the run.
+    /// becomes [`CheckedProjectionError::Sink`] for [`ModelProjection::on_error`].
     fn apply(&mut self, effect: E, position: StreamPosition) -> Result<(), Self::Error>;
 }
 
@@ -903,10 +986,9 @@ pub enum CheckedProjectionError<P, S> {
 ///
 /// Create one with [`checked_projection`]. For each event it calls
 /// [`ModelProjection::project`] and passes a resulting effect to the sink.
-/// Its name is the projection's name and its context type is `()`. It does
-/// not override [`Projector::on_error`], so any failure of the projection or
-/// the sink is fatal to the run, and the skip and retry strategies are not
-/// available.
+/// Its name is the projection's name and its context type is `()`. It forwards
+/// projection and sink failures to [`ModelProjection::on_error`]. Decoding
+/// failures remain fatal because no modeled event is available.
 ///
 /// **Experimental:** see the [module documentation](self).
 pub struct CheckedProjector<P, S> {
@@ -967,6 +1049,10 @@ where
 
     fn name(&self) -> &str {
         self.projection.name()
+    }
+
+    fn on_error(&mut self, ctx: FailureContext<'_, Self::Error>) -> FailureStrategy {
+        self.projection.on_error(ctx)
     }
 }
 
