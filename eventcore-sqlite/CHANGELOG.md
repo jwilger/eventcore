@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v1.0.1
 
 ## [Unreleased]
 
+## [4.0.0](https://github.com/jwilger/eventcore/compare/eventcore-sqlite-v3.1.0...eventcore-sqlite-v4.0.0) - 2027-01-01
+
+### Bug Fixes
+
+- *(sqlite)* reject configured keys when SQLCipher is unavailable
+- *(projection)* account for every selected row before advancing
+- *(projection)* select historical event names and match literal prefixes
+- *(command)* validate no-ops and multi-stream refusals
+- *(sqlite)* [**breaking**] coordinate projector leadership across file openers
+- *(projections)* [**breaking**] distinguish standby contention and fence lost leaders
+- *(stores)* match stream globs consistently before pagination
+- *(stores)* [**breaking**] replay stored JSON incrementally without rounding integers
+- *(stores)* protect SQL event history and allow append-only PostgreSQL roles
+- *(stores)* [**breaking**] preserve backend causes and identify the failed operation
+- *(sqlite)* reserve writes before validation and release paged reads
+- *(snapshots)* replay unusable caches before reading stream tails
+- *(build)* declare and verify Rust 1.95 and document optional APIs
+
+### Documentation
+
+- rewrite the API documentation for every crate
+- retire the old manual and point the READMEs at the guide
+
 ## [3.1.0](https://github.com/jwilger/eventcore/compare/eventcore-sqlite-v3.0.0...eventcore-sqlite-v3.1.0) - 2026-12-31
 
 ### Dependencies
