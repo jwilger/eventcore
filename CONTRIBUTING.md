@@ -17,7 +17,7 @@ By participating in this project, you agree to abide by our [Code of Conduct](CO
 
 ### Prerequisites
 
-- Rust stable toolchain (2024 edition) -- the exact version is pinned via `rust-toolchain.toml`
+- Rust stable (2024 edition) for development. `rust-toolchain.toml` selects the stable channel; the minimum supported version is 1.95.
 - Docker and Docker Compose (for PostgreSQL backend tests only)
 - Nix (recommended) -- run `nix develop` for the correct toolchain and all dev dependencies
 
@@ -193,6 +193,13 @@ git verify-commit <commit-hash>
 6. **Format code**: `cargo fmt --all`
 7. **Commit your changes** with descriptive messages
 8. **Push to your fork** and create a pull request
+
+CI also builds the workspace on the minimum compiler with
+`cargo +1.95.0 build --locked --workspace --all-features` (rustup syntax).
+Keep the workspace `rust-version` and CI toolchain in sync. Every package
+inherits that minimum, including new members. CI checks for `#[allow]` and
+`#![allow]` in the facade's Rust sources, tests and examples. This is a
+repository rule, not a build step imposed on downstream users.
 
 ## Testing
 

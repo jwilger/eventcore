@@ -2,6 +2,7 @@
 name = "eventcore-macros"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Procedural macros for EventCore event sourcing library"
 license.workspace = true
 repository.workspace = true
@@ -11,6 +12,9 @@ workspace = true
 
 [lib]
 proc-macro = true
+
+[package.metadata.docs.rs]
+features = ["experimental-modeling"]
 
 [features]
 experimental-modeling = []

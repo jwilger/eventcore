@@ -42,10 +42,8 @@ traits even when the version numbers match.
 `eventcore` flag of the same name turns on; you never name it yourself.
 `eventcore-check` has no default features: without a flag the crate is empty.
 
-docs.rs renders the `eventcore-check` API but not `eventcore::model`, a known
-defect ([#100](https://github.com/jwilger/eventcore/issues/100)); the
-[modeling chapter](modeling.md#enable-the-features) gives the command that
-builds those pages locally.
+The docs.rs configuration includes both experimental APIs. To read the
+pages for the revision and features in your project, [build them locally](modeling.md#enable-the-features).
 
 ## Two independent tools
 

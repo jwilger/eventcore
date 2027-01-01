@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v1.0.1
 
 ### Changed
 
+- The workspace now declares and tests Rust 1.95 as its minimum supported version. The repository lint scan runs in CI, not in downstream builds; `CHECK_NO_ALLOW` is no longer used.
+- docs.rs builds now include the PostgreSQL, SQLite and experimental modeling APIs. Application defaults are unchanged.
 - **Breaking:** `require!` formats string literals even without trailing arguments and accepts named arguments. `"have {balance}"` now captures `balance`; use `"have {{balance}}"` to keep the braces, or pass an already constructed message as a variable. Typed errors are unchanged ([#117](https://github.com/jwilger/eventcore/issues/117)).
 - `#[derive(Command)]` supports generic structs and `#[stream]` fields implementing `StreamIdentity`. The trait is available at the crate root and the derive with `macros`; the existing `model::StreamIdentity` path remains available with `experimental-modeling` ([#119](https://github.com/jwilger/eventcore/issues/119), [#146](https://github.com/jwilger/eventcore/issues/146)).
 

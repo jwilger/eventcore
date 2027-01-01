@@ -19,7 +19,7 @@ thread_local! {
 }
 
 fn count_decode<'de, D: Deserializer<'de>>(input: D) -> Result<usize, D::Error> {
-    DECODES.update(|n| n + 1);
+    DECODES.set(DECODES.get() + 1);
     if let Some(callback) = ON_DECODE.take() {
         callback();
     }

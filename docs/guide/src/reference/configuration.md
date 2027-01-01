@@ -408,7 +408,6 @@ in the first row.
 | Variable | Read by | Purpose | Default |
 | --- | --- | --- | --- |
 | `HOSTNAME` | `eventcore-fs` | Input to the replica fingerprint when neither machine-id file can be read | `unknown` |
-| `CHECK_NO_ALLOW` | The build script of `eventcore` | `0` skips a build-time scan of `eventcore`'s own sources for `#[allow]` attributes. Of no use to an application | Scan runs |
 | `DATABASE_URL` | `eventcore-demo` | PostgreSQL connection string for the demonstration application | `postgres://postgres:postgres@localhost:5433/postgres` |
 | `POSTGRES_HOST` | Workspace tests, benchmarks and `eventcore-stress` | PostgreSQL host | `localhost` |
 | `POSTGRES_PORT` | Workspace tests, benchmarks, `eventcore-stress` and `docker-compose.yml` | PostgreSQL port | `5433` |

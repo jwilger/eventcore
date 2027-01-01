@@ -2,6 +2,7 @@
 name = "eventcore-demo"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Runnable demo application showcasing EventCore with the PostgreSQL backend"
 license.workspace = true
 repository.workspace = true

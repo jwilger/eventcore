@@ -4,8 +4,8 @@
 //! `experimental-modeling` feature, the items of the model check only with
 //! `experimental-model-check`, and all of it is outside EventCore's
 //! compatibility guarantee: any release may change or remove it. Pin the
-//! exact EventCore version in a project that uses it. docs.rs does not render
-//! this module ([#100](https://github.com/jwilger/eventcore/issues/100)).
+//! exact EventCore version in a project that uses it. The docs.rs build
+//! enables both features; applications must opt in.
 //!
 //! # What it is for
 //!

@@ -99,6 +99,25 @@ jobs:
           POSTGRES_PORT: "5432"
         run: cargo test --doc --workspace --all-features
 
+  msrv:
+    name: Minimum supported Rust
+    # Override the stable channel selected by rust-toolchain.toml.
+    env:
+      RUSTUP_TOOLCHAIN: "1.95.0"
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Check every member declares the tested minimum
+        run: |
+          rustc --version | grep -F 'rustc 1.95.0 '
+          cargo metadata --locked --no-deps --format-version 1 |
+            jq -e 'all(.packages[]; .rust_version == "1.95")'
+      - run: cargo build --locked --workspace --all-features
+
   format:
     name: Format
     runs-on: ubuntu-latest
@@ -159,6 +178,22 @@ jobs:
           cargo test -p eventcore-check --no-default-features --doc
           cargo doc -p eventcore-check --features experimental-check --no-deps
 
+      - name: Check default and docs.rs feature sets
+        run: |
+          cargo doc --no-deps -p eventcore-macros
+          cargo doc --no-deps -p eventcore
+          for package in eventcore-macros eventcore; do
+            features=$(cargo metadata --locked --no-deps --format-version 1 |
+              jq -er --arg name "$package" '
+                .packages[] | select(.name == $name)
+                | .metadata.docs.rs.features | join(",")')
+            cargo doc --no-deps -p "$package" --features "$features"
+          done
+          test -f target/doc/eventcore_macros/derive.ModelCommand.html
+          test -f target/doc/eventcore/model/fn.check.html
+          grep -q 'reexport.postgres' target/doc/eventcore/index.html
+          grep -q 'reexport.sqlite' target/doc/eventcore/index.html
+
       - name: Build API documentation
         run: cargo doc --workspace --all-features --no-deps
 
@@ -177,6 +212,16 @@ jobs:
 
       - name: Cache dependencies
         uses: Swatinem/rust-cache@v2
+
+      - name: Reject lint suppression attributes in the facade
+        run: |
+          if git grep -nE '#!?\[[[:space:]]*allow[[:space:]]*\(' -- \
+            'eventcore/src/*.rs' 'eventcore/tests/*.rs' \
+            'eventcore/examples/*.rs'; then
+            exit 1
+          else
+            test "$?" -eq 1  # No matches, not a git error.
+          fi
 
       - name: Run clippy
         run: cargo clippy --workspace --all-targets --all-features
@@ -387,6 +432,7 @@ jobs:
     needs:
       - changes
       - test
+      - msrv
       - format
       - guide
       - rustdoc
@@ -400,6 +446,7 @@ jobs:
         run: |
           echo "changes: ${{ needs.changes.result }}"
           echo "test: ${{ needs.test.result }}"
+          echo "msrv: ${{ needs.msrv.result }}"
           echo "format: ${{ needs.format.result }}"
           echo "guide: ${{ needs.guide.result }}"
           echo "rustdoc: ${{ needs.rustdoc.result }}"
@@ -413,6 +460,7 @@ jobs:
           for result in \
             "${{ needs.changes.result }}" \
             "${{ needs.test.result }}" \
+            "${{ needs.msrv.result }}" \
             "${{ needs.format.result }}" \
             "${{ needs.guide.result }}" \
             "${{ needs.rustdoc.result }}" \

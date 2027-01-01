@@ -3,11 +3,8 @@
 This chapter starts a Rust project that records one fact, "the library
 acquired this copy", in an event store and reads it back. You need the ideas
 from [Event sourcing from first principles](../foundations/event-sourcing.md)
-(events, streams and commands) and Rust 1.88 or later. No EventCore crate
-declares that minimum, a known defect
-([#109](https://github.com/jwilger/eventcore/issues/109)), so on an older
-toolchain the build fails inside `eventcore` with an error about let chains
-and cargo does not say which version is needed.
+(events, streams and commands) and Rust 1.95 or later. Check your compiler
+with `rustc --version`.
 
 The tutorial builds the library designed in
 [Modeling the library](../foundations/modeling-the-library.md), one slice per

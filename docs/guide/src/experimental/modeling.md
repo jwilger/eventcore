@@ -50,9 +50,9 @@ check code and its `inventory` dependency, out of a release build. In a virtual 
 `resolver = "2"` (or later) in the root `[workspace]` table; the edition
 default does not apply there.
 
-docs.rs does not show `eventcore::model`, a known defect
-([#100](https://github.com/jwilger/eventcore/issues/100)). Build the pages in
-your own project:
+The docs.rs build enables `experimental-model-check` for this revision.
+The published 3.1.0 pages omit `eventcore::model`. To see the API for the
+revision you use, build the pages in your own project:
 
 ```sh
 cargo doc -p eventcore --open

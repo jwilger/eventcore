@@ -2,6 +2,7 @@
 name = "eventcore-memory"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "In-memory event store adapter for EventCore event sourcing library"
 license.workspace = true
 repository.workspace = true

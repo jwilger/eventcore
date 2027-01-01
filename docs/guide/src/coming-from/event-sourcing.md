@@ -369,8 +369,8 @@ store, both on a single stream and on overlapping sets of streams. Test
 on the backend you deploy.
 
 The contribution rules require zero surviving mutants under `cargo mutants`,
-which CI runs on release pull requests. The sources need Rust 1.88, which no crate declares as its
-`rust-version` ([#109]). Known defects are tracked as
+which CI runs on release pull requests. CI also builds all crates on the
+[minimum Rust version](../reference/crates.md#rust-version). Known defects are tracked as
 [open issues](https://github.com/jwilger/eventcore/issues), and this book
 links the issue wherever it describes the behavior.
 
@@ -386,4 +386,3 @@ links the issue wherever it describes the behavior.
 [`Event::event_type_name`]: https://docs.rs/eventcore/latest/eventcore/trait.Event.html#tymethod.event_type_name
 [`TestScenario`]: https://docs.rs/eventcore-testing/latest/eventcore_testing/struct.TestScenario.html
 [#67]: https://github.com/jwilger/eventcore/issues/67
-[#109]: https://github.com/jwilger/eventcore/issues/109

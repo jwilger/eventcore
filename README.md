@@ -149,14 +149,13 @@ serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-EventCore needs Rust 1.88 or later, which its manifests do not declare yet
-([#109](https://github.com/jwilger/eventcore/issues/109)). All EventCore
-crates share one version number, so use the same version for each. The
+The development version after 3.1.0 requires **Rust 1.95 or later**.
+All EventCore crates share one version number, so use the same version for each. The
 `eventcore` crate has these features:
 
 | Feature                    | Default | Effect                                                         |
 | -------------------------- | ------- | -------------------------------------------------------------- |
-| `macros`                   | on      | Re-exports `#[derive(Command)]`                                |
+| `macros`                   | on      | Re-exports `Command` and `StreamIdentity` derives              |
 | `postgres`                 | off     | Adds the PostgreSQL backend as `eventcore::postgres`           |
 | `sqlite`                   | off     | Adds the SQLite backend as `eventcore::sqlite`                 |
 | `sqlite-encryption`        | off     | Enables `sqlite` and links SQLCipher for encryption at rest    |

@@ -2,12 +2,17 @@
 name = "eventcore"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Type-driven event sourcing library for Rust with atomic multi-stream commands"
 license.workspace = true
 repository.workspace = true
 
 [lints]
 workspace = true
+
+[package.metadata.docs.rs]
+# SQLCipher changes the linked library, not the public API.
+features = ["postgres", "sqlite", "experimental-model-check"]
 
 [features]
 default = ["macros"]

@@ -392,7 +392,7 @@ these errors. They map `NaN` to zero and clamp other inputs to the range.
 ## Experimental modeling
 
 These types exist only with the `experimental-modeling` or
-`experimental-model-check` feature, which docs.rs does not render ([#100]).
+`experimental-model-check` feature. The docs.rs build enables both.
 [The modeling layer and model check](../experimental/modeling.md) lists the
 diagnostic codes `ECM001` through `ECM009` and `ECM101` through `ECM103`.
 
@@ -406,5 +406,3 @@ diagnostic codes `ECM001` through `ECM009` and `ECM101` through `ECM103`.
 for invalid input and a list of `Finding` values for scenario mismatches, both
 covered in
 [Checking scenarios with eventcore-check](../experimental/eventcore-check.md).
-
-[#100]: https://github.com/jwilger/eventcore/issues/100

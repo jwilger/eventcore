@@ -74,8 +74,11 @@ use `sqlite-encryption` instead of `sqlite`. `eventcore-check` compiles to
 an empty library with its default features.
 
 Features that begin with `experimental-` are outside the semantic versioning
-guarantee, and docs.rs does not render the API they gate ([#100]).
-[What experimental means](../experimental/overview.md) explains the policy.
+guarantee. [What experimental means](../experimental/overview.md) explains
+that policy. The docs.rs build enables `postgres`, `sqlite` and
+`experimental-model-check` on `eventcore`, `experimental-modeling` on
+`eventcore-macros` and `experimental-teml` on `eventcore-check`. These are
+not the defaults for applications. SQLCipher adds no API to document.
 
 ## Exports of `eventcore`
 
@@ -204,14 +207,7 @@ eventcore-testing = { path = "../eventcore/eventcore-testing" }
 
 ## Rust version
 
-An application that depends on `eventcore` needs Rust 1.88 or later: the 2024
-edition needs Rust 1.85, and `eventcore`, `eventcore-macros`, `eventcore-fs`,
-and `eventcore-check` use let-chains, which need Rust 1.88. No manifest
-declares `rust-version`, a known defect ([#109]), so an older toolchain fails
-with a syntax error inside `eventcore` where Cargo would otherwise report the
-required version. The repository's `rust-toolchain.toml` selects the `stable`
-channel without pinning a release, so only the stable compiler current at each
-release is tested.
-
-[#100]: https://github.com/jwilger/eventcore/issues/100
-[#109]: https://github.com/jwilger/eventcore/issues/109
+Every crate declares Rust 1.95 as its minimum supported Rust version. CI
+builds the workspace with all features on 1.95.0 and runs the test suite
+on stable. The repository's `rust-toolchain.toml` selects `stable` for
+development. Use at least 1.95 in your build image as well.

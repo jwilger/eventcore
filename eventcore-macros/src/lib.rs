@@ -34,8 +34,8 @@
 //! | --- | --- | --- |
 //! | [`#[derive(Command)]`](derive@Command) with `#[stream]` | none | Implements `CommandStreams` from the fields that name a command's streams |
 //! | [`#[derive(StreamIdentity)]`](derive@StreamIdentity) | none | Lets a newtype around a `StreamId` name a stream in a command |
-//! | [`#[derive(ModelInput)]`](derive@ModelInput), [`ModelCommand`](derive@ModelCommand), [`ModelEvent`](derive@ModelEvent), [`ModelState`](derive@ModelState), [`ModelReadModel`](derive@ModelReadModel), [`ModelEffect`](derive@ModelEffect), [`ModelOutput`](derive@ModelOutput) with `#[model(...)]` | `experimental-modeling` | Declare the fields of a modeled component and generate its builder |
-//! | [`mapping!`] | `experimental-modeling` | Declares how one modeled field is computed from others |
+//! | `ModelInput`, `ModelCommand`, `ModelEvent`, `ModelState`, `ModelReadModel`, `ModelEffect`, `ModelOutput` with `#[model(...)]` | `experimental-modeling` | Declare the fields of a modeled component and generate its builder |
+//! | `mapping!` | `experimental-modeling` | Declares how one modeled field is computed from others |
 //!
 //! `require!`, the macro that turns a failed condition into a refusal inside a
 //! command, is a declarative macro defined in `eventcore` itself and is
@@ -45,12 +45,16 @@
 //!
 //! | Feature | Default | Effect |
 //! | --- | --- | --- |
-//! | `experimental-modeling` | Off | Compiles the modeling derives and [`mapping!`]. Turn it on through the `experimental-modeling` feature of `eventcore`, which also provides the `eventcore::model` module the generated code needs |
+//! | `experimental-modeling` | Off | Compiles the modeling derives and `mapping!`. Turn it on through the `experimental-modeling` feature of `eventcore`, which also provides the `eventcore::model` module the generated code needs |
 //!
 //! Everything behind `experimental-modeling` is outside EventCore's
 //! compatibility guarantee and may change or disappear in any release. The
 //! guide chapter [What experimental means] states the policy.
 //!
+#![cfg_attr(
+    feature = "experimental-modeling",
+    doc = "\nSee [`ModelInput`](derive@ModelInput), [`ModelCommand`](derive@ModelCommand), [`ModelEvent`](derive@ModelEvent), [`ModelState`](derive@ModelState), [`ModelReadModel`](derive@ModelReadModel), [`ModelEffect`](derive@ModelEffect), [`ModelOutput`](derive@ModelOutput) and [`mapping!`].\n"
+)]
 //! # Further reading
 //!
 //! [Streams and consistency boundaries] explains what declaring a stream

@@ -171,11 +171,9 @@
 //!
 //! The APIs behind a feature whose name starts with `experimental-` are
 //! outside EventCore's compatibility guarantee and may change or be removed
-//! in any release. docs.rs builds this crate with its default features, so it
-//! shows none of the feature-gated items
-//! ([#100](https://github.com/jwilger/eventcore/issues/100)); run
-//! `cargo doc -p eventcore` in a project that enables them to read their
-//! documentation.
+//! in any release. The docs.rs build enables `postgres`, `sqlite` and
+//! `experimental-model-check` in addition to the defaults. To see just the
+//! APIs enabled by your application, run `cargo doc -p eventcore` there.
 //!
 //! # Event stores
 //!
@@ -394,11 +392,11 @@ macro_rules! __eventcore_register_model_descriptor {
     };
 }
 
-// Re-export PostgreSQL backend when the "postgres" feature is enabled
+/// PostgreSQL backend. Requires the `postgres` feature.
 #[cfg(feature = "postgres")]
 pub use eventcore_postgres as postgres;
 
-// Re-export SQLite backend when the "sqlite" feature is enabled
+/// SQLite backend. Requires the `sqlite` feature.
 #[cfg(feature = "sqlite")]
 pub use eventcore_sqlite as sqlite;
 
