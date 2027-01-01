@@ -3,11 +3,11 @@
 macro-ui = { max-threads = 1 }
 # Keep database-level fixtures identifiable via show-config test-groups.
 postgres-database = { max-threads = 1 }
-# Bound competing schema migrations and commits around two-second runner checks.
+# The transactional and reset fixtures share a server and short runner deadlines.
 postgres-projection = { max-threads = 2 }
 
 [[profile.default.overrides]]
-filter = 'package(=eventcore-postgres) & binary(=transactional_projection_contract_test)'
+filter = 'package(=eventcore-postgres) & (binary(=transactional_projection_contract_test) | binary(=projection_reset_test))'
 test-group = 'postgres-projection'
 
 [[profile.default.overrides]]
