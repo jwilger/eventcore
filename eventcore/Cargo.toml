@@ -27,7 +27,7 @@ sqlite-encryption = ["sqlite", "eventcore-sqlite/encryption"]
 
 [dependencies]
 # Core types from shared vocabulary crate
-eventcore-types = { version = "3.1.0", path = "../eventcore-types" }
+eventcore-types = { version = "4.0.0", path = "../eventcore-types" }
 
 # Runtime dependencies for execute() and retry logic
 chrono = { version = "0.4.42", features = ["serde"] }
@@ -40,13 +40,13 @@ tracing = "0.1.44"
 uuid = { version = "1.23.1", features = ["serde", "v1", "v7"] }
 
 # Optional dependency for derive macros (enabled by default)
-eventcore-macros = { version = "3.1.0", path = "../eventcore-macros", optional = true }
+eventcore-macros = { version = "4.0.0", path = "../eventcore-macros", optional = true }
 
 # Each store can be selected independently.
-eventcore-memory = { version = "3.1.0", path = "../eventcore-memory", optional = true }
-eventcore-fs = { version = "3.1.0", path = "../eventcore-fs", optional = true }
-eventcore-postgres = { version = "3.1.0", path = "../eventcore-postgres", optional = true }
-eventcore-sqlite = { version = "3.1.0", path = "../eventcore-sqlite", optional = true }
+eventcore-memory = { version = "4.0.0", path = "../eventcore-memory", optional = true }
+eventcore-fs = { version = "4.0.0", path = "../eventcore-fs", optional = true }
+eventcore-postgres = { version = "4.0.0", path = "../eventcore-postgres", optional = true }
+eventcore-sqlite = { version = "4.0.0", path = "../eventcore-sqlite", optional = true }
 futures = "0.3.32"
 inventory = { version = "0.3.24", optional = true }
 
