@@ -54,9 +54,9 @@ jitter is applied.
 | --- | --- | --- |
 | [`eventcore::COMMAND_STATE_SNAPSHOT_REFRESH_THRESHOLD`](https://docs.rs/eventcore/3.1.0/eventcore/constant.COMMAND_STATE_SNAPSHOT_REFRESH_THRESHOLD.html) | `usize` | 100 |
 
-The threshold cannot be changed.
-[Command-state snapshots](../concepts/snapshots.md) explains how `execute`
-uses it.
+This fixed threshold counts events across all streams in a full replay,
+including a [replay after a snapshot fails to decode](../concepts/snapshots.md#when-a-snapshot-cannot-be-decoded).
+Catching up a usable snapshot takes only one new event to trigger a save.
 
 ## Polling projections
 

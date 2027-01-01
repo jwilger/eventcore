@@ -17,7 +17,7 @@ has four variants, and they sort failures by who has to act next.
 | `BusinessRuleViolation` | Your `handle` | No | The command was refused. Tell the user why. |
 | `ConcurrencyError` | The executor | Yes, until the policy ran out | Others kept changing the same streams. Nothing was written. Try later or report busy. |
 | `EventStoreError` | The store, or the executor while building the write | No | Infrastructure failed or the code has a defect. Log it and do not show it to the user. |
-| `ValidationError` | Your code, and two default methods | No | A command or snapshot was malformed. |
+| `ValidationError` | Your code or the default snapshot serializer | No | The command was malformed or its state could not be serialized. |
 
 `execute` never retries an error just because `handle` returned it. It can
 retry a **version conflict** while checking that decision, though. A store
@@ -154,12 +154,13 @@ retry the command in that situation, it may be applied a second time. An
 ## `ValidationError`
 
 `ValidationError(String)` is for input that is malformed rather than refused.
-EventCore itself produces it in one situation: a command returns a snapshot ID
-from `command_state_snapshot_id` without overriding the methods that serialize
-and deserialize its state, whose default implementations return this error.
-Beyond that the variant is yours. The snapshot methods should return it when
-stored state cannot be read (see [Command-state snapshots](snapshots.md)), and
 `handle` may return it for a command that should never have been constructed.
+
+Both default snapshot conversion methods return `ValidationError`, but only
+an error from `serialize_command_state_snapshot` reaches the caller. If
+`deserialize_command_state_snapshot` returns this or any other error for
+saved state or a replay checkpoint, `execute` warns and
+[replays from scratch](snapshots.md#when-a-snapshot-cannot-be-decoded).
 
 Prefer to make invalid commands unrepresentable instead. A `StreamId` cannot
 be built from an empty string, and `AcquireCopies::new` in

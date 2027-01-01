@@ -38,7 +38,10 @@ if an earlier attempt conflicted, even on an empty append.
 Commands that use
 [command-state snapshots](../concepts/snapshots.md) emit the `execute` span
 and none of the three events, a known defect
-([#63](https://github.com/jwilger/eventcore/issues/63)).
+([#63](https://github.com/jwilger/eventcore/issues/63)). They do emit a WARN
+with `snapshot_id` if saved state or a replay checkpoint cannot be decoded.
+It signals a [full replay](../concepts/snapshots.md#when-a-snapshot-cannot-be-decoded),
+not a concurrency retry or a failed command.
 
 ### Projections
 
@@ -85,8 +88,10 @@ below, in which `<b>` is `postgres` or `sqlite`.
 At INFO a command that reads two streams produces four lines, so filter these
 targets to WARN in production. The file store logs append I/O failures and
 [ingestion and checkpoint problems](file-store.md#recover-a-file-projection).
-It logs snapshot failures at ERROR with `operation` and `error`. A missing
-snapshot is a normal cache miss; a malformed or legacy one produces a warning.
+It logs snapshot I/O failures at ERROR with `operation` and `error`. A missing
+snapshot is a normal cache miss. PostgreSQL, SQLite and the file store warn
+when they cannot parse a snapshot record and treat it as missing. The file
+store also warns for legacy snapshot files.
 The in-memory store emits one ERROR, when a poisoned lock prevents releasing
 leadership.
 

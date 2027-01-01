@@ -112,9 +112,10 @@ An append after the read opens is not part of that read, even if it
 happens before the first poll.
 
 A command that opts into [command-state snapshots](snapshots.md) replaces
-steps 1 to 4 with a shorter reconstruction that arrives at the same state and
-the same expected versions. To an operator that path differs from this one:
-it can fail on a snapshot read or write before `handle` runs, and it reports
+steps 1 to 4 with a shorter reconstruction when a usable snapshot exists.
+If the snapshot cannot be decoded, EventCore warns and replays from step 1
+within the same attempt. A storage failure loading or saving a snapshot still
+stops execution before `handle` runs. Commands with a snapshot ID report
 retries less completely ([#63]).
 
 ## The order of the fold

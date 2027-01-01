@@ -31,7 +31,9 @@
 //!   runners first: 3.1.0 did not take these locks. Private in-memory stores
 //!   coordinate only runners sharing that store.
 //! - **Checkpoints and snapshots** are rows in the same file as the events and
-//!   last as long as the file does.
+//!   last as long as the file does. If a command-state snapshot's JSON cannot
+//!   be decoded, the store warns with its ID and treats it as absent. The next
+//!   save can replace it. Database errors still fail the operation.
 //! - **Triggers reject accidental edits.** After migration, `UPDATE`, `DELETE`
 //!   and conflicting `REPLACE` operations cannot overwrite events. A file owner
 //!   can remove the triggers, so restrict write access to the database.
@@ -803,6 +805,35 @@ fn read_page(
     Ok((head, rows.collect()))
 }
 
+fn read_snapshot(
+    conn: &rusqlite::Connection,
+    snapshot_id: &CommandStateSnapshotId,
+) -> rusqlite::Result<Option<CommandStateSnapshot>> {
+    conn.query_row(
+        "SELECT snapshot_data FROM eventcore_command_state_snapshots WHERE snapshot_id = ?1",
+        params![snapshot_id.as_ref()],
+        |row| {
+            // Decode the TEXT bytes here so invalid UTF-8 is also a bad cache
+            // entry, without treating a wrong SQL column type as a cache miss.
+            let value = row.get_ref(0)?;
+            let rusqlite::types::ValueRef::Text(data) = value else {
+                return Err(rusqlite::Error::InvalidColumnType(
+                    0,
+                    "snapshot_data".into(),
+                    value.data_type(),
+                ));
+            };
+            Ok(serde_json::from_slice(data)
+                .inspect_err(|_| {
+                    warn!(%snapshot_id, "Ignoring unreadable command-state snapshot");
+                })
+                .ok())
+        },
+    )
+    .optional()
+    .map(Option::flatten)
+}
+
 /// Stores each event as a row of `eventcore_events`, with its payload as JSON
 /// text.
 ///
@@ -810,7 +841,7 @@ fn read_page(
 /// stream has `stream_version` 1. Every SQLite error is reported as
 /// [`EventStoreError::StoreFailure`] with the operation that failed. Use
 /// [`std::error::Error::source`] to recover the underlying [`rusqlite::Error`],
-/// a [`serde_json::Error`] for snapshot conversion, or a [`tokio::task::JoinError`]
+/// a [`serde_json::Error`] for snapshot serialization, or a [`tokio::task::JoinError`]
 /// if the blocking task failed.
 impl EventStore for SqliteEventStore {
     /// Returns the events of one stream, oldest first, deserialized from their
@@ -999,15 +1030,14 @@ impl EventStore for SqliteEventStore {
         .map_err(|e| map_join_error(e, Operation::AppendEvents))?
     }
 
-    /// Returns the snapshot stored under `snapshot_id`, or `None` if there is
-    /// none.
+    /// Returns the snapshot stored under `snapshot_id`, or `None` if missing or
+    /// its JSON cannot be decoded as a [`CommandStateSnapshot`]. In the latter
+    /// case the store warns with the ID so `execute` can replay from events.
     ///
     /// # Errors
     ///
     /// Returns [`EventStoreError::StoreFailure`] with
-    /// [`Operation::LoadCommandStateSnapshot`] if the query fails or the stored
-    /// JSON is not a snapshot. `execute` does not fall back to a full
-    /// replay in that case ([#71](https://github.com/jwilger/eventcore/issues/71)).
+    /// [`Operation::LoadCommandStateSnapshot`] if the query or blocking task fails.
     #[instrument(name = "sqlite.snapshot.load", skip(self))]
     async fn load_command_state_snapshot(
         &self,
@@ -1016,26 +1046,10 @@ impl EventStore for SqliteEventStore {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let conn = conn.blocking_lock();
-            let snapshot_data: Option<String> = conn
-                .query_row(
-                    "SELECT snapshot_data FROM eventcore_command_state_snapshots WHERE snapshot_id = ?1",
-                    params![snapshot_id.as_ref()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|e| {
-                    error!(error = %e, "[sqlite.snapshot.load] query failed");
-                    EventStoreError::store_failure(Operation::LoadCommandStateSnapshot, e)
-                })?;
-
-            snapshot_data
-                .map(|data| {
-                    serde_json::from_str(&data).map_err(|e| {
-                        error!(error = %e, "[sqlite.snapshot.load] snapshot deserialization failed");
-                        EventStoreError::store_failure(Operation::LoadCommandStateSnapshot, e)
-                    })
-                })
-                .transpose()
+            read_snapshot(&conn, &snapshot_id).map_err(|e| {
+                error!(error = %e, "[sqlite.snapshot.load] query failed");
+                EventStoreError::store_failure(Operation::LoadCommandStateSnapshot, e)
+            })
         })
         .await
         .map_err(|e| map_join_error(e, Operation::LoadCommandStateSnapshot))?
@@ -1044,17 +1058,17 @@ impl EventStore for SqliteEventStore {
     /// Stores a snapshot under `snapshot_id` unless a newer one is already
     /// there.
     ///
-    /// In one transaction the store reads the existing row and replaces it only
-    /// when the new snapshot [covers](CommandStateSnapshot::covers) it, that
-    /// is, records every stream of the old one at the same or a later version.
-    /// Otherwise the call returns `Ok` and leaves the row alone.
+    /// In one transaction the store reserves the writer and reads the existing
+    /// row. It warns and replaces undecodable snapshot JSON. A readable snapshot
+    /// is replaced only if the new snapshot [covers](CommandStateSnapshot::covers)
+    /// it. Otherwise the call returns `Ok` and leaves the row alone.
     ///
     /// # Errors
     ///
     /// Returns [`EventStoreError::StoreFailure`] with
     /// [`Operation::SaveCommandStateSnapshot`] if the snapshot cannot be
-    /// serialized, the existing row is not a readable snapshot, or SQLite
-    /// rejects a statement, including the transaction's begin or commit.
+    /// serialized, the blocking task fails, or SQLite rejects a statement,
+    /// including the transaction's begin or commit.
     #[instrument(name = "sqlite.snapshot.save", skip(self, snapshot))]
     async fn save_command_state_snapshot(
         &self,
@@ -1068,35 +1082,17 @@ impl EventStore for SqliteEventStore {
         let conn = self.conn.clone();
 
         tokio::task::spawn_blocking(move || {
-            let conn = conn.blocking_lock();
-            let tx = conn.unchecked_transaction().map_err(|e| {
+            let mut conn = conn.blocking_lock();
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| {
                 error!(error = %e, "[sqlite.snapshot.save] begin transaction failed");
                 EventStoreError::store_failure(Operation::SaveCommandStateSnapshot, e)
             })?;
-            let current_data: Option<String> = tx
-                .query_row(
-                    "SELECT snapshot_data FROM eventcore_command_state_snapshots WHERE snapshot_id = ?1",
-                    params![snapshot_id.as_ref()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|e| {
-                    error!(error = %e, "[sqlite.snapshot.save] existing snapshot query failed");
-                    EventStoreError::store_failure(Operation::SaveCommandStateSnapshot, e)
-                })?;
+            let current = read_snapshot(&tx, &snapshot_id).map_err(|e| {
+                error!(error = %e, "[sqlite.snapshot.save] existing snapshot query failed");
+                EventStoreError::store_failure(Operation::SaveCommandStateSnapshot, e)
+            })?;
 
-            let should_save = match current_data {
-                Some(data) => {
-                    let current: CommandStateSnapshot = serde_json::from_str(&data).map_err(|e| {
-                        error!(error = %e, "[sqlite.snapshot.save] existing snapshot deserialization failed");
-                        EventStoreError::store_failure(Operation::SaveCommandStateSnapshot, e)
-                    })?;
-                    snapshot.covers(&current)
-                }
-                None => true,
-            };
-
-            if should_save {
+            if current.is_none_or(|current| snapshot.covers(&current)) {
                 let _ = tx
                     .execute(
                         "INSERT INTO eventcore_command_state_snapshots (snapshot_id, snapshot_data, updated_at)

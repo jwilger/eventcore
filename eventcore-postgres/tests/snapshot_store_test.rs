@@ -4,9 +4,10 @@ mod common;
 
 use std::collections::HashMap;
 
+use eventcore_postgres::PostgresEventStore;
 use eventcore_types::{
     CommandStateReplayCheckpoint, CommandStateSnapshot, CommandStateSnapshotId, Event, EventStore,
-    StreamId, StreamVersion, StreamWrites, collect_events,
+    EventStoreError, Operation, StreamId, StreamVersion, StreamWrites, collect_events,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -92,6 +93,164 @@ async fn command_state_snapshots_round_trip_and_never_regress_their_version_vect
         stored.replay_checkpoints[0].state,
         json!({ "balance": 160 })
     );
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn unreadable_snapshot_fields_are_cache_misses_and_can_be_replaced() {
+    // Given JSONB accepted by the table but not by the snapshot decoder
+    let store = common::create_test_store().await;
+    let pool = sqlx::PgPool::connect(&common::connection_string())
+        .await
+        .expect("connect");
+    let rebuilt = CommandStateSnapshot::new(
+        json!({"balance": 12}),
+        HashMap::from([(
+            StreamId::try_new("one").expect("stream ID"),
+            StreamVersion::new(1),
+        )]),
+    );
+    for (state, versions, checkpoints) in [
+        ("{}", json!({"one": "bad"}), json!([])),
+        ("{}", json!({"invalid*": 99}), json!([])),
+        ("{}", json!({"one": 99}), json!([{}])),
+        ("1e400", json!({"one": 99}), json!([])),
+    ] {
+        let id = snapshot_id();
+        let _ = sqlx::query(
+            "INSERT INTO eventcore_command_state_snapshots
+                 (snapshot_id, state, stream_versions, replay_checkpoints)
+             VALUES ($1, $2::text::jsonb, $3, $4)",
+        )
+        .bind(id.as_ref())
+        .bind(state)
+        .bind(versions)
+        .bind(checkpoints)
+        .execute(&pool)
+        .await
+        .expect("import snapshot");
+
+        // When loading the row directly, it is absent and the warning identifies it
+        assert!(
+            store
+                .load_command_state_snapshot(id.clone())
+                .await
+                .expect("load")
+                .is_none()
+        );
+        let field = format!("snapshot_id={id}");
+        logs_assert(|lines| {
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("WARN") && line.contains(&field))
+            );
+            Ok(())
+        });
+
+        // Then even a lower version replaces the unreadable snapshot
+        store
+            .save_command_state_snapshot(id.clone(), rebuilt.clone())
+            .await
+            .expect("repair");
+        let loaded = store
+            .load_command_state_snapshot(id)
+            .await
+            .expect("load")
+            .expect("repaired");
+        assert_eq!(loaded.state, rebuilt.state);
+        assert_eq!(loaded.stream_versions, rebuilt.stream_versions);
+    }
+}
+
+#[tokio::test]
+async fn concurrent_saves_cannot_regress_an_existing_snapshot() {
+    // Given an already populated row that both refreshes cover
+    let store = common::create_test_store().await;
+    let id = snapshot_id();
+    let stream = stream_id();
+    let at = |version| {
+        CommandStateSnapshot::new(
+            json!({"balance": version}),
+            HashMap::from([(stream.clone(), StreamVersion::new(version))]),
+        )
+    };
+    store
+        .save_command_state_snapshot(id.clone(), at(1))
+        .await
+        .expect("seed");
+
+    // When both writers refresh the same snapshot concurrently
+    let (newer, stale) = tokio::join!(
+        store.save_command_state_snapshot(id.clone(), at(3)),
+        store.save_command_state_snapshot(id.clone(), at(2)),
+    );
+    newer.expect("newer save");
+    stale.expect("stale save");
+
+    // Then the newer snapshot wins regardless of lock order
+    let loaded = store
+        .load_command_state_snapshot(id)
+        .await
+        .expect("load")
+        .expect("saved");
+    assert_eq!(loaded.state, at(3).state);
+    assert_eq!(loaded.stream_versions, at(3).stream_versions);
+}
+
+#[tokio::test]
+async fn snapshot_column_type_errors_are_not_cache_misses() {
+    // Given an incompatible temporary table local to a single connection
+    common::ensure_postgres_running();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&common::connection_string())
+        .await
+        .expect("connect");
+    let _ = sqlx::query(
+        "CREATE TEMP TABLE eventcore_command_state_snapshots (
+             snapshot_id TEXT PRIMARY KEY, state TEXT, stream_versions JSONB,
+             replay_checkpoints JSONB, updated_at TIMESTAMPTZ
+         )",
+    )
+    .execute(&pool)
+    .await
+    .expect("incompatible schema");
+    let id = snapshot_id();
+    let _ = sqlx::query(
+        "INSERT INTO eventcore_command_state_snapshots VALUES ($1, 'not JSON', '{}', '[]', NOW())",
+    )
+    .bind(id.as_ref())
+    .execute(&pool)
+    .await
+    .expect("seed");
+    let store = PostgresEventStore::from_pool(pool);
+
+    // When loading or comparing the row
+    let load = store
+        .load_command_state_snapshot(id.clone())
+        .await
+        .expect_err("wrong type");
+    let save = store
+        .save_command_state_snapshot(id, CommandStateSnapshot::new(json!({}), HashMap::new()))
+        .await
+        .expect_err("wrong type");
+
+    // Then neither operation treats the schema error as a broken cache entry
+    assert!(matches!(
+        load,
+        EventStoreError::StoreFailure {
+            operation: Operation::LoadCommandStateSnapshot,
+            ..
+        }
+    ));
+    assert!(matches!(
+        save,
+        EventStoreError::StoreFailure {
+            operation: Operation::SaveCommandStateSnapshot,
+            ..
+        }
+    ));
 }
 
 #[tokio::test]

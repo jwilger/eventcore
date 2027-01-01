@@ -127,32 +127,83 @@ async fn snapshot_commit_failure_still_identifies_the_snapshot_save() {
 }
 
 #[tokio::test]
-async fn malformed_snapshot_preserves_json_error_on_load_and_save() {
-    // Given an imported snapshot that cannot be decoded
+async fn unreadable_snapshots_are_cache_misses_and_can_be_replaced() {
+    // Given malformed JSON, invalid UTF-8, a bad version and an invalid checkpoint
     let conn = rusqlite::Connection::open_in_memory().expect("open");
     conn.execute_batch(
-        "CREATE TABLE eventcore_command_state_snapshots (snapshot_id TEXT PRIMARY KEY, snapshot_data TEXT);
-         INSERT INTO eventcore_command_state_snapshots VALUES ('accounts::state', 'not JSON');",
-    ).expect("import snapshot");
+        r#"CREATE TABLE eventcore_command_state_snapshots (
+               snapshot_id TEXT PRIMARY KEY, snapshot_data TEXT NOT NULL, updated_at TEXT
+           );
+           INSERT INTO eventcore_command_state_snapshots (snapshot_id, snapshot_data) VALUES
+               ('syntax', 'not JSON'),
+               ('encoding', CAST(x'ff' AS TEXT)),
+               ('version', '{"state":{},"stream_versions":{"one":-1}}'),
+               ('checkpoint', '{"state":{},"stream_versions":{"one":99},"replay_checkpoints":[{}]}');"#,
+    ).expect("import snapshots");
+    let store = SqliteEventStore::from_connection(conn);
+    let rebuilt = CommandStateSnapshot::new(
+        serde_json::json!({"balance": 12}),
+        HashMap::from([(
+            StreamId::try_new("one").expect("stream ID"),
+            StreamVersion::new(1),
+        )]),
+    );
+    for key in ["syntax", "encoding", "version", "checkpoint"] {
+        let id = CommandStateSnapshotId::try_new(key).expect("snapshot ID");
+        // When loading the record directly, it is absent rather than a store failure
+        assert!(
+            store
+                .load_command_state_snapshot(id.clone())
+                .await
+                .expect("load")
+                .is_none()
+        );
+
+        // Then even a lower version replaces the unreadable snapshot
+        store
+            .save_command_state_snapshot(id.clone(), rebuilt.clone())
+            .await
+            .expect("repair");
+        let loaded = store
+            .load_command_state_snapshot(id)
+            .await
+            .expect("load")
+            .expect("repaired");
+        assert_eq!(loaded.state, rebuilt.state);
+        assert_eq!(loaded.stream_versions, rebuilt.stream_versions);
+    }
+}
+
+#[tokio::test]
+async fn snapshot_column_type_errors_are_not_cache_misses() {
+    // Given an incompatible column instead of the expected JSON text
+    let conn = rusqlite::Connection::open_in_memory().expect("open");
+    conn.execute_batch(
+        "CREATE TABLE eventcore_command_state_snapshots (
+             snapshot_id TEXT PRIMARY KEY, snapshot_data INTEGER, updated_at TEXT
+         );
+         INSERT INTO eventcore_command_state_snapshots VALUES ('accounts::state', 42, NULL);",
+    )
+    .expect("incompatible schema");
     let store = SqliteEventStore::from_connection(conn);
     let id = CommandStateSnapshotId::try_new("accounts::state").expect("snapshot ID");
 
-    // When loading it directly or comparing it with a proposed replacement
+    // When reading or comparing the row
     let load = store
         .load_command_state_snapshot(id.clone())
         .await
-        .expect_err("invalid snapshot");
+        .expect_err("wrong type");
     let save = store
         .save_command_state_snapshot(
             id,
             CommandStateSnapshot::new(serde_json::json!({}), HashMap::new()),
         )
         .await
-        .expect_err("invalid snapshot");
+        .expect_err("wrong type");
 
-    // Then both operations retain the decoder's error
-    assert_failure::<serde_json::Error>(&load, Operation::LoadCommandStateSnapshot);
-    assert_failure::<serde_json::Error>(&save, Operation::SaveCommandStateSnapshot);
+    // Then the driver errors retain their operation
+    assert_failure::<rusqlite::Error>(&load, Operation::LoadCommandStateSnapshot);
+    assert_failure::<rusqlite::Error>(&save, Operation::SaveCommandStateSnapshot);
 }
 
 #[tokio::test]

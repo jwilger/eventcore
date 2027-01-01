@@ -109,7 +109,7 @@ version conflict. See
 | Saga, process manager | No type. One that only keeps streams consistent becomes a single command. One that spans time or other systems remains, as an automation you write ([below](#translating-an-existing-design)). |
 | Subscription, catch-up projection, category and by-type streams | A [`Projector`] run by [`run_projection`], which polls and delivers every event of one Rust event type, from all streams ([below](#projections-poll-one-event-at-a-time)). |
 | Global position | [`StreamPosition`], an opaque value passed to `Projector::apply`. On PostgreSQL only the transactional runner reads in commit order. |
-| Snapshot | An opt-in [snapshot of one command's folded state](../concepts/snapshots.md), replaced whenever an execution finds newer events. |
+| Snapshot | An opt-in [cache of one command's folded state](../concepts/snapshots.md). An undecodable snapshot triggers a full replay; an undecodable event fails the command. |
 | Upcaster | Nothing. [Schema changes](../how-to/schema-evolution.md) are serde attributes and new variants. |
 | Event type name | [`Event::event_type_name`], one name for the whole Rust type. The variant is inside the payload. |
 | Given/When/Then test fixture | [`TestScenario`] in `eventcore-testing`; see [Testing](../tutorial/07-testing.md). |

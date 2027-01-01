@@ -22,8 +22,14 @@ An issue number in a row marks a tracked defect that affects it.
 | --- | --- | --- | --- |
 | `BusinessRuleViolation(Box<dyn Error + Send + Sync>)` | `handle` refuses the command, through `require!`, through `?` on a `String` or `&str`, or by boxing your own error type | Only on a version conflict during the check below | Report the refusal to the user. Downcast the boxed error to recover your own type |
 | `ConcurrencyError(u32)` | Every attempt allowed by the `RetryPolicy` ended in a version conflict. The number is the policy's `max_retries` | Already retried | Try again later, raise `max_retries`, or reduce contention on the stream |
-| `EventStoreError(EventStoreError)` | The store failed to read or append for a reason other than a version conflict, or failed to load or save a command-state snapshot. A snapshot that cannot be read fails the command on every attempt ([#71]) | No | Match on the inner variant, listed in the next table |
-| `ValidationError(String)` | A command declares a snapshot ID without implementing `serialize_command_state_snapshot` or `deserialize_command_state_snapshot`, or your own code returns it | No | Fix the command |
+| `EventStoreError(EventStoreError)` | The store failed to read or append for a reason other than a version conflict, or a storage operation failed while loading or saving a command-state snapshot | No | Match on the inner variant, listed in the next table |
+| `ValidationError(String)` | A command uses the default `serialize_command_state_snapshot`, or your serializer or `handle` returns this error | No | Fix the command |
+
+An undecodable [command-state snapshot](../concepts/snapshots.md#when-a-snapshot-cannot-be-decoded)
+triggers a warning and a full replay in the same attempt. Neither a malformed
+snapshot record nor an error decoding saved state or a replay checkpoint
+reaches the caller. Event decoding, snapshot serialization and replacement
+write failures still do.
 
 If `handle` returns an error after the command read more than one distinct
 stream, `execute` checks all the versions with an empty append. This applies
@@ -373,7 +379,6 @@ covered in
 [Checking scenarios with eventcore-check](../experimental/eventcore-check.md).
 
 [#64]: https://github.com/jwilger/eventcore/issues/64
-[#71]: https://github.com/jwilger/eventcore/issues/71
 [#75]: https://github.com/jwilger/eventcore/issues/75
 [#85]: https://github.com/jwilger/eventcore/issues/85
 [#87]: https://github.com/jwilger/eventcore/issues/87

@@ -302,8 +302,8 @@ use eventcore_types::{EventStore, EventStoreError, MaxRetries, StreamVersion, St
 /// [`CommandLogic::command_state_snapshot_id`] and has no usable snapshot
 /// stored under it. Such an attempt replays every stream in full, and if the
 /// events folded across all of the command's streams number at least this
-/// many, the resulting state is saved. Once a snapshot exists the threshold no
-/// longer applies: any later attempt that finds new events saves a
+/// many, the resulting state is saved. When catching up a usable snapshot
+/// the threshold no longer applies: any attempt that finds new events saves a
 /// replacement, however few they are.
 ///
 /// The value is fixed and cannot be configured. [Command-state snapshots] in
@@ -928,10 +928,10 @@ pub(crate) fn compute_retry_delay_ms(
 /// a full replay would give, and the decision, append and retries are
 /// unchanged.
 ///
-/// A stored snapshot that cannot be deserialized fails the command on every
-/// execution until the command uses a different ID; `execute` does not fall
-/// back to a replay
-/// ([#71](https://github.com/jwilger/eventcore/issues/71)).
+/// If the saved state or any checkpoint cannot be decoded, or its replay
+/// order or version vector is inconsistent, `execute` warns with `snapshot_id`
+/// and replays from scratch. The full replay threshold applies. Store access,
+/// event decoding and serialization errors still fail the command.
 ///
 /// # Errors
 ///
@@ -943,7 +943,7 @@ pub(crate) fn compute_retry_delay_ms(
 /// | [`CommandError::EventStoreError`] holding `DeserializationFailed` | A stored event in a stream the command read could not be decoded as the command's event type | No |
 /// | [`CommandError::EventStoreError`] holding `SerializationFailed` | An event returned by `handle` could not be serialized to JSON | No |
 /// | [`CommandError::EventStoreError`] holding `UndeclaredStream` | An event returned by `handle` names a stream the attempt did not read: one that is neither declared nor discovered | No |
-/// | [`CommandError::ValidationError`] | The command returned a snapshot ID without overriding the snapshot serialization methods, or one of those methods returned this error | No |
+/// | [`CommandError::ValidationError`] | The command did not implement snapshot serialization, or its serializer returned this error | No |
 ///
 /// The inner values are variants of
 /// [`eventcore_types::EventStoreError`]. Its
@@ -959,7 +959,7 @@ pub(crate) fn compute_retry_delay_ms(
 /// retries run out
 /// ([#93](https://github.com/jwilger/eventcore/issues/93)). A refusal or a
 /// store failure emits nothing. A command that uses snapshots emits the span
-/// and none of the events
+/// and the cache warnings described above, but none of the retry or success events
 /// ([#63](https://github.com/jwilger/eventcore/issues/63)). For metrics,
 /// install a [`MetricsHook`].
 ///
@@ -1120,8 +1120,14 @@ where
             .await
             .map_err(CommandError::EventStoreError)?;
 
-        let (state, expected_versions, snapshot_to_persist) =
-            reconstruct_command_snapshot(store, command, &stream_ids, stored_snapshot).await?;
+        let (state, expected_versions, snapshot_to_persist) = reconstruct_command_snapshot(
+            store,
+            command,
+            &stream_ids,
+            &snapshot_id,
+            stored_snapshot,
+        )
+        .await?;
 
         if let Some(snapshot) = snapshot_to_persist {
             store
@@ -1177,6 +1183,7 @@ async fn reconstruct_command_snapshot<C, S>(
     store: &S,
     command: &C,
     stream_ids: &[StreamId],
+    snapshot_id: &CommandStateSnapshotId,
     stored_snapshot: Option<CommandStateSnapshot>,
 ) -> Result<
     (
@@ -1190,66 +1197,53 @@ where
     C: CommandLogic,
     S: EventStore,
 {
-    if let Some(snapshot) = stored_snapshot
-        && snapshot_replay_order_is_valid(command, stream_ids, &snapshot)?
+    let restored = stored_snapshot.and_then(|snapshot| {
+        let restored = restore_snapshot(command, stream_ids, snapshot);
+        if restored.is_none() {
+            tracing::warn!(%snapshot_id, "ignoring unusable command-state snapshot; replaying from events");
+        }
+        restored
+    });
+    if let Some(RestoredSnapshot {
+        snapshot,
+        states,
+        final_state,
+    }) = restored
     {
-        for (index, checkpoint) in snapshot.replay_checkpoints.iter().enumerate() {
+        let mut replay = ReplayProgress::new(stream_ids);
+        for (checkpoint, state) in snapshot.replay_checkpoints.into_iter().zip(states) {
             let stream_id = &checkpoint.stream_id;
+            let _ = replay.queue.pop_front();
+            let _ = replay.visited.insert(stream_id.clone());
             let base_version = checkpoint.stream_versions[stream_id];
-            let state = command.deserialize_command_state_snapshot(checkpoint.state.clone())?;
             let (state, tail_count) =
                 apply_command_stream(store, command, state, stream_id.clone(), Some(base_version))
                     .await?;
 
+            discover_related_streams(command, &state, &mut replay.queue, &mut replay.scheduled);
             if tail_count == 0 {
+                replay.checkpoints.push(checkpoint);
                 continue;
             }
 
-            let mut expected_versions = checkpoint.stream_versions.clone();
-            let _ = expected_versions.insert(
+            replay.expected_versions = checkpoint.stream_versions;
+            let _ = replay.expected_versions.insert(
                 stream_id.clone(),
                 StreamVersion::new(base_version.into_inner() + tail_count),
             );
-            let mut checkpoints = snapshot.replay_checkpoints[..index].to_vec();
-            checkpoints.push(CommandStateReplayCheckpoint {
+            replay.checkpoints.push(CommandStateReplayCheckpoint {
                 stream_id: stream_id.clone(),
                 state: command.serialize_command_state_snapshot(&state)?,
-                stream_versions: expected_versions.clone(),
+                stream_versions: replay.expected_versions.clone(),
             });
-
-            let ReplayProgress {
-                mut queue,
-                mut visited,
-                mut scheduled,
-                ..
-            } = discovery_before_checkpoint(
-                command,
-                stream_ids,
-                &snapshot.replay_checkpoints[..index],
-            )?;
-            let current = queue.pop_front().expect("validated checkpoint queue");
-            debug_assert_eq!(current, *stream_id);
-            let _ = visited.insert(stream_id.clone());
-            discover_related_streams(command, &state, &mut queue, &mut scheduled);
+            replay.state = state;
 
             let ReplayProgress {
                 state,
                 expected_versions,
                 checkpoints,
                 ..
-            } = replay_remaining_streams(
-                store,
-                command,
-                ReplayProgress {
-                    state,
-                    queue,
-                    visited,
-                    scheduled,
-                    expected_versions,
-                    checkpoints,
-                },
-            )
-            .await?;
+            } = replay_remaining_streams(store, command, replay).await?;
 
             let replacement = CommandStateSnapshot::new(
                 command.serialize_command_state_snapshot(&state)?,
@@ -1259,8 +1253,7 @@ where
             return Ok((state, expected_versions, Some(replacement)));
         }
 
-        let state = command.deserialize_command_state_snapshot(snapshot.state)?;
-        return Ok((state, snapshot.stream_versions, None));
+        return Ok((final_state, snapshot.stream_versions, None));
     }
 
     let ReplayProgress {
@@ -1268,12 +1261,7 @@ where
         expected_versions,
         checkpoints,
         ..
-    } = replay_remaining_streams(
-        store,
-        command,
-        discovery_before_checkpoint(command, stream_ids, &[])?,
-    )
-    .await?;
+    } = replay_remaining_streams(store, command, ReplayProgress::new(stream_ids)).await?;
 
     let replayed_events: usize = expected_versions
         .values()
@@ -1293,40 +1281,49 @@ where
     Ok((state, expected_versions, snapshot))
 }
 
-fn snapshot_replay_order_is_valid<C: CommandLogic>(
+struct RestoredSnapshot<State> {
+    snapshot: CommandStateSnapshot,
+    states: Vec<State>,
+    final_state: State,
+}
+
+// Decode the whole cache before reading any tails. Only cache interpretation
+// can fall back; a failed read or serialization must reach the caller.
+fn restore_snapshot<C: CommandLogic>(
     command: &C,
     stream_ids: &[StreamId],
-    snapshot: &CommandStateSnapshot,
-) -> Result<bool, CommandError> {
+    mut snapshot: CommandStateSnapshot,
+) -> Option<RestoredSnapshot<C::State>> {
     if snapshot.stream_versions.len() != snapshot.replay_checkpoints.len() {
-        return Ok(false);
+        return None;
     }
-    let ReplayProgress {
-        mut queue,
-        mut visited,
-        mut scheduled,
-        ..
-    } = discovery_before_checkpoint(command, stream_ids, &[])?;
+    let final_state = command
+        .deserialize_command_state_snapshot(snapshot.state.take())
+        .ok()?;
+    let mut queue = VecDeque::from(stream_ids.to_vec());
+    let mut scheduled = stream_ids.iter().cloned().collect();
+    let mut prefix = HashMap::new();
+    let mut states = Vec::with_capacity(snapshot.replay_checkpoints.len());
     for checkpoint in &snapshot.replay_checkpoints {
-        let Some(stream_id) = queue.pop_front() else {
-            return Ok(false);
-        };
+        let stream_id = queue.pop_front()?;
+        let version = *snapshot.stream_versions.get(&stream_id)?;
         if stream_id != checkpoint.stream_id
-            || !visited.insert(stream_id.clone())
-            || !checkpoint.stream_versions.contains_key(&stream_id)
+            || prefix.insert(stream_id, version).is_some()
+            || checkpoint.stream_versions != prefix
         {
-            return Ok(false);
+            return None;
         }
-        let state = command.deserialize_command_state_snapshot(checkpoint.state.clone())?;
+        let state = command
+            .deserialize_command_state_snapshot(checkpoint.state.clone())
+            .ok()?;
         discover_related_streams(command, &state, &mut queue, &mut scheduled);
+        states.push(state);
     }
-    Ok(queue.is_empty()
-        && snapshot.stream_versions.iter().all(|(stream_id, version)| {
-            snapshot
-                .replay_checkpoints
-                .last()
-                .is_some_and(|last| last.stream_versions.get(stream_id) == Some(version))
-        }))
+    queue.is_empty().then_some(RestoredSnapshot {
+        snapshot,
+        states,
+        final_state,
+    })
 }
 
 struct ReplayProgress<State> {
@@ -1338,30 +1335,17 @@ struct ReplayProgress<State> {
     checkpoints: Vec<CommandStateReplayCheckpoint>,
 }
 
-fn discovery_before_checkpoint<C: CommandLogic>(
-    command: &C,
-    declared_stream_ids: &[StreamId],
-    checkpoints: &[CommandStateReplayCheckpoint],
-) -> Result<ReplayProgress<C::State>, CommandError> {
-    let mut queue = VecDeque::from(declared_stream_ids.to_vec());
-    let mut scheduled = declared_stream_ids.iter().cloned().collect::<HashSet<_>>();
-    let mut visited = HashSet::new();
-    let mut state = C::State::default();
-    for checkpoint in checkpoints {
-        let stream_id = queue.pop_front().expect("validated checkpoint prefix");
-        debug_assert_eq!(stream_id, checkpoint.stream_id);
-        let _ = visited.insert(stream_id);
-        state = command.deserialize_command_state_snapshot(checkpoint.state.clone())?;
-        discover_related_streams(command, &state, &mut queue, &mut scheduled);
+impl<State: Default> ReplayProgress<State> {
+    fn new(stream_ids: &[StreamId]) -> Self {
+        Self {
+            state: State::default(),
+            queue: VecDeque::from(stream_ids.to_vec()),
+            visited: HashSet::new(),
+            scheduled: stream_ids.iter().cloned().collect(),
+            expected_versions: HashMap::new(),
+            checkpoints: Vec::new(),
+        }
     }
-    Ok(ReplayProgress {
-        state,
-        queue,
-        visited,
-        scheduled,
-        expected_versions: HashMap::new(),
-        checkpoints: Vec::new(),
-    })
 }
 
 fn discover_related_streams<C: CommandLogic>(

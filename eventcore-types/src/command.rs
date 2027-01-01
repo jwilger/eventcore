@@ -588,10 +588,10 @@ pub trait CommandLogic: CommandStreams + Send + Sync {
     /// determine everything that shapes the state: the command, every stream
     /// it reads, any other field that `apply` or the resolver consults, and a
     /// version of the state's serialized shape. Change the ID when `State` or
-    /// `apply` changes incompatibly. A stored snapshot that fails to
-    /// deserialize fails the command on every execution, because the executor
-    /// does not fall back to a full fold
-    /// ([#71](https://github.com/jwilger/eventcore/issues/71)).
+    /// `apply` changes incompatibly. If the state or a replay checkpoint
+    /// cannot be decoded, the executor warns with the ID and folds from
+    /// scratch, using the same 100-event threshold. This cannot detect a
+    /// change in meaning that still decodes successfully.
     ///
     /// The guide chapter
     /// [Command-state snapshots](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/snapshots.md)
@@ -633,8 +633,10 @@ pub trait CommandLogic: CommandStreams + Send + Sync {
     /// The default implementation returns [`CommandError::ValidationError`].
     /// An override should return that variant when the JSON has a shape it
     /// does not recognize, in preference to constructing a state that differs
-    /// from the one that was saved. Any error fails the execution and is not
-    /// retried ([#71](https://github.com/jwilger/eventcore/issues/71)).
+    /// from the one that was saved. Any error here discards the entire
+    /// snapshot for this attempt. The executor warns with the snapshot ID
+    /// and replays from the events. Errors serializing the replacement or
+    /// accessing the store still fail the command.
     fn deserialize_command_state_snapshot(
         &self,
         _state: Value,

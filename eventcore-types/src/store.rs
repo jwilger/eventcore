@@ -529,15 +529,15 @@ pub trait EventStore: Sync {
     /// [`save_command_state_snapshot`](Self::save_command_state_snapshot)
     /// while the covered stream prefixes remain intact. If history can change
     /// (for example, by merging files), return `Ok(None)` when a recorded
-    /// version no longer identifies the same ordered events.
+    /// version no longer identifies the same ordered events. If the stored
+    /// record cannot be decoded as a snapshot, warn with `snapshot_id` and
+    /// return `Ok(None)` so the executor can rebuild from the events.
     ///
     /// # Errors
     ///
-    /// Returns [`EventStoreError::StoreFailure`] when the snapshot cannot be
-    /// read. The executor then fails the command; it does not fall back to
-    /// folding the streams from the first event
-    /// ([#71](https://github.com/jwilger/eventcore/issues/71)). The shipped backends report
-    /// [`Operation::LoadCommandStateSnapshot`] here.
+    /// Returns [`EventStoreError::StoreFailure`] for storage access failures,
+    /// including I/O and query errors. These fail the command. The shipped
+    /// backends report [`Operation::LoadCommandStateSnapshot`] here.
     fn load_command_state_snapshot(
         &self,
         _snapshot_id: CommandStateSnapshotId,
@@ -553,9 +553,11 @@ pub trait EventStore: Sync {
     /// it, and otherwise leaves the stored one in place and returns `Ok`. The
     /// rule keeps an attempt that read older history from overwriting a
     /// snapshot that includes more events, so the comparison and the
-    /// replacement should be atomic with respect to other saves. A snapshot
-    /// invalidated by a change to the covered history counts as absent, so a
-    /// rebuilt snapshot can replace it even at lower versions.
+    /// replacement should be atomic with respect to other saves. An undecodable
+    /// record or one invalidated by changed history counts as absent, so a
+    /// rebuilt snapshot can replace it even at lower versions. If only the
+    /// command cannot decode its state, the record still has a version vector
+    /// and the coverage rule still applies.
     ///
     /// The default implementation stores nothing and returns `Ok(())`.
     ///

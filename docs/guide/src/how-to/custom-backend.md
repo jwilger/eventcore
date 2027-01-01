@@ -194,8 +194,16 @@ high. That keeps a command that lost a retry race from overwriting a newer
 snapshot with an older one. If merging or switching histories can change
 which events a version covers, verify the ordered prefixes on load. Treat a
 mismatch as no snapshot, including when comparing versions before a save.
-Report storage failures as `StoreFailure` with `Operation::LoadCommandStateSnapshot`
-or `Operation::SaveCommandStateSnapshot`, not as stream reads or appends.
+If you can read the stored bytes but cannot decode a `CommandStateSnapshot`,
+warn with `snapshot_id`, return `Ok(None)` on load and treat the record as
+absent when saving. Otherwise an invalid record can block its own replacement.
+Leave the state and checkpoint payloads to the command. If it cannot decode
+them, `execute` [replays in full](../concepts/snapshots.md#when-a-snapshot-cannot-be-decoded),
+but the record's versions still count for `covers`.
+
+Do not turn storage failures into cache misses. Report them as `StoreFailure`
+with `Operation::LoadCommandStateSnapshot` or `Operation::SaveCommandStateSnapshot`,
+not as stream reads or appends.
 
 ## Implement `EventReader`
 

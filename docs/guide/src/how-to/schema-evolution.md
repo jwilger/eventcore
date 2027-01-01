@@ -207,8 +207,10 @@ that serde attributes and new variants cannot express, write a custom
 `Deserialize` implementation for the field or variant; it runs on both read
 paths, because both go through serde.
 
-Command-state snapshots are a second stored schema with their own versioning
-rule; see [Command-state snapshots](../concepts/snapshots.md).
+Unlike an event, a [command-state snapshot](../concepts/snapshots.md) can
+be rebuilt if it fails to decode. Still bump the shape version in the
+[snapshot ID](../concepts/snapshots.md#choosing-the-snapshot-id) when old
+state could decode successfully but mean something different.
 
 ## Test a schema change before you ship it
 

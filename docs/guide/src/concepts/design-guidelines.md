@@ -297,7 +297,7 @@ first deployment.
 | [`Event::event_type_name()`] | Stored with every event; `run_projection` selects events by it. | Projectors silently miss earlier names unless you [declare them and rebuild](../how-to/schema-evolution.md#recover-history-written-under-an-earlier-name). |
 | Variant and field names | Inside every stored payload. | Old events fail to deserialize, unless a serde attribute keeps the old name. |
 | [`Projector::name()`] | Key of the checkpoint and of the leadership lock. | The projector starts again from the first event. |
-| [`command_state_snapshot_id`] | Key of a command's snapshot. | The command replays in full and stores a new snapshot. The hazard is keeping it when the state's shape changes; see [Command-state snapshots](snapshots.md). |
+| [`command_state_snapshot_id`] | Key of a command's snapshot. | A fresh key forces full replay. Change the shape version when old state could decode with the wrong meaning; see [Command-state snapshots](snapshots.md#choosing-the-snapshot-id). |
 
 Build each kind of stream ID in one function (`member-<id>`, `copy-<id>`), so
 that no two call sites format it differently. Return a fixed string from

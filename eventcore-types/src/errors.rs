@@ -141,8 +141,9 @@ pub enum CommandError {
     /// which a command reaches by declaring a snapshot ID without overriding
     /// them. Application code may return it from those methods when stored
     /// state cannot be read, and from `handle` for a command that should never
-    /// have been constructed. The executor does not retry it. The string is a
-    /// description for a log, and the remedy is a code change.
+    /// have been constructed. A snapshot deserialization error triggers a
+    /// full replay instead of failing the command. A serialization error
+    /// stops execution. The string is a description for a log.
     #[error("validation error: {0}")]
     ValidationError(String),
 }

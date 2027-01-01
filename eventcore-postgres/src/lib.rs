@@ -26,7 +26,9 @@
 //!   a real session: a pooler in transaction mode, such as PgBouncer with
 //!   `pool_mode = transaction`, breaks it.
 //! - **Checkpoints and command-state snapshots** are rows in the same database
-//!   as the events and last as long as it does.
+//!   as the events and last as long as it does. If a command-state snapshot's
+//!   JSON cannot be decoded, the store warns with its ID and treats it as absent.
+//!   The next save can replace it. Database errors still fail the operation.
 //! - **Triggers reject `UPDATE`, `DELETE` and `TRUNCATE`** on stored events
 //!   with SQLSTATE `P0002`. They protect against mistakes, not the table owner,
 //!   who can disable them. Withhold all three privileges from application roles.
@@ -225,10 +227,10 @@ extern crate sqlx_core as sqlx;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use eventcore_types::{
-    CheckpointStore, CommandStateReplayCheckpoint, CommandStateSnapshot, CommandStateSnapshotId,
-    Event, EventDecodeError, EventFilter, EventPage, EventRead, EventReader, EventStore,
-    EventStoreError, EventStream, EventStreamSlice, Operation, ProjectorCoordinator, StreamId,
-    StreamPattern, StreamPosition, StreamVersion, StreamWrites,
+    CheckpointStore, CommandStateSnapshot, CommandStateSnapshotId, Event, EventDecodeError,
+    EventFilter, EventPage, EventRead, EventReader, EventStore, EventStoreError, EventStream,
+    EventStreamSlice, Operation, ProjectorCoordinator, StreamId, StreamPattern, StreamPosition,
+    StreamVersion, StreamWrites,
 };
 use futures::StreamExt;
 use nutype::nutype;
@@ -237,7 +239,8 @@ use serde_json::{Value, json};
 use sqlx::types::Json;
 use sqlx_facade::{
     Connection, Executor, PgConnection, Pool, Postgres, QueryBuilder, Row, Transaction,
-    postgres::PgPoolOptions, query, query_scalar,
+    postgres::{PgPoolOptions, PgRow},
+    query, query_scalar,
 };
 use thiserror::Error;
 use tracing::{error, info, instrument, warn};
@@ -773,14 +776,14 @@ impl EventStore for PostgresEventStore {
         Ok(EventStreamSlice)
     }
 
-    /// Returns the snapshot stored under `snapshot_id`, or `None` if there is
-    /// none.
+    /// Returns the snapshot stored under `snapshot_id`, or `None` if missing or
+    /// its JSON cannot be decoded as a [`CommandStateSnapshot`]. In the latter
+    /// case the store warns with the ID so `execute` can replay from events.
     ///
     /// # Errors
     ///
-    /// Returns [`EventStoreError::StoreFailure`] if the query fails or a stored
-    /// column cannot be decoded as a snapshot. `execute` does not fall back to
-    /// a full replay in that case ([#71](https://github.com/jwilger/eventcore/issues/71)).
+    /// Returns [`EventStoreError::StoreFailure`] if the query fails or the
+    /// database columns have incompatible types.
     async fn load_command_state_snapshot(
         &self,
         snapshot_id: CommandStateSnapshotId,
@@ -795,72 +798,98 @@ impl EventStore for PostgresEventStore {
         .await
         .map_err(|error| map_sqlx_error(error, Operation::LoadCommandStateSnapshot))?;
 
-        row.map(|row| {
-            let state: Json<Value> = row
-                .try_get("state")
-                .map_err(|error| map_sqlx_error(error, Operation::LoadCommandStateSnapshot))?;
-            let stream_versions: Json<HashMap<StreamId, StreamVersion>> = row
-                .try_get("stream_versions")
-                .map_err(|error| map_sqlx_error(error, Operation::LoadCommandStateSnapshot))?;
-            let replay_checkpoints: Json<Vec<CommandStateReplayCheckpoint>> = row
-                .try_get("replay_checkpoints")
-                .map_err(|error| map_sqlx_error(error, Operation::LoadCommandStateSnapshot))?;
-
-            Ok(CommandStateSnapshot::new(state.0, stream_versions.0)
-                .with_replay_checkpoints(replay_checkpoints.0))
-        })
-        .transpose()
+        match row {
+            Some(row) => decode_snapshot(&row, &snapshot_id)
+                .map_err(|error| map_sqlx_error(error, Operation::LoadCommandStateSnapshot)),
+            None => Ok(None),
+        }
     }
 
     /// Stores a snapshot under `snapshot_id` unless a newer one is already
     /// there.
     ///
-    /// A single upsert replaces the existing row only when the new snapshot
-    /// records every stream of the old one at the same or a later version, the
-    /// rule of [`CommandStateSnapshot::covers`]. The condition is evaluated
-    /// under the row's lock, so of two concurrent saves the staler one can
-    /// never win. When the condition fails the call returns `Ok` and leaves the
-    /// row alone.
+    /// The store locks the existing row until commit. It warns and replaces
+    /// undecodable snapshot JSON. A readable snapshot is replaced only if the
+    /// new snapshot [covers](CommandStateSnapshot::covers) it. Otherwise the
+    /// call returns `Ok` and leaves the row alone.
     ///
     /// # Errors
     ///
-    /// Returns [`EventStoreError::StoreFailure`] if the statement fails.
+    /// Returns [`EventStoreError::StoreFailure`] if the transaction fails.
     async fn save_command_state_snapshot(
         &self,
         snapshot_id: CommandStateSnapshotId,
         snapshot: CommandStateSnapshot,
     ) -> Result<(), EventStoreError> {
-        // The conflict predicate is evaluated while PostgreSQL holds the
-        // conflicting row lock. This means concurrent refreshes can never let
-        // a stale vector replace one that includes more events.
-        let _ = query(
-            "INSERT INTO eventcore_command_state_snapshots \
-                 (snapshot_id, state, stream_versions, replay_checkpoints, updated_at) \
-             VALUES ($1, $2, $3, $4, NOW()) \
-             ON CONFLICT (snapshot_id) DO UPDATE \
-             SET state = EXCLUDED.state, \
-                 stream_versions = EXCLUDED.stream_versions, \
-                 replay_checkpoints = EXCLUDED.replay_checkpoints, \
-                 updated_at = NOW() \
-             WHERE NOT EXISTS ( \
-                 SELECT 1 \
-                 FROM jsonb_each_text(eventcore_command_state_snapshots.stream_versions) \
-                     AS current(stream_id, stream_version) \
-                 WHERE NOT (EXCLUDED.stream_versions ? current.stream_id) \
-                    OR (EXCLUDED.stream_versions ->> current.stream_id)::BIGINT \
-                       < current.stream_version::BIGINT \
-             )",
+        let save_error = |error| map_sqlx_error(error, Operation::SaveCommandStateSnapshot);
+        let mut tx = self.pool.begin().await.map_err(save_error)?;
+        // FOR UPDATE cannot lock a missing row. Let the unique key decide
+        // concurrent first inserts, then lock the winner before comparing.
+        let inserted = query(
+            "INSERT INTO eventcore_command_state_snapshots
+                 (snapshot_id, state, stream_versions, replay_checkpoints, updated_at)
+             VALUES ($1, $2, $3, $4, NOW())
+             ON CONFLICT (snapshot_id) DO NOTHING",
         )
         .bind(snapshot_id.as_ref())
-        .bind(Json(snapshot.state))
-        .bind(Json(snapshot.stream_versions))
-        .bind(Json(snapshot.replay_checkpoints))
-        .execute(&self.pool)
+        .bind(Json(&snapshot.state))
+        .bind(Json(&snapshot.stream_versions))
+        .bind(Json(&snapshot.replay_checkpoints))
+        .execute(&mut *tx)
         .await
-        .map_err(|error| map_sqlx_error(error, Operation::SaveCommandStateSnapshot))?;
+        .map_err(save_error)?;
 
-        Ok(())
+        if inserted.rows_affected() == 0 {
+            let row = query(
+                "SELECT state, stream_versions, replay_checkpoints
+                 FROM eventcore_command_state_snapshots
+                 WHERE snapshot_id = $1 FOR UPDATE",
+            )
+            .bind(snapshot_id.as_ref())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(save_error)?;
+            let current = decode_snapshot(&row, &snapshot_id).map_err(save_error)?;
+            if current.is_none_or(|current| snapshot.covers(&current)) {
+                let _ = query(
+                    "UPDATE eventcore_command_state_snapshots
+                     SET state = $2, stream_versions = $3, replay_checkpoints = $4, updated_at = NOW()
+                     WHERE snapshot_id = $1",
+                )
+                .bind(snapshot_id.as_ref())
+                .bind(Json(snapshot.state))
+                .bind(Json(snapshot.stream_versions))
+                .bind(Json(snapshot.replay_checkpoints))
+                .execute(&mut *tx)
+                .await
+                .map_err(save_error)?;
+            }
+        }
+        tx.commit().await.map_err(save_error)
     }
+}
+
+fn decode_snapshot(
+    row: &PgRow,
+    snapshot_id: &CommandStateSnapshotId,
+) -> Result<Option<CommandStateSnapshot>, sqlx::Error> {
+    // Check every SQL column before interpreting the JSON. A schema or driver
+    // error must not turn into permission to overwrite a valid snapshot.
+    let Json(state): Json<&RawValue> = row.try_get("state")?;
+    let Json(versions): Json<&RawValue> = row.try_get("stream_versions")?;
+    let Json(checkpoints): Json<&RawValue> = row.try_get("replay_checkpoints")?;
+    let decode = || -> serde_json::Result<_> {
+        Ok(CommandStateSnapshot::new(
+            serde_json::from_str(state.get())?,
+            serde_json::from_str(versions.get())?,
+        )
+        .with_replay_checkpoints(serde_json::from_str(checkpoints.get())?))
+    };
+    Ok(decode()
+        .inspect_err(|_| {
+            warn!(%snapshot_id, "Ignoring unreadable command-state snapshot");
+        })
+        .ok())
 }
 
 async fn save_checkpoint<'c>(

@@ -4,7 +4,8 @@ use std::sync::{
 };
 
 use eventcore::{
-    Command, CommandError, CommandLogic, Event, NewEvents, RetryPolicy, StreamId, execute,
+    Command, CommandError, CommandLogic, Event, NewEvents, RetryPolicy, StreamId, StreamResolver,
+    execute,
 };
 use eventcore_memory::InMemoryEventStore;
 use eventcore_types::{CommandStateSnapshotId, EventStore, StreamVersion, StreamWrites};
@@ -145,9 +146,23 @@ struct ObserveTransfer {
     observed_state: Arc<Mutex<Vec<String>>>,
 }
 
+impl StreamResolver<Vec<String>> for ObserveTransfer {
+    fn discover_related_streams(&self, state: &Vec<String>) -> Vec<StreamId> {
+        state
+            .iter()
+            .filter_map(|label| label.strip_prefix("related:"))
+            .map(|id| StreamId::try_new(id.to_owned()).unwrap())
+            .collect()
+    }
+}
+
 impl CommandLogic for ObserveTransfer {
     type Event = TransferEvent;
     type State = Vec<String>;
+
+    fn stream_resolver(&self) -> Option<&(dyn StreamResolver<Self::State> + Sync)> {
+        Some(self)
+    }
 
     fn apply(&self, mut state: Self::State, event: &Self::Event) -> Self::State {
         let _ = self.applied_events.fetch_add(1, Ordering::Relaxed);
@@ -261,4 +276,125 @@ async fn execute_catches_up_an_early_stream_before_replaying_later_streams() {
         .clone();
     assert_eq!(observed[100], "source-tail");
     assert_eq!(observed[101], "destination-0");
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn unreadable_snapshot_state_or_checkpoint_replays_from_scratch_and_repairs_the_cache() {
+    // Given a saved two-stream fold, with a checkpoint or final state from an old schema
+    for case in ["versions", "checkpoint", "final", "tail", "dynamic"] {
+        let dynamic = case == "dynamic";
+        let tail = case == "tail" || dynamic;
+        let store = InMemoryEventStore::new();
+        let command = ObserveTransfer {
+            source_stream: StreamId::try_new(format!("source-{case}")).unwrap(),
+            destination_stream: StreamId::try_new("destination").unwrap(),
+            applied_events: Default::default(),
+            observed_state: Default::default(),
+        };
+        let id = command.command_state_snapshot_id().unwrap();
+        for stream in [&command.source_stream, &command.destination_stream] {
+            let mut writes = StreamWrites::new()
+                .register_stream(stream.clone(), StreamVersion::new(0))
+                .unwrap();
+            for index in 0..50 {
+                writes = writes
+                    .append(TransferEvent::Recorded {
+                        stream_id: stream.clone(),
+                        label: if dynamic && stream == &command.source_stream && index == 49 {
+                            "related:original".into()
+                        } else {
+                            stream.to_string()
+                        },
+                    })
+                    .unwrap();
+            }
+            let _ = store.append_events(writes).await.unwrap();
+        }
+        let _ = execute(&store, command.clone(), RetryPolicy::new())
+            .await
+            .unwrap();
+        let mut stored = store
+            .load_command_state_snapshot(id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let obsolete = serde_json::json!({"secret-state": true});
+        match case {
+            "versions" => {
+                // State already includes the 50th event: trusting 49 would fold it twice.
+                let _ = stored.replay_checkpoints[0]
+                    .stream_versions
+                    .insert(command.source_stream.clone(), StreamVersion::new(49));
+            }
+            "dynamic" => {
+                assert_eq!(stored.replay_checkpoints[2].stream_id.as_ref(), "original");
+                stored.replay_checkpoints[2].state = obsolete;
+            }
+            "checkpoint" => stored.replay_checkpoints[1].state = obsolete,
+            _ => stored.state = obsolete,
+        }
+        store
+            .save_command_state_snapshot(id.clone(), stored)
+            .await
+            .unwrap();
+        if tail {
+            let writes = StreamWrites::new()
+                .register_stream(command.source_stream.clone(), StreamVersion::new(50))
+                .unwrap()
+                .append(TransferEvent::Recorded {
+                    stream_id: command.source_stream.clone(),
+                    label: if dynamic { "related:new" } else { "tail" }.into(),
+                })
+                .unwrap();
+            let _ = store.append_events(writes).await.unwrap();
+        }
+        command.applied_events.store(0, Ordering::Relaxed);
+        command.observed_state.lock().unwrap().clear();
+
+        // When the same command runs without changing the snapshot key
+        let _ = execute(&store, command.clone(), RetryPolicy::new())
+            .await
+            .expect("rebuild from events");
+
+        // Then it folds both streams in order, warns without logging the state, and repairs the cache
+        let count = 100 + usize::from(tail);
+        assert_eq!(command.applied_events.swap(0, Ordering::Relaxed), count);
+        let state = command.observed_state.lock().unwrap().clone();
+        assert_eq!(state.len(), count);
+        assert_eq!(state[0], command.source_stream.to_string());
+        if dynamic {
+            assert_eq!(state[50], "related:new");
+            let repaired = store
+                .load_command_state_snapshot(id.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            let order: Vec<&str> = repaired
+                .replay_checkpoints
+                .iter()
+                .map(|checkpoint| checkpoint.stream_id.as_ref())
+                .collect();
+            assert_eq!(order, ["source-dynamic", "destination", "original", "new"]);
+        } else {
+            assert_eq!(state[50], if tail { "tail" } else { "destination" });
+        }
+        assert_eq!(state[count - 1], "destination");
+        let field = format!("snapshot_id={id}");
+        logs_assert(|lines| {
+            if lines
+                .iter()
+                .any(|line| line.contains("WARN") && line.contains(&field))
+            {
+                Ok(())
+            } else {
+                Err(format!("missing warning for {id}"))
+            }
+        });
+        assert!(!logs_contain("secret-state"));
+        let _ = execute(&store, command.clone(), RetryPolicy::new())
+            .await
+            .unwrap();
+        assert_eq!(command.applied_events.load(Ordering::Relaxed), 0);
+    }
 }
