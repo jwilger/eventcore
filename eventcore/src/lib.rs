@@ -538,16 +538,18 @@ pub struct ExecutionResponse {
 }
 
 impl ExecutionResponse {
-    pub(crate) fn new(attempts: NonZeroU32) -> Self {
-        Self { attempts }
+    fn after_retries(retries: u32) -> Self {
+        Self {
+            attempts: NonZeroU32::new(retries.saturating_add(1)).expect("attempts start at one"),
+        }
     }
 
     /// Returns how many attempts [`execute`] made, counting the one that
     /// committed.
     ///
     /// The value is 1 when the first attempt committed and grows by one for
-    /// each version conflict that forced a retry. It never exceeds the
-    /// policy's `max_retries` plus one.
+    /// each version conflict that forced a retry. The count saturates at
+    /// `u32::MAX` if all `u32::MAX` permitted retries were needed.
     pub fn attempts(&self) -> u32 {
         self.attempts.get()
     }
@@ -587,11 +589,8 @@ pub enum BackoffStrategy {
     /// 40 and 80 ms. The jitter keeps commands that conflicted together from
     /// retrying in step and conflicting again.
     ///
-    /// The delay has no upper limit
-    /// ([#70](https://github.com/jwilger/eventcore/issues/70)): with a 10 ms
-    /// base the tenth retry waits about 5 seconds and the twentieth about 87
-    /// minutes, and [`execute`] does not return while it waits. Keep
-    /// `max_retries` small with this strategy.
+    /// [`RetryPolicy::max_delay`] caps each wait **after** jitter, at 5,000 ms
+    /// by default. This is not a deadline for the whole command.
     ///
     /// ```
     /// use eventcore::{BackoffStrategy, DelayMilliseconds, RetryPolicy};
@@ -700,6 +699,8 @@ pub struct RetryContext {
 #[derive(Clone)]
 pub struct RetryPolicy {
     max_retries: MaxRetries,
+    max_streams: usize,
+    max_delay: DelayMilliseconds,
     backoff_strategy: BackoffStrategy,
     metrics_hook: Option<Arc<dyn MetricsHook>>,
 }
@@ -709,11 +710,14 @@ impl RetryPolicy {
     ///
     /// The default allows 4 retries after the first attempt, so at most 5
     /// attempts. It waits with [`BackoffStrategy::Exponential`] from a base
-    /// of 10 ms (about 10, 20, 40 and 80 ms, each with ±20% jitter) and has
-    /// no metrics hook.
+    /// of 10 ms (about 10, 20, 40 and 80 ms, each with ±20% jitter), capped
+    /// at 5,000 ms per retry. Each attempt can read up to 1,024 distinct
+    /// streams. There is no metrics hook.
     pub fn new() -> Self {
         Self {
             max_retries: MaxRetries::new(4),
+            max_streams: 1024,
+            max_delay: DelayMilliseconds::new(5000),
             backoff_strategy: BackoffStrategy::Exponential {
                 base_ms: DelayMilliseconds::new(10),
             },
@@ -726,11 +730,27 @@ impl RetryPolicy {
     /// The count excludes the first attempt, so `max_retries(2)` permits 3
     /// attempts. The default is 4. Zero disables retrying: the first conflict
     /// is returned as [`CommandError::ConcurrencyError`], which is the right
-    /// setting when the caller has its own retry loop. Any `u32` is accepted,
-    /// but a large value combined with exponential backoff produces very long
-    /// waits ([#70](https://github.com/jwilger/eventcore/issues/70)).
+    /// setting when the caller has its own retry loop. Any `u32` is accepted.
+    /// The delay cap applies per retry, not to the sum of the waits.
     pub fn max_retries(mut self, retries: u32) -> Self {
         self.max_retries = MaxRetries::new(retries);
+        self
+    }
+
+    /// Limits distinct streams per attempt, including declarations and
+    /// resolver discoveries. The default is 1,024; zero rejects every command.
+    /// Repeated IDs do not count again. The first excess ID produces a
+    /// non-retryable [`CommandError::ValidationError`] before `handle` or append.
+    /// This does not bound the work a resolver does before returning IDs.
+    pub fn max_streams(mut self, limit: usize) -> Self {
+        self.max_streams = limit;
+        self
+    }
+
+    /// Caps each exponential retry delay after jitter (default 5,000 ms).
+    /// Zero removes the delay. [`BackoffStrategy::Fixed`] is unaffected.
+    pub fn max_delay(mut self, delay: DelayMilliseconds) -> Self {
+        self.max_delay = delay;
         self
     }
 
@@ -819,21 +839,17 @@ fn prepare_decision<E: Event>(
     Ok((writes, refusal))
 }
 
-pub(crate) fn compute_retry_delay_ms(
-    strategy: &BackoffStrategy,
-    attempt: u32,
-) -> DelayMilliseconds {
-    match strategy {
-        BackoffStrategy::Fixed { delay_ms } => *delay_ms,
-        BackoffStrategy::Exponential { base_ms } => {
-            let base_ms_u64: u64 = (*base_ms).into();
-            let base_delay = 2_u64
-                .checked_pow(attempt)
-                .and_then(|exp| base_ms_u64.checked_mul(exp))
-                .unwrap_or(u64::MAX);
-            let random_value = rand::random::<f64>();
-            let jitter_factor = calculate_jitter_factor(random_value);
-            DelayMilliseconds::new(apply_jitter(base_delay, jitter_factor))
+impl RetryPolicy {
+    fn retry_delay(&self, attempt: u32) -> DelayMilliseconds {
+        match self.backoff_strategy {
+            BackoffStrategy::Fixed { delay_ms } => delay_ms,
+            BackoffStrategy::Exponential { base_ms } => {
+                let delay = base_ms
+                    .into_inner()
+                    .saturating_mul(2_u64.saturating_pow(attempt));
+                let jitter = calculate_jitter_factor(rand::random());
+                DelayMilliseconds::new(apply_jitter(delay, jitter)).min(self.max_delay)
+            }
         }
     }
 }
@@ -862,9 +878,9 @@ pub(crate) fn compute_retry_delay_ms(
 /// 3. **Discover.** If [`CommandLogic::stream_resolver`] returns a resolver,
 ///    it is called with the state so far, and any stream it names that is
 ///    not already known joins the back of the queue. Steps 2 and 3 repeat
-///    until the queue is empty. Nothing bounds this loop, so a resolver that
-///    keeps naming new streams keeps `execute` reading
-///    ([#69](https://github.com/jwilger/eventcore/issues/69)).
+///    until the queue is empty. [`RetryPolicy::max_streams`] bounds the
+///    distinct streams per attempt, including declarations and discoveries
+///    during snapshot catch-up. The default is 1,024.
 /// 4. **Decide.** [`CommandLogic::handle`] receives the final state. An
 ///    error after reading just one stream is returned immediately. After
 ///    reading multiple distinct streams, `execute` holds the error until
@@ -943,7 +959,7 @@ pub(crate) fn compute_retry_delay_ms(
 /// | [`CommandError::EventStoreError`] holding `DeserializationFailed` | A stored event in a stream the command read could not be decoded as the command's event type | No |
 /// | [`CommandError::EventStoreError`] holding `SerializationFailed` | An event returned by `handle` could not be serialized to JSON | No |
 /// | [`CommandError::EventStoreError`] holding `UndeclaredStream` | An event returned by `handle` names a stream the attempt did not read: one that is neither declared nor discovered | No |
-/// | [`CommandError::ValidationError`] | The command did not implement snapshot serialization, or its serializer returned this error | No |
+/// | [`CommandError::ValidationError`] | The distinct stream limit was exceeded (names the limit and first excess ID), or snapshot serialization failed | No |
 ///
 /// The inner values are variants of
 /// [`eventcore_types::EventStoreError`]. Its
@@ -1055,15 +1071,7 @@ where
     S: EventStore,
 {
     if let Some(snapshot_id) = command.command_state_snapshot_id() {
-        let declarations = command.stream_declarations();
-        return execute_with_snapshot(
-            &store,
-            &command,
-            policy,
-            snapshot_id,
-            declarations.iter().cloned().collect(),
-        )
-        .await;
+        return execute_with_snapshot(&store, &command, policy, snapshot_id).await;
     }
 
     use effects::{StoreEffect, StoreEffectResult};
@@ -1106,7 +1114,6 @@ async fn execute_with_snapshot<C, S>(
     command: &C,
     policy: RetryPolicy,
     snapshot_id: CommandStateSnapshotId,
-    stream_ids: Vec<StreamId>,
 ) -> Result<ExecutionResponse, CommandError>
 where
     C: CommandLogic,
@@ -1115,19 +1122,15 @@ where
     let mut attempt = 0;
 
     loop {
+        let streams = StreamQueue::new(&command.stream_declarations(), policy.max_streams)?;
         let stored_snapshot = store
             .load_command_state_snapshot(snapshot_id.clone())
             .await
             .map_err(CommandError::EventStoreError)?;
 
-        let (state, expected_versions, snapshot_to_persist) = reconstruct_command_snapshot(
-            store,
-            command,
-            &stream_ids,
-            &snapshot_id,
-            stored_snapshot,
-        )
-        .await?;
+        let (state, expected_versions, snapshot_to_persist) =
+            reconstruct_command_snapshot(store, command, &streams, &snapshot_id, stored_snapshot)
+                .await?;
 
         if let Some(snapshot) = snapshot_to_persist {
             store
@@ -1143,19 +1146,17 @@ where
                 if let Some(error) = refusal {
                     return Err(error);
                 }
-                return Ok(ExecutionResponse::new(
-                    NonZeroU32::new(attempt + 1).expect("attempts are 1-based"),
-                ));
+                return Ok(ExecutionResponse::after_retries(attempt));
             }
             Err(EventStoreError::VersionConflict { .. }) if attempt < policy.max_retries.into() => {
-                let delay_ms = compute_retry_delay_ms(&policy.backoff_strategy, attempt);
+                let delay_ms = policy.retry_delay(attempt);
                 let attempt_number = attempt + 1;
                 let attempt_number_domain = AttemptNumber::new(
                     NonZeroU32::new(attempt_number).expect("attempt number is non-zero"),
                 );
                 if let Some(hook) = &policy.metrics_hook {
                     hook.on_retry_attempt(&RetryContext {
-                        streams: stream_ids.clone(),
+                        streams: streams.pending.iter().cloned().collect(),
                         attempt: attempt_number_domain,
                         delay_ms,
                     });
@@ -1182,7 +1183,7 @@ where
 async fn reconstruct_command_snapshot<C, S>(
     store: &S,
     command: &C,
-    stream_ids: &[StreamId],
+    streams: &StreamQueue,
     snapshot_id: &CommandStateSnapshotId,
     stored_snapshot: Option<CommandStateSnapshot>,
 ) -> Result<
@@ -1198,7 +1199,7 @@ where
     S: EventStore,
 {
     let restored = stored_snapshot.and_then(|snapshot| {
-        let restored = restore_snapshot(command, stream_ids, snapshot);
+        let restored = restore_snapshot(command, streams.clone(), snapshot);
         if restored.is_none() {
             tracing::warn!(%snapshot_id, "ignoring unusable command-state snapshot; replaying from events");
         }
@@ -1210,17 +1211,16 @@ where
         final_state,
     }) = restored
     {
-        let mut replay = ReplayProgress::new(stream_ids);
+        let mut replay = ReplayProgress::new(streams.clone());
         for (checkpoint, state) in snapshot.replay_checkpoints.into_iter().zip(states) {
             let stream_id = &checkpoint.stream_id;
-            let _ = replay.queue.pop_front();
-            let _ = replay.visited.insert(stream_id.clone());
+            let _ = replay.streams.pending.pop_front();
             let base_version = checkpoint.stream_versions[stream_id];
             let (state, tail_count) =
                 apply_command_stream(store, command, state, stream_id.clone(), Some(base_version))
                     .await?;
 
-            discover_related_streams(command, &state, &mut replay.queue, &mut replay.scheduled);
+            replay.streams.discover(command, &state)?;
             if tail_count == 0 {
                 replay.checkpoints.push(checkpoint);
                 continue;
@@ -1261,7 +1261,7 @@ where
         expected_versions,
         checkpoints,
         ..
-    } = replay_remaining_streams(store, command, ReplayProgress::new(stream_ids)).await?;
+    } = replay_remaining_streams(store, command, ReplayProgress::new(streams.clone())).await?;
 
     let replayed_events: usize = expected_versions
         .values()
@@ -1291,21 +1291,21 @@ struct RestoredSnapshot<State> {
 // can fall back; a failed read or serialization must reach the caller.
 fn restore_snapshot<C: CommandLogic>(
     command: &C,
-    stream_ids: &[StreamId],
+    mut streams: StreamQueue,
     mut snapshot: CommandStateSnapshot,
 ) -> Option<RestoredSnapshot<C::State>> {
-    if snapshot.stream_versions.len() != snapshot.replay_checkpoints.len() {
+    if snapshot.stream_versions.len() > streams.limit
+        || snapshot.stream_versions.len() != snapshot.replay_checkpoints.len()
+    {
         return None;
     }
     let final_state = command
         .deserialize_command_state_snapshot(snapshot.state.take())
         .ok()?;
-    let mut queue = VecDeque::from(stream_ids.to_vec());
-    let mut scheduled = stream_ids.iter().cloned().collect();
     let mut prefix = HashMap::new();
     let mut states = Vec::with_capacity(snapshot.replay_checkpoints.len());
     for checkpoint in &snapshot.replay_checkpoints {
-        let stream_id = queue.pop_front()?;
+        let stream_id = streams.pending.pop_front()?;
         let version = *snapshot.stream_versions.get(&stream_id)?;
         if stream_id != checkpoint.stream_id
             || prefix.insert(stream_id, version).is_some()
@@ -1316,10 +1316,12 @@ fn restore_snapshot<C: CommandLogic>(
         let state = command
             .deserialize_command_state_snapshot(checkpoint.state.clone())
             .ok()?;
-        discover_related_streams(command, &state, &mut queue, &mut scheduled);
+        // A stale cache may require more streams than live history. Only
+        // reject the command if reconstruction from events also exceeds the limit.
+        streams.discover(command, &state).ok()?;
         states.push(state);
     }
-    queue.is_empty().then_some(RestoredSnapshot {
+    streams.pending.is_empty().then_some(RestoredSnapshot {
         snapshot,
         states,
         final_state,
@@ -1328,38 +1330,65 @@ fn restore_snapshot<C: CommandLogic>(
 
 struct ReplayProgress<State> {
     state: State,
-    queue: VecDeque<StreamId>,
-    visited: HashSet<StreamId>,
-    scheduled: HashSet<StreamId>,
+    streams: StreamQueue,
     expected_versions: HashMap<StreamId, StreamVersion>,
     checkpoints: Vec<CommandStateReplayCheckpoint>,
 }
 
 impl<State: Default> ReplayProgress<State> {
-    fn new(stream_ids: &[StreamId]) -> Self {
+    fn new(streams: StreamQueue) -> Self {
         Self {
             state: State::default(),
-            queue: VecDeque::from(stream_ids.to_vec()),
-            visited: HashSet::new(),
-            scheduled: stream_ids.iter().cloned().collect(),
+            streams,
             expected_versions: HashMap::new(),
             checkpoints: Vec::new(),
         }
     }
 }
 
-fn discover_related_streams<C: CommandLogic>(
-    command: &C,
-    state: &C::State,
-    queue: &mut VecDeque<StreamId>,
-    scheduled: &mut HashSet<StreamId>,
-) {
-    if let Some(resolver) = command.stream_resolver() {
-        for stream_id in resolver.discover_related_streams(state) {
-            if scheduled.insert(stream_id.clone()) {
-                queue.push_back(stream_id);
+/// A stream stays scheduled after being read, so cycles cost no extra budget.
+#[derive(Clone)]
+struct StreamQueue {
+    pending: VecDeque<StreamId>,
+    scheduled: HashSet<StreamId>,
+    limit: usize,
+}
+
+impl StreamQueue {
+    fn new(declared: &StreamDeclarations, limit: usize) -> Result<Self, CommandError> {
+        let mut streams = Self {
+            pending: VecDeque::new(),
+            scheduled: HashSet::new(),
+            limit,
+        };
+        streams.enqueue(declared.iter().cloned())?;
+        Ok(streams)
+    }
+
+    fn enqueue(&mut self, ids: impl Iterator<Item = StreamId>) -> Result<(), CommandError> {
+        for id in ids {
+            if self.scheduled.insert(id.clone()) {
+                if self.scheduled.len() > self.limit {
+                    return Err(CommandError::ValidationError(format!(
+                        "command stream limit of {} exceeded by stream {id}",
+                        self.limit
+                    )));
+                }
+                self.pending.push_back(id);
             }
         }
+        Ok(())
+    }
+
+    fn discover<C: CommandLogic>(
+        &mut self,
+        command: &C,
+        state: &C::State,
+    ) -> Result<(), CommandError> {
+        if let Some(resolver) = command.stream_resolver() {
+            self.enqueue(resolver.discover_related_streams(state).into_iter())?;
+        }
+        Ok(())
     }
 }
 
@@ -1372,10 +1401,7 @@ where
     C: CommandLogic,
     S: EventStore,
 {
-    while let Some(stream_id) = replay.queue.pop_front() {
-        if !replay.visited.insert(stream_id.clone()) {
-            continue;
-        }
+    while let Some(stream_id) = replay.streams.pending.pop_front() {
         let (next_state, count) =
             apply_command_stream(store, command, replay.state, stream_id.clone(), None).await?;
         replay.state = next_state;
@@ -1387,12 +1413,7 @@ where
             state: command.serialize_command_state_snapshot(&replay.state)?,
             stream_versions: replay.expected_versions.clone(),
         });
-        discover_related_streams(
-            command,
-            &replay.state,
-            &mut replay.queue,
-            &mut replay.scheduled,
-        );
+        replay.streams.discover(command, &replay.state)?;
     }
     Ok(replay)
 }

@@ -95,6 +95,25 @@ fn pipeline_yields_read_stream_then_append_then_success() {
 }
 
 #[test]
+fn final_permitted_retry_reports_success_even_at_the_counter_limit() {
+    for (attempt, expected) in [(u32::MAX, u32::MAX), (u32::MAX - 2, u32::MAX - 1)] {
+        let command = SuccessCommand {
+            stream_id: test_stream_id(),
+        };
+        let mut pipeline = ExecutePipeline::new(command, RetryPolicy::new().max_retries(attempt));
+        pipeline.attempt = attempt;
+        let _read = pipeline.step();
+        let _append = resume_empty_stream(&mut pipeline);
+        let step = pipeline.resume(StoreEffectResult::EventsAppended(Ok(
+            eventcore_types::EventStreamSlice,
+        )));
+        assert!(
+            matches!(step, PipelineStep::Done(PipelineOutcome::Success(response)) if response.attempts() == expected)
+        );
+    }
+}
+
+#[test]
 fn pipeline_retries_on_version_conflict() {
     let stream_id = test_stream_id();
     let command = SuccessCommand {

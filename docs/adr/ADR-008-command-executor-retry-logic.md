@@ -48,7 +48,7 @@ Complete execution follows a structured multi-phase pattern:
 
 - Call `command.stream_declarations()` to obtain static stream declarations
 - Support both static streams (from `#[stream]` fields) and dynamic streams (via StreamResolver)
-- Build complete set of streams to read
+- Enforce the per-attempt distinct stream budget on declarations and discoveries as described in [ADR-014](ADR-014-queue-based-stream-discovery.md)
 
 **Phase 2 - Read with Version Capture:**
 
@@ -93,9 +93,8 @@ On ConcurrencyError from optimistic concurrency conflict:
 
 - First retry: short delay (e.g., 10ms)
 - Subsequent retries: exponentially increasing delay (e.g., 20ms, 40ms, 80ms)
-- Configurable base delay and multiplier
-- Reduces contention by spacing concurrent retry attempts
-- Optional jitter to prevent thundering herd
+- Configurable base delay; double it for each subsequent retry and apply ±20% jitter to spread concurrent retries
+- Cap each delay after jitter at `RetryPolicy::max_delay` (default 5,000 ms). A high retry count should not turn a single wait into hours. Fixed delays are unchanged.
 
 **Retry Execution:**
 
@@ -120,15 +119,14 @@ Executor distinguishes error categories per ADR-004:
 
 **Retriable Errors (Automatic Retry):**
 
-- ConcurrencyError: Version conflict, expected under concurrent load
-- Network timeouts (if storage backend indicates retriable)
-- Retry with backoff until success or max attempts
+- Only `EventStoreError::VersionConflict` from append triggers automatic retry.
+- Retry with backoff until success or `max_retries` is exhausted; then return `CommandError::ConcurrencyError`.
 
 **Permanent Errors (Immediate Failure):**
 
 - ValidationError: Invalid command data
 - CommandError::BusinessRuleViolation: Business logic rejection
-- EventStoreError::Permanent: Non-retriable storage failures
+- Other store errors, including timeouts: the write may have committed, so repeating it could duplicate the effect.
 - Do not retry the refusal itself. A conflict in Phase 5 discards an
   unverified refusal and retries the whole attempt. Other validation-store
   failures take precedence over that refusal. See [ADR-007](ADR-007-optimistic-concurrency-control.md).
@@ -137,10 +135,10 @@ Executor distinguishes error categories per ADR-004:
 
 Executor behavior is configurable:
 
-- **Max Retry Attempts**: Default reasonable (e.g., 5), configurable per deployment
-- **Backoff Strategy**: Base delay, multiplier, optional jitter
-- **Timeout**: Overall command execution timeout (across all retries)
-- **Custom Retry Policies**: Applications can provide custom retry logic for specific command types
+- **Max retries**: Four by default, for five total attempts. All `u32` retry counts are supported. The success count saturates at `u32::MAX` rather than overflowing after the final commit.
+- **Backoff strategy**: Fixed or capped exponential with jitter.
+- **Distinct streams**: 1,024 by default, reset on each retry.
+- **Timeout**: A deadline across all retries is the caller's responsibility.
 
 **7. Developer Experience**
 
@@ -253,7 +251,7 @@ Alternative (fixed retry policy) creates one-size-fits-all constraints.
 - **Hidden Retry Cost**: Developers may not realize retry overhead under contention (mitigated by observability)
 - **Latency Under Contention**: Retries increase command latency when conflicts occur (acceptable for correctness)
 - **Resource Usage**: Failed attempts consume CPU and database resources (necessary cost of optimistic concurrency)
-- **Timeout Complexity**: Overall timeouts must account for retry delays (configurable timeout mitigates)
+- **Timeout Complexity**: Callers must include retry delays in their own deadlines.
 - **Debugging Indirection**: Errors may come from later retry attempt, not initial attempt (metadata and logging address this)
 
 These trade-offs are acceptable because:
@@ -301,11 +299,11 @@ These trade-offs are acceptable because:
 
 **Constrained Future Decisions:**
 
-- Executor must always retry ConcurrencyError (fundamental to automatic retry guarantee)
+- Retry append conflicts while the retry budget permits.
 - Retry must re-read streams from Phase 2 (cannot cache state across retries)
 - Correlation and causation IDs must remain constant across retry attempts
 - Permanent errors must never trigger retry (ADR-004 classification binding)
-- Retry configuration must support at minimum: max attempts, base delay, multiplier
+- Configure the retry count, base delay and exponential delay cap. The multiplier is fixed at two.
 - Executor interface must remain stable (breaking changes affect all consumers)
 - Retry logic must remain infrastructure concern (cannot leak into CommandLogic implementations)
 

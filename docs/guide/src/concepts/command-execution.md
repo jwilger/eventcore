@@ -86,6 +86,12 @@ further attempts as the policy allows. Each attempt runs these steps:
    `CommandError::ConcurrencyError` instead. Any other store failure is
    returned as `CommandError::EventStoreError` without a retry.
 
+Steps 1 and 3 share a [limit of 1,024 distinct streams](streams.md#discovering-streams-at-run-time)
+per attempt by default. If a declaration or discovery would exceed
+`RetryPolicy::max_streams`, `execute` returns `CommandError::ValidationError`
+without calling `handle`, writing or retrying. It never truncates the queue
+to make a decision on incomplete state.
+
 A retry repeats everything. The queue is rebuilt from the declarations, state
 starts again from `State::default()`, every stream is read again in full, and
 `handle` is called again, so the new decision is made against the history that
@@ -94,10 +100,10 @@ policy.
 
 A command that reads five streams makes five reads one after another, and
 every event in those streams passes through `apply`, on every attempt.
-EventCore sets no limit on the number of streams a command reads or on their
-length. A long stream costs time, but none of the four stores buffers a
-second copy of the stream for the fold. The state itself can still grow
-with the history if `apply` keeps every event.
+The stream limit does not bound the length of any stream. A long stream
+costs time, but none of the four stores buffers a second copy of the stream
+for the fold. The state itself can still grow with the history if `apply`
+keeps every event.
 
 PostgreSQL streams rows to the fold. On [SQLite](../how-to/sqlite.md#read-a-stream-without-holding-the-connection),
 `read_stream` and `read_stream_after` fix the last version in the first
@@ -265,7 +271,8 @@ later return.
 On success you get an
 [`ExecutionResponse`](https://docs.rs/eventcore/latest/eventcore/struct.ExecutionResponse.html).
 It has one accessor, `attempts()`, which is 1 when the first attempt committed
-and higher when conflicts forced retries. It does not carry the events that
+and higher when conflicts forced retries. The count saturates at `u32::MAX`
+if a command succeeds on retry number `u32::MAX`. It does not carry the events that
 were written, their versions, or their positions. If the caller needs to report what was decided (the due date of a
 loan, for instance), compute it from the command's inputs, or read it from a
 read model. Because no position is returned, a caller also cannot wait for a

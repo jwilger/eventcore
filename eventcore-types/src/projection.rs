@@ -446,10 +446,8 @@ pub struct MaxRetryAttempts(u32);
 /// configured maximum delay; `ProjectionConfig::event_retry_delay` gives the
 /// formula. A multiplier of 1.0 keeps the wait constant.
 ///
-/// `BackoffMultiplier::try_new` rejects values below 1.0, which would make
-/// the wait shrink. It accepts NaN
-/// ([#116](https://github.com/jwilger/eventcore/issues/116)), with which
-/// every retry after the first happens without a wait.
+/// `BackoffMultiplier::try_new` accepts only finite values of 1.0 or more
+/// so the wait never shrinks.
 ///
 /// # Examples
 ///
@@ -464,7 +462,7 @@ pub struct MaxRetryAttempts(u32);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[nutype(
-    validate(greater_or_equal = 1.0),
+    validate(finite, greater_or_equal = 1.0),
     derive(Debug, Clone, Copy, PartialEq, PartialOrd, Display, Into)
 )]
 pub struct BackoffMultiplier(f64);

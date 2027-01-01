@@ -143,6 +143,14 @@ includes event 50 could cause event 50 to be folded twice. A mismatch in
 order or versions triggers a warning and a full replay. This check cannot
 detect arbitrary changes to the state that still decode successfully.
 
+The [stream limit](streams.md#discovering-streams-at-run-time) applies even
+when a snapshot covers the whole history. Declared and discovered streams
+count once per distinct ID in the attempt. A cached stream set that exceeds
+`RetryPolicy::max_streams` triggers full replay: newer events may have changed
+which streams are needed. If the actual declarations or discoveries exceed
+the limit, `execute` returns `CommandError::ValidationError` without calling
+`handle`, saving a snapshot, appending events or retrying.
+
 ### When a snapshot cannot be decoded
 
 Return an error from `deserialize_command_state_snapshot` if you cannot

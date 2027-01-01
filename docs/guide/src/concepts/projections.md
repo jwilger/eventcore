@@ -259,7 +259,10 @@ Skip only when the read model is still correct without the event.
 `Retry` waits and calls `apply` again with the same event. The wait starts at
 `event_retry_delay` and is multiplied by `event_retry_backoff_multiplier` for
 each further retry, up to `event_retry_max_delay`: 100, 200 and 400 ms by
-default. `on_error` is consulted after every failure, with the retry count
+default. `BackoffMultiplier::try_new` accepts only finite values at least
+1.0. Use 1.0 to keep the wait constant.
+
+`on_error` is consulted after every failure, with the retry count
 incremented, so the projector can change its answer. If it still answers
 `Retry` once `event_retry_max_attempts` retries have been made, the run ends
 with `ProjectionError::Failed`.

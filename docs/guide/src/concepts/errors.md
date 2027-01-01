@@ -17,7 +17,7 @@ has four variants, and they sort failures by who has to act next.
 | `BusinessRuleViolation` | Your `handle` | No | The command was refused. Tell the user why. |
 | `ConcurrencyError` | The executor | Yes, until the policy ran out | Others kept changing the same streams. Nothing was written. Try later or report busy. |
 | `EventStoreError` | The store, or the executor while building the write | No | Infrastructure failed or the code has a defect. Log it and do not show it to the user. |
-| `ValidationError` | Your code or the default snapshot serializer | No | The command was malformed or its state could not be serialized. |
+| `ValidationError` | The executor, your code or the default snapshot serializer | No | The command exceeded the stream limit, was malformed or could not serialize its state. |
 
 `execute` never retries an error just because `handle` returned it. It can
 retry a **version conflict** while checking that decision, though. A store
@@ -153,8 +153,14 @@ retry the command in that situation, it may be applied a second time. An
 
 ## `ValidationError`
 
-`ValidationError(String)` is for input that is malformed rather than refused.
-`handle` may return it for a command that should never have been constructed.
+`execute` returns `ValidationError(String)` if an attempt exceeds the
+[distinct stream limit](streams.md#discovering-streams-at-run-time). The
+message names the limit and the first excess stream. No decision is made on
+partial state: `handle` does not run, nothing is written and there is no
+retry. Check the declarations and resolver before raising `max_streams`.
+
+`handle` may also return this error for a malformed command that should never
+have been constructed.
 
 Both default snapshot conversion methods return `ValidationError`, but only
 an error from `serialize_command_state_snapshot` reaches the caller. If

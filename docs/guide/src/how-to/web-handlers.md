@@ -132,9 +132,14 @@ command that emitted an event for a stream it did not declare. Answer 500 and
 raise an alert. `VersionConflict` does not appear here, because `execute`
 turns conflicts into retries and then into `ConcurrencyError`.
 
-`execute` has no timeout, and a stream resolver that keeps naming new
-streams can keep it running without bound
-([#69](https://github.com/jwilger/eventcore/issues/69)). With the default
+The example also answers 500 for `ValidationError`. If the command exceeds
+`RetryPolicy::max_streams`, the message identifies the limit and the first
+excess stream. Log it privately. `execute` stops without calling `handle`,
+writing or retrying.
+
+`execute` has no timeout. The [stream limit](../concepts/streams.md#discovering-streams-at-run-time)
+does not bound time spent in a resolver, and `max_delay` caps each
+exponential wait after jitter, not the whole request. With the default
 policy of four retries and exponential backoff from 10 ms, a command that
 conflicts on every attempt sleeps for about 150 ms in total (each delay
 varies by up to 20%), on top of five rounds of reads and five append

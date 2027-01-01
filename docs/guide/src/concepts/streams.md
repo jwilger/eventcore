@@ -236,13 +236,19 @@ Discovery is also part of each attempt: after a version conflict the command
 starts over from its declared streams, and the resolver may discover a
 different set the second time.
 
-Nothing bounds discovery, a known defect ([#69]). A resolver that keeps
-producing new IDs (one that follows a chain of references containing a cycle
-it does not detect through the IDs themselves, or that derives an ID from a
-counter) makes `execute` read streams forever. No error is returned and
-nothing is logged. Write resolvers whose output is drawn from a finite set of
-facts in the state, and wrap `execute` in a timeout where a resolver follows
-references recorded by other commands.
+`RetryPolicy::max_streams(usize)` limits each attempt to 1,024 distinct
+streams by default. Declared and discovered streams share the limit. An ID
+already queued or read costs nothing more. Zero allows no streams, so even
+the first declaration fails.
+
+If adding a stream would exceed the limit, `execute` returns
+`CommandError::ValidationError` naming the limit and that first excess
+stream. It does not call `handle` with a partial history, write anything or
+retry. The same rule applies with [snapshots](snapshots.md).
+
+The limit bounds the number of streams EventCore schedules, not the work a
+resolver does before returning its list. Keep that work finite and cheap:
+`max_streams` cannot interrupt a resolver or set a deadline for `execute`.
 
 ## How events reach streams
 
@@ -265,5 +271,4 @@ not retried. It usually means a `#[stream]` attribute is missing, or an
 event's `stream_id` returns a different field than the one you intended.
 
 [#64]: https://github.com/jwilger/eventcore/issues/64
-[#69]: https://github.com/jwilger/eventcore/issues/69
 [#75]: https://github.com/jwilger/eventcore/issues/75

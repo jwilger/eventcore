@@ -19,7 +19,9 @@ is the third argument to `execute`. `RetryPolicy::new()` and
 | Setting | Method | Default | Valid values |
 | --- | --- | --- | --- |
 | Maximum retries | `max_retries(u32)` | 4 | Any. `0` disables retries |
+| Distinct streams per attempt | `max_streams(usize)` | 1,024 | Any. `0` allows no streams |
 | Backoff strategy | `backoff_strategy(BackoffStrategy)` | `Exponential { base_ms: DelayMilliseconds::new(10) }` | Either variant |
+| Maximum exponential delay after jitter | `max_delay(DelayMilliseconds)` | 5,000 ms | Any. `0` removes the wait, not the retries |
 | Metrics hook | `with_metrics_hook(impl MetricsHook)` | None | Any [`MetricsHook`](https://docs.rs/eventcore/3.1.0/eventcore/trait.MetricsHook.html) |
 
 The default policy makes at most five attempts: one plus four retries.
@@ -27,7 +29,17 @@ EventCore retries only when an append reports a version conflict. The same
 policy applies to empty appends, whether the command emitted no events or
 `handle` returned an error after the command read multiple distinct streams.
 When the retries run out, `execute` returns `CommandError::ConcurrencyError`
-carrying the `max_retries` value.
+carrying the `max_retries` value. On success `ExecutionResponse::attempts()`
+counts the initial attempt too, saturating at `u32::MAX`.
+
+`max_streams` counts declared and [dynamically discovered](../concepts/streams.md#discovering-streams-at-run-time)
+streams together, once per distinct ID, even with snapshots. Exceeding it
+returns `CommandError::ValidationError` naming the limit and first excess
+stream. `execute` does not call `handle` on partial state, write or retry.
+
+**Upgrading from 3.1.0:** Check commands that can touch more than 1,024
+streams in one attempt and policies that rely on exponential waits longer
+than five seconds. Set explicit limits if the defaults are too low.
 
 ### `BackoffStrategy`
 
@@ -36,17 +48,14 @@ Both fields of
 are `DelayMilliseconds`, built with `DelayMilliseconds::new(u64)` and
 re-exported by `eventcore`.
 
-| Variant | Field | Delay before retry *n* (first retry is *n* = 1) | Jitter |
+| Variant | Field | Base calculation for retry *n* (first retry is *n* = 1) | Adjustment |
 | --- | --- | --- | --- |
 | `Fixed` | `delay_ms: DelayMilliseconds` | `delay_ms` | None |
-| `Exponential` | `base_ms: DelayMilliseconds` | `base_ms` × 2<sup>*n* − 1</sup> | Multiplied by a random factor from 0.8 to 1.2 |
+| `Exponential` | `base_ms: DelayMilliseconds` | `base_ms` × 2<sup>*n* − 1</sup> | Multiply by a random factor from 0.8 to 1.2, then cap at `max_delay` |
 
 With the default policy the four delays are 10, 20, 40 and 80 milliseconds
-before jitter. `Exponential` has no maximum delay, a known defect
-([#70](https://github.com/jwilger/eventcore/issues/70)): the delay doubles on
-every retry, so with a 10 ms base the twentieth retry waits about 87 minutes.
-A product that overflows `u64` saturates at `u64::MAX` milliseconds before
-jitter is applied.
+before jitter. `max_delay` applies to each exponential wait, not to their
+sum. It has no effect on `Fixed`.
 
 ### `COMMAND_STATE_SNAPSHOT_REFRESH_THRESHOLD`
 
@@ -75,7 +84,7 @@ is the third argument to `run_projection`.
 | Consecutive poll failures | `max_consecutive_poll_failures(MaxConsecutiveFailures)` | 5 | 1 or more | Each page read and each checkpoint save has its own retry limit. With 5 retries, the sixth consecutive failure ends the run |
 | Event retries | `event_retry_max_attempts(MaxRetryAttempts)` | 3 | Any | Retries after the first failed apply when the projector returns `FailureStrategy::Retry`. With 3, an event is applied at most four times |
 | Event retry delay | `event_retry_delay(Duration)` | 100 ms | Any; truncated to whole milliseconds | Delay before the first retry |
-| Event retry multiplier | `event_retry_backoff_multiplier(BackoffMultiplier)` | 2.0 | 1.0 or more. NaN is also accepted ([#116](https://github.com/jwilger/eventcore/issues/116)) and removes the wait from every retry after the first | Delay before retry *n* is the event retry delay × multiplier<sup>*n* − 1</sup> |
+| Event retry multiplier | `event_retry_backoff_multiplier(BackoffMultiplier)` | 2.0 | Finite and at least 1.0 | Delay before retry *n* is the event retry delay × multiplier<sup>*n* − 1</sup> |
 | Event retry maximum delay | `event_retry_max_delay(Duration)` | 5 s | Any | Upper bound on every retry delay |
 
 `MaxConsecutiveFailures`, `MaxRetryAttempts` and `BackoffMultiplier` are not
@@ -109,7 +118,7 @@ for an invalid one.
 | `MaxRetries` | `u32` | `new` | Any | No |
 | `MaxRetryAttempts` | `u32` | `new` | Any | No |
 | `MaxConsecutiveFailures` | `NonZeroU32` | `new` | 1 or more | No |
-| `BackoffMultiplier` | `f64` | `try_new` | 1.0 or more, and NaN ([#116](https://github.com/jwilger/eventcore/issues/116)) | No |
+| `BackoffMultiplier` | `f64` | `try_new` | Finite and at least 1.0 | No |
 | `RetryCount` | `u32` | `new` | Any | No |
 | `StreamVersion` | `usize` | `new` | Any | No |
 | `DelayMilliseconds` | `u64` | `new` | Any | Yes |
@@ -316,12 +325,18 @@ configures `ChaosEventStore` in `eventcore-testing`, through
 | Setting | Method | Default | Valid values |
 | --- | --- | --- | --- |
 | Seed | `ChaosConfig::deterministic()` | Random (`ChaosConfig::default()`) | `deterministic()` fixes the seed at `0` |
-| Store failure probability | `with_failure_probability(f32)` | 0.0 | 0.0 to 1.0. Values outside the range are clamped. `NaN` is accepted and panics on the first store call ([#115](https://github.com/jwilger/eventcore/issues/115)) |
-| Version conflict probability | `with_version_conflict_probability(f32)` | 0.0 | 0.0 to 1.0. Values outside the range are clamped. `NaN` is accepted and panics on the first store call ([#115](https://github.com/jwilger/eventcore/issues/115)) |
+| Store failure probability | `with_failure_probability(f32)` | 0.0 | Any `f32`, adjusted as below |
+| Version conflict probability | `with_version_conflict_probability(f32)` | 0.0 | Any `f32`, adjusted as below |
 
-`FailureProbability` and `VersionConflictProbability` are the public value
-types behind the two probabilities. Their `try_new(f32)` rejects a value
-outside 0.0 to 1.0 where the builder methods clamp it, and also accepts `NaN`.
+Both setters map `NaN` to 0.0 and clamp all other inputs to 0.0 through
+1.0, including negative infinity to 0.0 and positive infinity to 1.0.
+To reject invalid input instead, use `FailureProbability::try_new` or
+`VersionConflictProbability::try_new`. Both require a finite `f32` in the
+inclusive range 0.0 to 1.0.
+
+**Upgrading from 3.1.0:** If you match `FailureProbabilityError` or
+`VersionConflictProbabilityError` exhaustively, add an arm for `FiniteViolated`.
+The constructors now return it for NaN and both infinities.
 
 `DeterministicConflictStore::new(store, conflict_count)` takes one `u32`: how
 many appends fail with a version conflict before the store delegates to the

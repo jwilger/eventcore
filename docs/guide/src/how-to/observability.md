@@ -160,7 +160,8 @@ The hook receives a
 discovered, in the order they were read (for a snapshot-enabled command, the
 declared streams only). `attempt` is the number of the retry, starting at 1.
 `delay_ms` is the exact delay the command is about to sleep for, which for
-exponential backoff is the value after jitter.
+exponential backoff is the value after jitter and the `max_delay` cap.
+Fixed delays are unaffected by either.
 
 The hook runs synchronously on the task executing the command, before the
 sleep, so it must return quickly. It is not called for a first attempt, on

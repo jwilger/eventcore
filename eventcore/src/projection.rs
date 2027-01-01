@@ -365,10 +365,8 @@ impl ProjectionConfig {
     /// retry of the same event. The default is 2.0, which with the other
     /// defaults gives delays of 100, 200 and 400 ms.
     ///
-    /// The argument type, [`eventcore_types::BackoffMultiplier`], accepts
-    /// 1.0 or more, and 1.0 keeps the delay constant. It also accepts NaN
-    /// ([#116](https://github.com/jwilger/eventcore/issues/116)), which
-    /// removes the wait from every retry after the first.
+    /// [`eventcore_types::BackoffMultiplier`] accepts only finite values of
+    /// 1.0 or more. A multiplier of 1.0 keeps the delay constant.
     pub fn event_retry_backoff_multiplier(mut self, multiplier: BackoffMultiplier) -> Self {
         self.event_retry_backoff_multiplier = multiplier;
         self

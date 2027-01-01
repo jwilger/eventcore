@@ -78,7 +78,9 @@ controls how many times `execute` tries again after a version conflict and how
 long it waits between attempts. `RetryPolicy::new()` and
 `RetryPolicy::default()` are the same policy: up to 4 retries after the first
 attempt, which is at most 5 attempts, with exponential backoff from a 10 ms
-base and no metrics hook.
+base and no metrics hook. The policy also limits each attempt to
+[1,024 distinct streams](streams.md#discovering-streams-at-run-time) by
+default, even when retries are disabled.
 
 Only a version conflict at append triggers a retry. The same policy applies
 when `handle` returns no events and when `execute` checks an error from
@@ -86,22 +88,21 @@ when `handle` returns no events and when `execute` checks an error from
 append is empty. A conflict discards the decision; any other store failure
 ends execution. A single-stream refusal needs no append and returns at once.
 
-`BackoffStrategy::Exponential { base_ms }` doubles the delay each time: it
-waits `base_ms` before the first retry, twice that before the second, and so
-on. The default policy therefore waits about 10, 20, 40 and 80 milliseconds.
-Each delay is multiplied by a random factor between 0.8 and 1.2. This jitter
-keeps a crowd of commands that conflicted together from retrying in step and
-conflicting again.
+`BackoffStrategy::Exponential { base_ms }` starts at `base_ms` and doubles
+that base for each further retry. EventCore multiplies each delay by a
+random factor between 0.8 and 1.2 to keep commands that conflicted together
+from retrying in step. With the defaults, the four waits are about 10, 20,
+40 and 80 milliseconds.
 
-The exponential delay has no upper limit, a known defect ([#70]). With a
-10 ms base the tenth retry waits about 5 seconds and the twentieth about 87
-minutes, during which the call to `execute` does not return.
-Until a cap exists, keep `max_retries` small when you use exponential backoff,
-or use fixed backoff where you need many retries.
+`RetryPolicy::max_delay(DelayMilliseconds)` caps each exponential wait
+**after** this jitter. With the default cap of 5,000 ms, a 4,500 ms delay
+multiplied by 1.2 results in a 5,000 ms wait, not 5,400 ms. A cap of zero
+removes the wait without disabling retries. The cap is not a deadline for
+the command.
 
 `BackoffStrategy::Fixed { delay_ms }` waits exactly `delay_ms` every time,
-with no jitter. It suits tests and cases where you want a predictable bound:
-the worst-case added latency is `max_retries × delay_ms`.
+with no jitter and no `max_delay` cap. It suits tests and cases where you
+want a predictable bound: the total wait is at most `max_retries × delay_ms`.
 
 `max_retries(0)` disables retrying. The first version conflict is returned to
 the caller as a `ConcurrencyError`, which is the right choice when the caller
@@ -241,5 +242,4 @@ the same version, the first to commit wins. EventCore does not guarantee
 that this is the first caller.
 
 [#63]: https://github.com/jwilger/eventcore/issues/63
-[#70]: https://github.com/jwilger/eventcore/issues/70
 [#93]: https://github.com/jwilger/eventcore/issues/93

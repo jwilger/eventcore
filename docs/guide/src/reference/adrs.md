@@ -43,8 +43,8 @@ otherwise.
 | --- | --- |
 | [ADR-001](https://github.com/jwilger/eventcore/blob/main/docs/adr/ADR-001-multi-stream-atomicity.md) | A command's events are written to all of its streams in one backend transaction, or not at all |
 | [ADR-007](https://github.com/jwilger/eventcore/blob/main/docs/adr/ADR-007-optimistic-concurrency-control.md) | Conflicts are detected by comparing stream versions at append time, without locks |
-| [ADR-008](https://github.com/jwilger/eventcore/blob/main/docs/adr/ADR-008-command-executor-retry-logic.md) | `execute` reruns a command automatically when an append reports a version conflict |
-| [ADR-014](https://github.com/jwilger/eventcore/blob/main/docs/adr/ADR-014-queue-based-stream-discovery.md) | A command can discover more streams from its state through `StreamResolver`, and `execute` reads them from a queue. Supersedes ADR-009 |
+| [ADR-008](https://github.com/jwilger/eventcore/blob/main/docs/adr/ADR-008-command-executor-retry-logic.md) | `execute` reruns a command automatically when an append reports a version conflict. The [current retry policy](configuration.md#retrypolicy) caps exponential waits, not total execution time |
+| [ADR-014](https://github.com/jwilger/eventcore/blob/main/docs/adr/ADR-014-queue-based-stream-discovery.md) | A command can discover more streams from its state through `StreamResolver`, and `execute` reads them from a queue. The [current stream limit](../concepts/streams.md#discovering-streams-at-run-time) covers declared and discovered streams together. Supersedes ADR-009 |
 | [ADR-0035](https://github.com/jwilger/eventcore/blob/main/docs/adr/ADR-0035-event-schema-evolution-via-enum-variants.md) | An incompatible change to an event adds a new enum variant; there is no upcasting |
 | [ADR-021](https://github.com/jwilger/eventcore/blob/main/docs/adr/ADR-021-poll-based-projector-trait.md) | Projectors poll the store for events |
 | [ADR-027](https://github.com/jwilger/eventcore/blob/main/docs/adr/ADR-027-projector-poll-and-retry-configuration.md) | Polling and event retry are configured separately for each projector |

@@ -174,8 +174,12 @@ history says which member has it, and the command adds that member's stream to
 its boundary so that it can append `LoanClosed` there. With one stream per
 aggregate, the usual design looks the member up in a read model and sends a
 second command, accepting that the lookup may be out of date. Here the lookup
-is inside the version check. Discovery has no bound, a known defect ([#69]): a
-resolver that keeps returning new stream IDs never finishes.
+is inside the version check.
+
+`RetryPolicy::max_streams` limits each attempt to 1,024 distinct streams by
+default, counting declared and discovered streams together. Exceeding it
+returns `CommandError::ValidationError` rather than running `handle` on a
+partial history.
 [Discovering streams at run time](../tutorial/04-dynamic-streams.md) builds
 the command.
 
@@ -373,5 +377,4 @@ links the issue wherever it describes the behavior.
 [`TestScenario`]: https://docs.rs/eventcore-testing/latest/eventcore_testing/struct.TestScenario.html
 [#64]: https://github.com/jwilger/eventcore/issues/64
 [#67]: https://github.com/jwilger/eventcore/issues/67
-[#69]: https://github.com/jwilger/eventcore/issues/69
 [#109]: https://github.com/jwilger/eventcore/issues/109

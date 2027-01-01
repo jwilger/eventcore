@@ -13,6 +13,72 @@ use eventcore_types::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 
+struct FollowLinks;
+
+impl CommandStreams for FollowLinks {
+    fn stream_declarations(&self) -> StreamDeclarations {
+        StreamDeclarations::single(test_stream_id("link-0"))
+    }
+}
+
+impl StreamResolver<usize> for FollowLinks {
+    fn discover_related_streams(&self, count: &usize) -> Vec<StreamId> {
+        let next = test_stream_id(&format!("link-{count}"));
+        vec![test_stream_id("link-0"), next.clone(), next]
+    }
+}
+
+impl CommandLogic for FollowLinks {
+    type Event = CheckoutEvent;
+    type State = usize;
+
+    fn stream_resolver(&self) -> Option<&(dyn StreamResolver<usize> + Sync)> {
+        Some(self)
+    }
+
+    fn apply(&self, count: usize, _: &CheckoutEvent) -> usize {
+        count + 1
+    }
+
+    fn handle(&self, _: usize) -> Result<NewEvents<CheckoutEvent>, CommandError> {
+        Ok(NewEvents::default())
+    }
+}
+
+#[tokio::test]
+async fn discovery_stops_at_the_default_distinct_stream_limit() {
+    // Given a chain that ends one stream beyond the default budget
+    let store = CountingEventStore::new();
+    for n in 0..1024 {
+        let id = test_stream_id(&format!("link-{n}"));
+        let writes = StreamWrites::new()
+            .register_stream(id.clone(), StreamVersion::new(0))
+            .unwrap()
+            .append(CheckoutEvent::PaymentCaptured { order_stream: id })
+            .unwrap();
+        let _ = store.append_events(writes).await.unwrap();
+    }
+
+    // When each event points to the next stream, along with duplicate IDs
+    let result = execute(&store, FollowLinks, RetryPolicy::default()).await;
+
+    // Then the first excess stream is named, never read, and not retried
+    assert!(
+        matches!(result, Err(CommandError::ValidationError(ref reason))
+        if reason.contains("limit of 1024") && reason.contains("link-1024")),
+        "{result:?}"
+    );
+    assert_eq!(store.read_count(&test_stream_id("link-0")), 1);
+    assert_eq!(store.read_count(&test_stream_id("link-1023")), 1);
+    assert_eq!(store.read_count(&test_stream_id("link-1024")), 0);
+
+    // Raising the budget by one admits the whole chain, duplicates included.
+    let _ = execute(&store, FollowLinks, RetryPolicy::new().max_streams(1025))
+        .await
+        .unwrap();
+    assert_eq!(store.read_count(&test_stream_id("link-1024")), 1);
+}
+
 #[tokio::test]
 async fn process_payment_discovers_related_payment_stream_before_handling() {
     // Given: An order stream referencing an external payment method stream plus seeded payment events.
@@ -102,7 +168,7 @@ async fn executor_retries_when_discovered_stream_conflicts() {
     let command = CaptureAcrossStreamsCommand::new(order_stream.clone());
 
     // When: The executor retries after a synthetic version conflict touching discovered streams.
-    let result = execute(&store, command, RetryPolicy::new()).await;
+    let result = execute(&store, command, RetryPolicy::new().max_streams(2)).await;
 
     // Then: Execution should succeed after one retry, proving append_events was attempted twice.
     let actual = (result.is_ok(), store.append_attempts());
@@ -112,6 +178,24 @@ async fn executor_retries_when_discovered_stream_conflicts() {
         actual, expected,
         "executor should retry once after injected conflict affecting discovered streams",
     );
+}
+
+#[tokio::test]
+async fn a_zero_stream_limit_stops_before_the_first_read_or_decision() {
+    // Given a valid one-stream command and no stream budget
+    let store = CountingEventStore::new();
+    let order = test_stream_id("order");
+    let state = Arc::new(Mutex::new(None));
+    let command = ProcessPaymentCommand::new(order.clone(), state.clone());
+
+    // When the declaration itself exceeds the limit
+    let result = execute(&store, command, RetryPolicy::new().max_streams(0)).await;
+
+    // Then no store read or handler call took place
+    assert!(matches!(result, Err(CommandError::ValidationError(message))
+        if message.contains("limit of 0") && message.contains("order")));
+    assert_eq!(store.read_count(&order), 0);
+    assert!(state.lock().unwrap().is_none());
 }
 
 #[tokio::test]

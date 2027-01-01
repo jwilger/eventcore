@@ -237,8 +237,8 @@ from. See
 [Event modeling](../foundations/event-modeling.md#information-completeness).
 
 **Jitter.** The random factor between 0.8 and 1.2 by which exponential backoff
-multiplies each delay, so that commands that conflicted together do not retry
-in step. See
+multiplies each delay before applying `max_delay`. It helps keep commands
+that conflicted together from retrying in step. See
 [Concurrency and retries](../concepts/concurrency.md#the-retry-policy).
 
 **Known defect.** A behavior of the library that is tracked as an open issue.
@@ -363,9 +363,9 @@ fork resolutions use a synthetic ID. See
 retries nothing else. See
 [Concurrency and retries](../concepts/concurrency.md).
 
-**Retry policy.** The `RetryPolicy` passed to `execute`: how many times to run
-a command again after a version conflict and how long to wait between
-attempts. See
+**Retry policy.** The `RetryPolicy` passed to `execute`: how many distinct
+streams each attempt may use, how many times to retry a version conflict and
+how long to wait between attempts. See
 [Concurrency and retries](../concepts/concurrency.md#the-retry-policy) and
 [Configuration and defaults](configuration.md).
 

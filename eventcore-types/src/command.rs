@@ -212,10 +212,11 @@ pub trait CommandStreams {
 /// checked when the command's events are appended. Discovery runs again from
 /// the start on every retry.
 ///
-/// Nothing limits how many streams a resolver may add, so a resolver that
-/// keeps finding new streams keeps the execution reading without end
-/// ([#69](https://github.com/jwilger/eventcore/issues/69)). Return only
-/// streams the decision depends on.
+/// `RetryPolicy::max_streams` limits distinct IDs per attempt, including
+/// declared streams (default 1,024). The first excess ID causes a
+/// [`CommandError::ValidationError`] before `handle` or append. This guards
+/// against chains of new IDs, not a resolver that never returns or builds
+/// a very large vector. Return only streams the decision depends on.
 ///
 /// The type parameter is the command's [`CommandLogic::State`]. The guide
 /// chapter

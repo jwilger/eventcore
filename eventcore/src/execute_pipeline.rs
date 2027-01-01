@@ -1,9 +1,9 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 
 use eventcore_types::{CommandError, CommandLogic, EventStoreError, StreamId, StreamVersion};
 
 use crate::effects::{StoreEffect, StoreEffectResult};
-use crate::{ExecutionResponse, RetryPolicy};
+use crate::{ExecutionResponse, RetryPolicy, StreamQueue};
 
 /// A step yielded by the `ExecutePipeline` state machine.
 pub(crate) enum PipelineStep {
@@ -69,9 +69,7 @@ enum Phase<C: CommandLogic> {
     Init,
     /// Reading streams one at a time for state reconstruction.
     ReadingStreams {
-        queue: VecDeque<StreamId>,
-        visited: HashSet<StreamId>,
-        scheduled: HashSet<StreamId>,
+        streams: StreamQueue,
         stream_ids: Vec<StreamId>,
         expected_versions: HashMap<StreamId, StreamVersion>,
         state: C::State,
@@ -84,9 +82,7 @@ enum Phase<C: CommandLogic> {
     /// becomes the stream's expected version.
     AwaitingStreamRead {
         current_stream: StreamId,
-        queue: VecDeque<StreamId>,
-        visited: HashSet<StreamId>,
-        scheduled: HashSet<StreamId>,
+        streams: StreamQueue,
         stream_ids: Vec<StreamId>,
         expected_versions: HashMap<StreamId, StreamVersion>,
         state: C::State,
@@ -128,21 +124,13 @@ impl<C: CommandLogic> ExecutePipeline<C> {
         match std::mem::replace(&mut self.phase, Phase::Done) {
             Phase::Init => {
                 let declared_streams = self.command.stream_declarations();
-                let mut scheduled: HashSet<StreamId> =
-                    HashSet::with_capacity(declared_streams.len());
-                let mut queue: VecDeque<StreamId> = VecDeque::with_capacity(declared_streams.len());
-
-                for stream_id in declared_streams.iter() {
-                    let stream_id = stream_id.clone();
-                    if scheduled.insert(stream_id.clone()) {
-                        queue.push_back(stream_id);
-                    }
-                }
+                let streams = match StreamQueue::new(&declared_streams, self.policy.max_streams) {
+                    Ok(streams) => streams,
+                    Err(error) => return PipelineStep::Done(PipelineOutcome::Error(error)),
+                };
 
                 self.phase = Phase::ReadingStreams {
-                    queue,
-                    visited: HashSet::new(),
-                    scheduled,
+                    streams,
                     stream_ids: Vec::new(),
                     expected_versions: HashMap::new(),
                     state: C::State::default(),
@@ -151,28 +139,21 @@ impl<C: CommandLogic> ExecutePipeline<C> {
             }
 
             Phase::ReadingStreams {
-                mut queue,
-                mut visited,
-                scheduled,
+                mut streams,
                 stream_ids,
                 expected_versions,
                 state,
             } => {
-                // Find next unvisited stream
-                while let Some(stream_id) = queue.pop_front() {
-                    if visited.insert(stream_id.clone()) {
-                        self.phase = Phase::AwaitingStreamRead {
-                            current_stream: stream_id.clone(),
-                            queue,
-                            visited,
-                            scheduled,
-                            stream_ids,
-                            expected_versions,
-                            state,
-                            event_count: 0,
-                        };
-                        return PipelineStep::Yield(StoreEffect::ReadStream { stream_id });
-                    }
+                if let Some(stream_id) = streams.pending.pop_front() {
+                    self.phase = Phase::AwaitingStreamRead {
+                        current_stream: stream_id.clone(),
+                        streams,
+                        stream_ids,
+                        expected_versions,
+                        state,
+                        event_count: 0,
+                    };
+                    return PipelineStep::Yield(StoreEffect::ReadStream { stream_id });
                 }
 
                 // All streams read — proceed to handling
@@ -222,9 +203,7 @@ impl<C: CommandLogic> ExecutePipeline<C> {
         match std::mem::replace(&mut self.phase, Phase::Done) {
             Phase::AwaitingStreamRead {
                 current_stream,
-                mut queue,
-                visited,
-                mut scheduled,
+                mut streams,
                 mut stream_ids,
                 mut expected_versions,
                 mut state,
@@ -239,9 +218,7 @@ impl<C: CommandLogic> ExecutePipeline<C> {
                         event_count += 1;
                         self.phase = Phase::AwaitingStreamRead {
                             current_stream,
-                            queue,
-                            visited,
-                            scheduled,
+                            streams,
                             stream_ids,
                             expected_versions,
                             state,
@@ -257,19 +234,12 @@ impl<C: CommandLogic> ExecutePipeline<C> {
                         let _ = expected_versions.insert(current_stream.clone(), expected_version);
                         stream_ids.push(current_stream);
 
-                        // Dynamic stream discovery
-                        if let Some(resolver) = self.command.stream_resolver() {
-                            for related_stream in resolver.discover_related_streams(&state) {
-                                if scheduled.insert(related_stream.clone()) {
-                                    queue.push_back(related_stream);
-                                }
-                            }
+                        if let Err(error) = streams.discover(&self.command, &state) {
+                            return PipelineStep::Done(PipelineOutcome::Error(error));
                         }
 
                         self.phase = Phase::ReadingStreams {
-                            queue,
-                            visited,
-                            scheduled,
+                            streams,
                             stream_ids,
                             expected_versions,
                             state,
@@ -300,17 +270,13 @@ impl<C: CommandLogic> ExecutePipeline<C> {
                             return PipelineStep::Done(PipelineOutcome::Error(error));
                         }
                         tracing::info!("command execution succeeded");
-                        PipelineStep::Done(PipelineOutcome::Success(ExecutionResponse::new(
-                            std::num::NonZeroU32::new(self.attempt + 1)
-                                .expect("attempts are 1-based"),
-                        )))
+                        PipelineStep::Done(PipelineOutcome::Success(
+                            ExecutionResponse::after_retries(self.attempt),
+                        ))
                     }
                     Err(EventStoreError::VersionConflict { .. }) => {
                         if self.attempt < self.policy.max_retries.into() {
-                            let delay_ms = crate::compute_retry_delay_ms(
-                                &self.policy.backoff_strategy,
-                                self.attempt,
-                            );
+                            let delay_ms = self.policy.retry_delay(self.attempt);
                             let attempt_number = self.attempt + 1;
                             let attempt_number_domain = eventcore_types::AttemptNumber::new(
                                 std::num::NonZeroU32::new(attempt_number)

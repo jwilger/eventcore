@@ -2,7 +2,7 @@
 
 ## Status
 
-accepted
+Accepted. [ADR-014](ADR-014-queue-based-stream-discovery.md) supersedes the multi-pass execution protocol. The distinct-stream budget below revises the original unbounded discovery decision.
 
 ## Context
 
@@ -146,7 +146,7 @@ Discovery failures are permanent errors (no retry):
 - Business logic never executes if discovery fails (fail-fast)
 - Clear error messages guide developers to fix discovery logic
 
-**Note on Discovery Bugs**: If discovery logic has a bug that generates infinite unique streams, the Set-based deduplication won't prevent the issue. Such bugs should be caught during testing and fixed in the discovery implementation. The executor uses a `Set<StreamId>` which naturally prevents duplicate streams from being re-read.
+**Discovery budget**: `RetryPolicy::max_streams` limits each attempt to 1,024 distinct declared and discovered streams by default. The first excess ID causes a non-retryable `CommandError::ValidationError` naming the ID and limit. Never pass partial state to `handle` or append a partial decision.
 
 ## Rationale
 
@@ -201,19 +201,11 @@ Event immutability enables significant optimization:
 
 Alternative (re-read all streams fully each pass) wastes I/O on unchanged events.
 
-**Why Set-Based Stream Deduplication (Not Iteration Limits):**
+**Why bound distinct streams rather than iterations?**
 
-Natural deduplication prevents unnecessary work:
+Deduplication ends cycles, but not chains of new IDs. We originally relied on testing to catch such bugs. Production data can also expose a much longer chain than any test. Each distinct stream adds work and an expected version, and a single resolver call can return many IDs. Counting calls would miss wide results and penalize legitimate traversals.
 
-- `Set<StreamId>` automatically prevents reading same stream twice
-- Discovery returning already-known streams is no-op (set ignores duplicates)
-- If discovery logic generates infinite unique streams, that's a programming bug
-- Programming bugs should be caught in testing, not masked by arbitrary limits
-- Iteration limits add complexity without solving actual problem
-- Legitimate multi-pass discovery not artificially constrained
-- Clean design: trust type system (Set) over runtime checks
-
-Alternative (iteration limits) masks bugs rather than encouraging proper testing.
+Use the scheduled set to count distinct IDs as they enter the queue. A default of 1,024 leaves room for ordinary consistency boundaries while keeping accidental growth finite. Callers can raise the budget for a known large decision. The budget cannot bound allocations inside a resolver or interrupt one that does not return.
 
 **Why Discovered Streams Participate in Atomicity:**
 
@@ -270,17 +262,17 @@ Alternative (dynamic-only with empty static set) loses compile-time safety benef
 - **Complexity Increase**: Re-execution protocol more complex than static-only (simplified by Set-based deduplication)
 - **Debugging Challenge**: Multi-pass discovery harder to trace than single pass (mitigated by logging)
 - **Performance Variability**: Discovered stream count affects latency unpredictably (acceptable for state-dependent logic)
-- **Bug Detection Reliance**: Infinite unique stream bugs must be caught in testing (proper testing essential)
+- **Budget selection**: Large commands may need an explicit budget.
 
 These trade-offs are acceptable because:
 
 - Dynamic discovery optional - simple cases avoid overhead entirely
 - Flexibility essential for real-world business logic patterns
 - Incremental reading dramatically reduces I/O overhead in multi-pass scenarios
-- Set-based deduplication simpler than iteration limits
+- A single set handles both deduplication and the distinct-stream budget
 - Many commands are static-only, paying no dynamic overhead
 - State-dependent stream requirements are common in practice (payment processing, fulfillment, etc.)
-- Proper testing catches discovery bugs before production
+- A limit failure identifies the stream that would have extended the boundary
 
 ## Consequences
 
@@ -290,13 +282,13 @@ These trade-offs are acceptable because:
 - **Real-World Patterns Supported**: Payment processing, order fulfillment, multi-tenant scenarios handled naturally
 - **Atomicity Preserved**: ADR-001 guarantees extend to dynamically discovered streams
 - **Incremental Reading Optimization**: Re-execution reads only new events from already-read streams, dramatically reducing I/O
-- **Natural Deduplication**: Set-based approach prevents duplicate stream reads without artificial limits
+- **Natural Deduplication**: Repeated IDs do not consume the budget again
 - **Fail-Fast Discovery**: Invalid discovery logic detected before business logic executes
 - **Retry Consistency**: Retries rediscover with fresh state, maintaining correctness
 - **Optional Overhead**: Static-only commands pay no discovery cost
 - **Type-Safe Discovery**: StreamId validation ensures discovered streams are valid
 - **Clean Integration**: Discovery integrates naturally into ADR-008's executor phases
-- **Unbounded Legitimate Discovery**: No artificial limits on multi-pass discovery for complex scenarios
+- **Bounded Discovery**: The caller can raise or lower the budget per command
 
 **Negative:**
 
@@ -306,7 +298,7 @@ These trade-offs are acceptable because:
 - **Debugging Difficulty**: Multi-pass discovery creates non-linear execution flow
 - **Potential for Misuse**: Developers might over-use dynamic discovery instead of static declarations
 - **Learning Curve**: Dynamic discovery concept adds to EventCore learning requirements
-- **Testing Requirement**: Discovery bugs generating infinite unique streams must be caught via testing
+- **Testing Requirement**: Test resolver termination as well as the expected number of distinct streams
 - **Performance Unpredictability**: Discovery cost varies with state and discovered stream count
 
 **Enabled Future Decisions:**

@@ -110,11 +110,15 @@ fails operations at random, according to a
 [`ChaosConfig`](https://docs.rs/eventcore-testing/latest/eventcore_testing/chaos/struct.ChaosConfig.html).
 `with_failure_probability` applies to every stream read and append and
 produces `EventStoreError::StoreFailure`; `with_version_conflict_probability`
-applies to every append. Both default to zero, and values outside 0.0 to 1.0
-are clamped. A NaN is accepted and panics on the first store call, a known
-defect ([#115](https://github.com/jwilger/eventcore/issues/115)), so guard a
-probability you compute. `ChaosConfig::deterministic()` uses a fixed seed, so
-the same calls see the same faults on every run.
+applies to every append. Both probabilities default to zero.
+`ChaosConfig::deterministic()` uses a fixed seed, so the same calls see the
+same faults on every run.
+
+Both setters clamp values to 0.0 through 1.0, including infinities, and turn
+`NaN` into zero. That can silently disable the fault you meant to test. To
+catch a bad calculation, check the result with `FailureProbability::try_new`
+or `VersionConflictProbability::try_new` first. Both reject nonfinite values
+and numbers outside the inclusive range.
 
 A probability of 1.0 gives a store that always fails:
 

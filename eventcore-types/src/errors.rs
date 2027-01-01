@@ -131,9 +131,11 @@ pub enum CommandError {
     #[error("event store error: {0}")]
     EventStoreError(#[source] EventStoreError),
 
-    /// A command or a command-state snapshot was malformed.
+    /// A command exceeded its stream budget or failed validation.
     ///
-    /// EventCore produces this variant in one place: the default
+    /// When a command exceeds `RetryPolicy::max_streams`, the message names
+    /// the limit and the first excess stream. The executor does not call
+    /// `handle` or append. This variant also comes from the default
     /// implementations of
     /// [`serialize_command_state_snapshot`](crate::CommandLogic::serialize_command_state_snapshot)
     /// and

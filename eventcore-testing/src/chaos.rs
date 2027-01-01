@@ -96,8 +96,7 @@ use rand::{RngExt, SeedableRng, random, rngs::StdRng};
 /// from a plain `f32` in [`ChaosConfig::with_failure_probability`], so tests
 /// rarely construct it themselves.
 ///
-/// `try_new` rejects values outside the range but accepts NaN
-/// ([#115](https://github.com/jwilger/eventcore/issues/115)).
+/// `try_new` accepts only finite values in `0.0..=1.0`.
 ///
 /// # Examples
 ///
@@ -112,7 +111,7 @@ use rand::{RngExt, SeedableRng, random, rngs::StdRng};
 /// assert!(FailureProbability::try_new(-0.1).is_err());
 /// ```
 #[nutype(
-    validate(greater_or_equal = 0.0, less_or_equal = 1.0),
+    validate(finite, greater_or_equal = 0.0, less_or_equal = 1.0),
     derive(Debug, Clone, Copy, PartialEq, PartialOrd, Display, Into)
 )]
 pub struct FailureProbability(f32);
@@ -123,8 +122,7 @@ pub struct FailureProbability(f32);
 /// `0.0` never injects and `1.0` always does. [`ChaosConfig`] builds this value
 /// from a plain `f32` in [`ChaosConfig::with_version_conflict_probability`].
 ///
-/// `try_new` rejects values outside the range but accepts NaN
-/// ([#115](https://github.com/jwilger/eventcore/issues/115)).
+/// `try_new` accepts only finite values in `0.0..=1.0`.
 ///
 /// # Examples
 ///
@@ -139,7 +137,7 @@ pub struct FailureProbability(f32);
 /// assert!(VersionConflictProbability::try_new(-0.1).is_err());
 /// ```
 #[nutype(
-    validate(greater_or_equal = 0.0, less_or_equal = 1.0),
+    validate(finite, greater_or_equal = 0.0, less_or_equal = 1.0),
     derive(Debug, Clone, Copy, PartialEq, PartialOrd, Display, Into)
 )]
 pub struct VersionConflictProbability(f32);
@@ -173,6 +171,14 @@ pub struct ChaosConfig {
     version_conflict_probability: VersionConflictProbability,
 }
 
+fn clamp_probability(probability: f32) -> f32 {
+    if probability.is_nan() {
+        0.0
+    } else {
+        probability.clamp(0.0, 1.0)
+    }
+}
+
 impl ChaosConfig {
     /// Returns a config with a fixed random seed and both probabilities at zero.
     ///
@@ -192,16 +198,11 @@ impl ChaosConfig {
     /// Sets the chance that a stream read or an append fails with
     /// [`EventStoreError::StoreFailure`].
     ///
-    /// The default is `0.0`. Values below `0.0` are raised to `0.0` and values
-    /// above `1.0` are lowered to `1.0`. At `0.0` no failure is injected and at
-    /// `1.0` every read and append fails.
-    ///
-    /// A NaN is accepted here and makes the store panic on the first call that
-    /// consults the probability
-    /// ([#115](https://github.com/jwilger/eventcore/issues/115)), so check a
-    /// probability that a test computes.
+    /// NaN resets the probability to its default of `0.0`. All other values,
+    /// including infinities, are clamped to `0.0..=1.0`. At `0.0` no failure
+    /// is injected and at `1.0` every read and append fails.
     pub fn with_failure_probability(mut self, probability: f32) -> Self {
-        self.failure_probability = FailureProbability::try_new(probability.clamp(0.0, 1.0))
+        self.failure_probability = FailureProbability::try_new(clamp_probability(probability))
             .expect("clamped value is always valid");
         self
     }
@@ -209,20 +210,19 @@ impl ChaosConfig {
     /// Sets the chance that an append fails with
     /// [`EventStoreError::VersionConflict`].
     ///
-    /// The default is `0.0`. Values below `0.0` are raised to `0.0` and values
-    /// above `1.0` are lowered to `1.0`. Stream reads are never affected. An
-    /// injected conflict changes nothing in the wrapped store, so when
+    /// NaN resets the probability to its default of `0.0`. All other values,
+    /// including infinities, are clamped to `0.0..=1.0`. Stream reads are
+    /// never affected.
+    ///
+    /// An injected conflict changes nothing in the wrapped store, so when
     /// [`execute`](eventcore::execute) retries, the command reads the same history
     /// and makes the same decision. At `1.0` every append conflicts, and a
     /// command ends with
     /// [`CommandError::ConcurrencyError`](eventcore_types::CommandError) when
     /// its retries run out.
-    ///
-    /// A NaN is accepted here and makes the store panic on the first append
-    /// ([#115](https://github.com/jwilger/eventcore/issues/115)).
     pub fn with_version_conflict_probability(mut self, probability: f32) -> Self {
         self.version_conflict_probability =
-            VersionConflictProbability::try_new(probability.clamp(0.0, 1.0))
+            VersionConflictProbability::try_new(clamp_probability(probability))
                 .expect("clamped value is always valid");
         self
     }
@@ -294,11 +294,6 @@ pub trait ChaosEventStoreExt: Sized {
 /// that uses command-state snapshots runs without them through this wrapper
 /// ([#92](https://github.com/jwilger/eventcore/issues/92)). The type does not
 /// implement `EventReader`, `CheckpointStore` or `ProjectorCoordinator`.
-///
-/// # Panics
-///
-/// A store call panics if the probability it consults is NaN
-/// ([#115](https://github.com/jwilger/eventcore/issues/115)).
 pub struct ChaosEventStore<S> {
     store: S,
     config: ChaosConfig,
