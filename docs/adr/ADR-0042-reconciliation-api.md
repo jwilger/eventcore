@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted. [ADR-0053](ADR-0053-explicit-file-store-decisions.md) supersedes the fork unit, resolver contract and parent selection below. Decisions are per stream and recorded independently of parent links.
 
 ## Date
 

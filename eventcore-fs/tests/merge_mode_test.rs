@@ -9,7 +9,7 @@
 use std::fs;
 use std::path::Path;
 
-use eventcore_fs::{FileEventStore, ResolutionOutcome};
+use eventcore_fs::{FileEventStore, FsConfig, FsyncPolicy, ResolutionOutcome};
 use eventcore_types::{Event, EventStore, StreamId, StreamVersion, StreamWrites, collect_events};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
@@ -200,6 +200,255 @@ async fn linear_history_has_no_forks() {
         "a linear single-writer history never forks"
     );
     assert!(store.status().expect("status").is_clean());
+}
+
+#[tokio::test]
+async fn joined_histories_keep_branch_events_until_an_explicit_decision() {
+    // Given: one side continued writing before the merge, including an unrelated event.
+    let a = TempDir::new().expect("a");
+    let b = TempDir::new().expect("b");
+    let stream = StreamId::try_new("orders").expect("stream");
+    let other = StreamId::try_new("other").expect("other");
+    {
+        let store = FileEventStore::open(a.path()).expect("a");
+        append(&store, &stream, 0, "A1").await;
+        append(&store, &other, 0, "not an order").await;
+        append(&store, &stream, 1, "A2").await;
+        let peer = FileEventStore::open(b.path()).expect("b");
+        append(&peer, &stream, 0, "B1").await;
+    }
+    union_events(b.path(), a.path());
+    let store = FileEventStore::open(a.path()).expect("merged");
+    let report = store
+        .reconcile::<Note, _>(|context| {
+            let mut histories = context
+                .branches()
+                .iter()
+                .map(|branch| {
+                    branch
+                        .events()
+                        .iter()
+                        .map(|note| note.text.as_str())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            histories.sort();
+            assert_eq!(histories, [vec!["A1", "A2"], vec!["B1"]]);
+            ResolutionOutcome::Unresolvable("needs review".into())
+        })
+        .await
+        .expect("decline");
+    assert_eq!(report.unresolved_streams(), std::slice::from_ref(&stream));
+
+    // When: the first ordinary append joins both sides, followed by a shared suffix.
+    append(&store, &other, 1, "joins tips").await;
+    append(&store, &stream, 3, "shared").await;
+    drop(store);
+    let store = FileEventStore::open(a.path()).expect("reopened");
+
+    // Then: no shared event belongs to either divergent branch, and an empty
+    // decision, unlike an ordinary join, settles this fork on every clone.
+    assert_eq!(store.detect_forks().expect("detect").len(), 1);
+    let report = store
+        .reconcile::<Note, _>(|context| {
+            assert_eq!(
+                context
+                    .branches()
+                    .iter()
+                    .map(|b| b.events().len())
+                    .sum::<usize>(),
+                3
+            );
+            ResolutionOutcome::Resolve(Vec::new())
+        })
+        .await
+        .expect("resolve");
+    assert_eq!(report.resolved_count(), 1);
+    assert!(store.status().expect("status").is_clean());
+    union_events(a.path(), b.path());
+    let peer = FileEventStore::open(b.path()).expect("peer");
+    assert!(peer.status().expect("status").is_clean());
+    assert_eq!(canonical_texts(&peer, &stream).await.len(), 4);
+}
+
+#[tokio::test]
+async fn a_late_branch_extension_needs_a_new_decision() {
+    // Given: a resolver has seen A1 and B1, but not the offline A2.
+    let a = TempDir::new().expect("a");
+    let b = TempDir::new().expect("b");
+    let stream = StreamId::try_new("orders").expect("stream");
+    let offline = FileEventStore::open(a.path()).expect("offline");
+    append(&offline, &stream, 0, "A1").await;
+    let peer = FileEventStore::open(b.path()).expect("peer");
+    append(&peer, &stream, 0, "B1").await;
+    drop(peer);
+    union_events(a.path(), b.path());
+    let peer = FileEventStore::open(b.path()).expect("merged");
+    let _ = peer
+        .reconcile::<Note, _>(|_| ResolutionOutcome::Resolve(vec![]))
+        .await
+        .expect("decide");
+    drop(peer);
+
+    // When: the other branch sends the rest of its events.
+    append(&offline, &stream, 1, "A2").await;
+    union_events(a.path(), b.path());
+    let peer = FileEventStore::open(b.path()).expect("reopen");
+    // Then: the resolver gets the new evidence, but only until it confirms it.
+    let report = peer
+        .reconcile::<Note, _>(|fork| {
+            assert!(
+                fork.branches()
+                    .iter()
+                    .any(|b| b.events().iter().any(|e| e.text == "A2"))
+            );
+            ResolutionOutcome::Resolve(vec![])
+        })
+        .await
+        .expect("review");
+    assert_eq!(report.resolved_count(), 1);
+    drop(peer);
+    assert!(
+        FileEventStore::open(b.path())
+            .expect("reopen")
+            .status()
+            .expect("status")
+            .is_clean()
+    );
+}
+
+#[tokio::test]
+async fn each_decision_covers_only_the_reviewed_writers_of_one_stream() {
+    // Given: the same pair of transactions forked two streams.
+    let a = TempDir::new().expect("a");
+    let b = TempDir::new().expect("b");
+    let c = TempDir::new().expect("c");
+    let x = StreamId::try_new("x").expect("x");
+    let y = StreamId::try_new("y").expect("y");
+    for root in [&a, &b] {
+        let store = FileEventStore::open(root.path()).expect("open");
+        let mut writes = StreamWrites::new();
+        for stream in [&x, &y] {
+            writes = writes
+                .register_stream(stream.clone(), StreamVersion::new(0))
+                .expect("register")
+                .append(Note {
+                    stream_id: stream.clone(),
+                    text: "branch".into(),
+                })
+                .expect("append");
+        }
+        let _ = store.append_events(writes).await.expect("commit");
+    }
+    union_events(b.path(), a.path());
+    let store = FileEventStore::open(a.path()).expect("merge");
+    // When: only the first fork is resolved.
+    let first = store
+        .reconcile::<Note, _>(|ctx| {
+            if ctx.stream_id() == &x {
+                ResolutionOutcome::Resolve(Vec::new())
+            } else {
+                ResolutionOutcome::Unresolvable("later".into())
+            }
+        })
+        .await
+        .expect("first");
+    assert_eq!(first.resolved_count(), 1);
+    drop(store);
+    // Then: the other stream still needs a decision in a separate call.
+    let store = FileEventStore::open(a.path()).expect("reopen");
+    let forks = store.detect_forks().expect("detect");
+    assert_eq!(forks.len(), 1);
+    assert_eq!(forks[0].stream_id(), &y);
+    let second = store
+        .reconcile::<Note, _>(|_| ResolutionOutcome::Resolve(Vec::new()))
+        .await
+        .expect("second");
+    assert_eq!(second.resolved_count(), 1);
+    assert!(store.status().expect("clean").is_clean());
+    drop(store);
+    let store = FileEventStore::open(a.path()).expect("reopen");
+    assert!(store.status().expect("clean after reopen").is_clean());
+    assert!(
+        store
+            .status()
+            .expect("local chain")
+            .replica_conflicts()
+            .is_empty()
+    );
+    drop(store);
+
+    // And: a third competing writer wasn't covered by the old decision.
+    let late = FileEventStore::open(c.path()).expect("late");
+    append(&late, &x, 0, "late").await;
+    union_events(c.path(), a.path());
+    let store = FileEventStore::open(a.path()).expect("reopen with third writer");
+    let forks = store.detect_forks().expect("late fork");
+    assert_eq!(forks.len(), 1);
+    assert_eq!(forks[0].stream_id(), &x);
+    assert_eq!(forks[0].transactions().len(), 3);
+}
+
+#[tokio::test]
+async fn consecutive_reads_of_the_same_version_never_fork() {
+    // Given: a shared stream and two commands that only read it.
+    let dir = TempDir::new().expect("root");
+    let store = FileEventStore::open(dir.path()).expect("open");
+    let shared = StreamId::try_new("shared").expect("shared");
+    append(&store, &shared, 0, "base").await;
+    for name in ["first", "second"] {
+        let stream = StreamId::try_new(name).expect("name");
+        let writes = StreamWrites::new()
+            .register_stream(shared.clone(), StreamVersion::new(1))
+            .expect("read")
+            .register_stream(stream.clone(), StreamVersion::new(0))
+            .expect("write")
+            .append(Note {
+                stream_id: stream,
+                text: name.to_string(),
+            })
+            .expect("append");
+        let _ = store.append_events(writes).await.expect("commit");
+    }
+    // When checking the live store and the same files on reopen, neither
+    // view should have anything to reconcile.
+    assert!(store.status().expect("live").is_clean());
+    drop(store);
+    assert!(
+        FileEventStore::open(dir.path())
+            .expect("reopen")
+            .status()
+            .expect("status")
+            .is_clean()
+    );
+}
+
+#[tokio::test]
+async fn routine_merge_checks_are_fast_on_a_linear_history() {
+    // Given: 3,000 writes by one replica, including a full index rebuild.
+    let dir = TempDir::new().expect("root");
+    let store =
+        FileEventStore::open_with_config(FsConfig::new(dir.path()).with_fsync(FsyncPolicy::None))
+            .expect("open");
+    let stream = StreamId::try_new("ledger").expect("stream");
+    for version in 0..3_000 {
+        append(&store, &stream, version, "next").await;
+    }
+    drop(store);
+    let store = FileEventStore::open(dir.path()).expect("reopen");
+    // When inspecting the same history repeatedly, no ancestry scans are needed.
+    let start = std::time::Instant::now();
+    for _ in 0..10 {
+        assert!(store.status().expect("status").is_clean());
+        assert!(store.detect_forks().expect("detect").is_empty());
+        let report = store
+            .reconcile::<Note, _>(|_| panic!("linear history"))
+            .await
+            .expect("inspect");
+        assert_eq!(report.resolved_count(), 0);
+    }
+    // Then: even debug builds have ample headroom below the old multi-minute check.
+    assert!(start.elapsed() < std::time::Duration::from_millis(500));
 }
 
 #[tokio::test]

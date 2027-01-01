@@ -5,12 +5,26 @@ fn header(id: Uuid, parents: Vec<Uuid>) -> TransactionHeader {
     TransactionHeader {
         format_version: crate::format::FORMAT_VERSION,
         content_hash: None,
+        resolves: None,
         transaction_id: id,
         replica_id: Uuid::now_v7(),
         parent_transaction_ids: parents,
         created_at: "2026-06-12T00:00:00Z".to_string(),
         stream_bases: BTreeMap::new(),
     }
+}
+
+#[test]
+fn an_intervening_replica_does_not_break_the_local_chain() {
+    // The second local transaction sees the first only through a remote write.
+    let [a, b, c, missing] = [1, 2, 3, 4].map(Uuid::from_u128);
+    let first = header(a, vec![]);
+    let mut last = header(c, vec![missing, b]);
+    last.replica_id = first.replica_id;
+    let headers = HashMap::from([(a, first), (b, header(b, vec![a])), (c, last)]);
+    let index = MergeIndex::build(&headers, vec![a, b, c]).expect("build");
+    assert!(index.replica_conflicts.is_empty());
+    assert_eq!(index.dangling.len(), 1);
 }
 
 #[test]

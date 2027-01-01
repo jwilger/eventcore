@@ -7,8 +7,8 @@
 //! id is bound to a working-copy **fingerprint**: an OS machine identifier, the
 //! repository's absolute path, and the `.git` directory inode. On open, if the
 //! recorded fingerprint no longer matches this environment, the id is
-//! regenerated — so a naive `cp -r` to a new path gets a *different* id (a
-//! detectable fork rather than silent sharing).
+//! regenerated, so a naive `cp -r` to a new path gets a different id.
+//! Fork detection works even if the two copies retain a shared identity.
 
 use std::fs;
 

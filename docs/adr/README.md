@@ -57,6 +57,7 @@ This directory contains Architecture Decision Records (ADRs) for this project.
 | 050 | Transactional PostgreSQL Projections                    | Accepted           |
 | 051 | Lossless Global Projection Delivery                     | Accepted           |
 | 052 | Scenario Model Checking                                 | Proposed           |
+| 053 | Explicit File-Store Fork Decisions                      | Accepted           |
 
 ## Creating an ADR
 

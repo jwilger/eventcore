@@ -318,11 +318,14 @@ in-memory and SQLite stores, written through one store value, it is the order
 in which the store accepted the events, so events of one stream arrive in
 version order and the events of one command arrive in the order `handle`
 returned them. On the file store it is the order in which this clone first saw
-each event, which after a git merge differs from the order within a stream and
-from the order on every other clone. Two known defects also affect what a
-file-store projector sees after a merge: reconciliation can leave out events
-from a merged branch ([#45]), and a store that is open while a merge lands
-does not see the new files until it is reopened ([#80]).
+each event. After a git merge that can differ from stream order and from
+another clone's delivery order. A store open during the merge sees the new
+files only after reopening ([#80]). An additive merge gives previously
+unseen events new positions. A checkout that removes transactions can leave
+stale data or cause a resumed projector to skip a restored event. Rebuild
+from scratch when switching histories, or use separate working directories
+and models. Reconciliation can add events, but a decision with no events
+changes fork status without advancing a projector's position.
 [Store events in files and merge with git](../how-to/file-store.md#ordering-after-a-merge)
 has the details.
 
@@ -404,7 +407,6 @@ is a standby. No backend-neutral way exists to update a read model in the same
 transaction as the command that recorded the event: every projection runs
 after the append, on its own schedule.
 
-[#45]: https://github.com/jwilger/eventcore/issues/45
 [#64]: https://github.com/jwilger/eventcore/issues/64
 [#67]: https://github.com/jwilger/eventcore/issues/67
 [#68]: https://github.com/jwilger/eventcore/issues/68

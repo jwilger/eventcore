@@ -95,14 +95,11 @@ impl FsConfig {
     /// In such environments, and wherever writers are provisioned
     /// deliberately, pass an identity here. The value is used as given and is
     /// not written to disk, so pass it on every open. You are responsible for
-    /// giving every independent writer a different one: two writers that share
-    /// an identity make `status`, `detect_forks` and `reconcile` fail with
-    /// [`FsEventStoreError::ReplicaIdentityConflict`](crate::FsEventStoreError::ReplicaIdentityConflict)
-    /// once their histories are merged.
-    ///
-    /// The identity belongs to the directory and does not change with the git
-    /// branch. Recording events on two branches in one clone and merging them
-    /// produces the same conflict ([#103](https://github.com/jwilger/eventcore/issues/103)).
+    /// giving every independent writer a different one. The identity belongs
+    /// to the directory and does not change with the git branch. Inspect
+    /// [`StoreStatus::replica_conflicts`](crate::StoreStatus::replica_conflicts)
+    /// after merging: these warnings can indicate a shared identity or two
+    /// legitimate branches of the same clone. They never block reconciliation.
     ///
     /// # Examples
     ///

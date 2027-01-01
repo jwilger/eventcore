@@ -250,9 +250,15 @@ regenerates it. The machine id is the content of `/etc/machine-id` or
 environment variable or the literal `unknown`. On non-Unix platforms the inode
 part is always `none`.
 
+Give independent writers distinct IDs. An explicit `with_replica_id` bypasses
+fingerprint-based selection. If `StoreStatus::replica_conflicts()` reports
+concurrent writes under one ID, check for shared configuration or a copied
+`.eventcore/` directory. [Branches in one clone](../how-to/file-store.md#replica-identity-and-copied-directories)
+can also produce this warning; it does not affect `is_clean()`.
+
 | Fixed location | Path | Committed to git |
 | --- | --- | --- |
-| Committed events | `<root>/events` | Yes |
+| Transactions, including fork decisions with no events | `<root>/events` | Yes |
 | Transactions being written | `<root>/tmp` | No |
 | Derived index | `<root>/index` | No |
 | Command-state snapshots, replica identity and fingerprint | `<root>/.eventcore` | No |

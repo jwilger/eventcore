@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::config::FsyncPolicy;
 use crate::error::FsEventStoreError;
+use crate::merge::Fork;
 
 /// Current on-disk transaction-file format version.
 ///
@@ -31,6 +32,14 @@ enum Line {
     Event(EventEnvelope),
 }
 
+/// A decision covers precisely the divergent stream writes presented to the
+/// resolver. A clone may later supply more events below an existing root.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Decision {
+    pub(crate) fork: Fork,
+    pub(crate) branches: Vec<Vec<Uuid>>,
+}
+
 /// Header record (first line of every transaction file).
 ///
 /// The merge-mode fields (`replica_id`, `parent_transaction_ids`,
@@ -45,6 +54,10 @@ pub(crate) struct TransactionHeader {
     pub(crate) parent_transaction_ids: Vec<Uuid>,
     pub(crate) created_at: String,
     pub(crate) stream_bases: BTreeMap<String, usize>,
+    /// Only an explicit decision settles a fork. Older v1/v2 files lack
+    /// this optional field; their parent links alone prove no decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) resolves: Option<Decision>,
     /// SHA-256 integrity anchor over the event payload (ADR-0046, v2+). A
     /// read-time fsck recomputes this and rejects a file whose payload no
     /// longer matches — catching an illegal edit that `merge=union` would mask.

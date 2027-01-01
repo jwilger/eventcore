@@ -45,7 +45,9 @@ pub enum FsEventStoreError {
     /// rebuild. Deleting `.eventcore/` gives the clone a new replica identity
     /// and discards its command-state snapshots.
     ///
-    /// `reconcile` also reports it when a branch event does not deserialize
+    /// `reconcile` rejects histories with missing parents or rejected files
+    /// before calling the resolver. Inspect `status`, restore the files and
+    /// reopen. It also reports this error when a branch event does not deserialize
     /// as the fork resolver's event type ([#84](https://github.com/jwilger/eventcore/issues/84)), and the merge
     /// methods report it for a poisoned internal lock. In those cases no file
     /// is damaged and `path` names the file being read or the store root.
@@ -56,21 +58,10 @@ pub enum FsEventStoreError {
         /// What went wrong.
         detail: String,
     },
-    /// Two transactions carry the same replica identity although neither
-    /// descends from the other, which a single writer cannot produce.
-    ///
-    /// The store takes this as proof that an identity was duplicated and
-    /// refuses to report on the history: `status`, `detect_forks` and
-    /// `reconcile` return this error from then on. Commands keep running, but
-    /// forks can no longer be detected, and no tool repairs the store.
-    ///
-    /// The causes are a directory copied together with its `.eventcore/`
-    /// directory in a way the fingerprint did not catch, two writers given the
-    /// same identity through
-    /// [`FsConfig::with_replica_id`](crate::FsConfig::with_replica_id), and two
-    /// tracked defects: `reconcile` can write resolutions that collide with
-    /// this clone's other transactions ([#102](https://github.com/jwilger/eventcore/issues/102)), and two git branches
-    /// written in one clone collide when merged ([#103](https://github.com/jwilger/eventcore/issues/103)).
+    /// Legacy error retained for source compatibility. Reopen the store and
+    /// inspect [`StoreStatus::replica_conflicts`](crate::StoreStatus::replica_conflicts)
+    /// instead. Concurrent transactions from one replica are advisory: they
+    /// can come from branches of the same working copy. No files need deletion.
     #[error(
         "replica identity conflict: transactions {first} and {second} both \
          carry replica id {replica_id} but are concurrent (not a single linear writer)"

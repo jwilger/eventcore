@@ -1,23 +1,20 @@
 //! Replica identity hardening for merge mode (ADR-0044).
 //!
 //! A working copy's `replica_id` is machine-local and gitignored, generated on
-//! first write. Two layered defenses against the "copy trap" — where a `cp -r`
-//! of a working tree duplicates a live identity and makes divergent forks
-//! invisible — are exercised here:
+//! first open. Two defenses against accidentally copying an identity are
+//! exercised here:
 //!
 //! 1. **Fingerprint binding.** The id is bound to a working-copy fingerprint
 //!    (machine id + absolute path + `.git` inode). A `cp -r` to a new path no
 //!    longer matches the recorded fingerprint, so the copy regenerates a fresh
-//!    id — a detectable fork rather than silent sharing.
-//! 2. **Reconcile-time collision check.** If two concurrent transactions carry
-//!    the same `replica_id` but cannot have come from one linear writer, the
-//!    store fails loud with `ReplicaIdentityConflict` rather than silently
-//!    merging a corrupt history.
+//!    id so the two writers stay distinguishable.
+//! 2. **Identity diagnostics.** A copy and two git branches can have identical
+//!    provenance. Report a concurrent pair without disabling reconciliation.
 
 use std::path::Path;
 use std::process::Command;
 
-use eventcore_fs::{FileEventStore, FsConfig, FsEventStoreError};
+use eventcore_fs::{FileEventStore, FsConfig, ResolutionOutcome};
 use eventcore_types::{Event, EventStore, StreamId, StreamVersion, StreamWrites};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
@@ -149,13 +146,26 @@ async fn concurrent_transactions_sharing_a_replica_id_surface_a_conflict() {
         FileEventStore::open_with_config(FsConfig::new(dir_a.path()).with_replica_id(shared))
             .expect("open merged");
 
-    let detected = store.detect_forks();
-    assert!(
-        matches!(
-            detected,
-            Err(FsEventStoreError::ReplicaIdentityConflict { .. })
-        ),
-        "two concurrent transactions sharing a replica id must surface \
-         ReplicaIdentityConflict, got {detected:?}"
-    );
+    // Then: an identity warning does not hide a real fork or block its resolution.
+    let status = store.status().expect("inspect both histories");
+    let forks = store.detect_forks().expect("detect competing writes");
+    assert_eq!(forks.len(), 1);
+    assert_eq!(status.replica_conflicts().len(), 1);
+    let conflict = &status.replica_conflicts()[0];
+    assert_eq!(conflict.replica_id(), shared);
+    assert_ne!(conflict.first(), conflict.second());
+    assert!(forks[0].transactions().contains(&conflict.first()));
+    assert!(forks[0].transactions().contains(&conflict.second()));
+    let report = store
+        .reconcile::<Note, _>(|_| ResolutionOutcome::Resolve(vec![]))
+        .await
+        .expect("resolve");
+    assert_eq!(report.resolved_count(), 1);
+    drop(store);
+    let status = FileEventStore::open(dir_a.path())
+        .expect("reopen")
+        .status()
+        .expect("status");
+    assert!(status.is_clean());
+    assert_eq!(status.replica_conflicts().len(), 1);
 }

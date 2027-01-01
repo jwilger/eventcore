@@ -347,7 +347,7 @@ async fn merged_files_are_seen_only_after_reopening() -> Result<(), Box<dyn Erro
 }
 
 #[tokio::test]
-async fn a_command_run_before_reconciling_hides_the_fork() -> Result<(), Box<dyn Error>> {
+async fn a_command_run_before_reconciling_preserves_the_fork() -> Result<(), Box<dyn Error>> {
     let main_desk = tempfile::tempdir()?;
     let bookmobile = tempfile::tempdir()?;
     {
@@ -372,14 +372,14 @@ async fn a_command_run_before_reconciling_hides_the_fork() -> Result<(), Box<dyn
     // When: an unrelated command runs before `reconcile`
     join(&store, "45", "Edsger").await?;
 
-    // Then: the fork is no longer reported, although nobody resolved it
-    assert!(store.status()?.is_clean());
+    // Then: the join is visible, but nobody resolved the fork
+    assert_eq!(store.status()?.forks().len(), 1);
     assert_eq!(store.topology_generation()?, 1);
     Ok(())
 }
 
 #[tokio::test]
-async fn a_stream_that_two_clones_only_read_forks_too() -> Result<(), Box<dyn Error>> {
+async fn a_stream_that_two_clones_only_read_does_not_fork() -> Result<(), Box<dyn Error>> {
     let main_desk = tempfile::tempdir()?;
     let bookmobile = tempfile::tempdir()?;
     {
@@ -406,27 +406,10 @@ async fn a_stream_that_two_clones_only_read_forks_too() -> Result<(), Box<dyn Er
     merge_events(bookmobile.path(), main_desk.path())?;
     let store = FileEventStore::open(main_desk.path())?;
 
-    // Then: the copy's stream is reported as forked, with no events in
-    // either branch
-    let forks = store.detect_forks()?;
-    assert_eq!(forks.len(), 1);
-    assert_eq!(forks[0].stream_id(), &copy_stream("7"));
-
-    // And: a resolver that finds nothing to settle closes it with no events
-    let report = store
-        .reconcile::<LibraryEvent, _>(|fork| {
-            let nothing_written = fork
-                .branches()
-                .iter()
-                .all(|branch| branch.events().is_empty());
-            if nothing_written {
-                ResolutionOutcome::Resolve(Vec::new())
-            } else {
-                ResolutionOutcome::Unresolvable("a librarian must look".to_string())
-            }
-        })
-        .await?;
-    assert_eq!(report.resolved_count(), 1);
+    // Then: only the two distinct member streams were extended
+    assert!(store.detect_forks()?.is_empty());
+    let report = store.reconcile::<LibraryEvent, _>(dispute).await?;
+    assert_eq!(report.resolved_count(), 0);
     assert!(store.status()?.is_clean());
     Ok(())
 }
@@ -490,15 +473,9 @@ async fn two_clones_with_two_copies(
     Ok(())
 }
 
-fn is_replica_identity_conflict<T>(result: &Result<T, FsEventStoreError>) -> bool {
-    matches!(
-        result,
-        Err(FsEventStoreError::ReplicaIdentityConflict { .. })
-    )
-}
-
 #[tokio::test]
-async fn reconciling_after_a_later_local_write_breaks_merge_mode() -> Result<(), Box<dyn Error>> {
+async fn reconciling_after_a_later_local_write_keeps_the_local_chain() -> Result<(), Box<dyn Error>>
+{
     let main_desk = tempfile::tempdir()?;
     let bookmobile = tempfile::tempdir()?;
     two_clones_with_two_copies(main_desk.path(), bookmobile.path()).await?;
@@ -522,25 +499,24 @@ async fn reconciling_after_a_later_local_write_breaks_merge_mode() -> Result<(),
     let report = store.reconcile::<LibraryEvent, _>(dispute).await?;
     assert_eq!(report.resolved_count(), 1);
 
-    // Then: the resolution is a transaction of this replica that does not
-    // descend from the later write, which the store reads as a duplicated
-    // replica identity from now on
-    assert!(is_replica_identity_conflict(&store.status()));
-    assert!(is_replica_identity_conflict(&store.detect_forks()));
-    assert!(is_replica_identity_conflict(
-        &store.reconcile::<LibraryEvent, _>(dispute).await
-    ));
-
-    // And: commands still run, and neither they nor a reopen repair it
+    // Then: later writes and reopens retain the decision
+    assert!(store.status()?.is_clean());
     acquire(&store, "9", "Ulysses").await?;
     drop(store);
     let reopened = FileEventStore::open(main_desk.path())?;
-    assert!(is_replica_identity_conflict(&reopened.status()));
+    assert!(reopened.status()?.is_clean());
+    assert_eq!(
+        reopened
+            .reconcile::<LibraryEvent, _>(dispute)
+            .await?
+            .resolved_count(),
+        0
+    );
     Ok(())
 }
 
 #[tokio::test]
-async fn reconciling_two_forks_breaks_merge_mode() -> Result<(), Box<dyn Error>> {
+async fn reconciling_two_forks_in_one_call_keeps_the_local_chain() -> Result<(), Box<dyn Error>> {
     let main_desk = tempfile::tempdir()?;
     let bookmobile = tempfile::tempdir()?;
     two_clones_with_two_copies(main_desk.path(), bookmobile.path()).await?;
@@ -567,8 +543,10 @@ async fn reconciling_two_forks_breaks_merge_mode() -> Result<(), Box<dyn Error>>
         .await?;
     assert_eq!(report.resolved_count(), 2);
 
-    // Then: the two resolutions are concurrent transactions of one replica
-    assert!(is_replica_identity_conflict(&store.status()));
+    // Then: both decisions persist, including the one with no events
+    assert!(store.status()?.is_clean());
+    drop(store);
+    assert!(FileEventStore::open(main_desk.path())?.status()?.is_clean());
     Ok(())
 }
 
@@ -584,8 +562,8 @@ fn remove_events_except(root: &Path, keep: &[std::ffi::OsString]) -> std::io::Re
 }
 
 #[tokio::test]
-async fn writing_on_two_git_branches_in_one_clone_breaks_merge_mode() -> Result<(), Box<dyn Error>>
-{
+async fn writing_on_two_git_branches_in_one_clone_does_not_block_merge_mode()
+-> Result<(), Box<dyn Error>> {
     let clone = tempfile::tempdir()?;
     let feature_branch = tempfile::tempdir()?;
     {
@@ -615,13 +593,18 @@ async fn writing_on_two_git_branches_in_one_clone_breaks_merge_mode() -> Result<
     merge_events(feature_branch.path(), clone.path())?;
     let store = FileEventStore::open(clone.path())?;
 
-    // Then: the two commands are concurrent transactions of one replica,
-    // although nobody copied a directory
-    assert!(is_replica_identity_conflict(&store.status()));
-
-    // And: a later command does not repair it
+    // Then: there are no competing writes and both changes are usable
+    assert!(store.status()?.is_clean());
+    assert!(store.detect_forks()?.is_empty());
+    assert_eq!(
+        store
+            .reconcile::<LibraryEvent, _>(dispute)
+            .await?
+            .resolved_count(),
+        0
+    );
     lend(&store, "8", "45").await?;
-    assert!(is_replica_identity_conflict(&store.status()));
+    assert!(store.status()?.is_clean());
     Ok(())
 }
 
@@ -631,8 +614,7 @@ async fn forks_can_be_settled_with_ordinary_commands() -> Result<(), Box<dyn Err
     let bookmobile = tempfile::tempdir()?;
     two_clones_with_two_copies(main_desk.path(), bookmobile.path()).await?;
 
-    // Given: two double loans, and a main desk that kept working afterwards,
-    // which is more than `reconcile` can handle
+    // Given: two double loans, and a main desk that kept working afterwards
     {
         let store = FileEventStore::open(main_desk.path())?;
         lend(&store, "7", "12").await?;
@@ -672,9 +654,15 @@ async fn forks_can_be_settled_with_ordinary_commands() -> Result<(), Box<dyn Err
             Err(error) => return Err(error.into()),
         }
     }
+    // The commands recorded our decisions. Acknowledge each reviewed fork
+    // without emitting the compensation events twice.
+    let report = store
+        .reconcile::<LibraryEvent, _>(|_| ResolutionOutcome::Resolve(Vec::new()))
+        .await?;
     // ANCHOR_END: settle_with_commands
 
-    // Then: the first command joined every branch, so no fork is reported
+    // Then: each fork has an explicit decision
+    assert_eq!(report.resolved_count(), 3);
     assert!(store.status()?.is_clean());
     assert_eq!(store.topology_generation()?, 1);
 

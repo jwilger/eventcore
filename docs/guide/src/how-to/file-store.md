@@ -2,22 +2,26 @@
 
 The file store keeps an application's events as files in a directory that you
 commit to git, and it can bring together the histories of two clones that
-both recorded events while apart. This guide covers both, and the defects in
-3.1.0 that decide how you may merge. You need commands that already run on
-another store and a working knowledge of `git merge`. The parts on merging
+both recorded events while apart. This guide covers the development version
+**after 3.1.0**. If you already merge stores, read
+[Upgrading an existing store](#upgrading-an-existing-store) before running
+an automatic resolver. You need commands that already run on another store
+and a working knowledge of `git merge`. The parts on merging
 assume [Streams and consistency boundaries](../concepts/streams.md) and
 [Concurrency and retries](../concepts/concurrency.md), because merging is
 what happens when the version check those chapters describe could not run.
 
 In this guide a *clone* is one git clone of the directory. Within one clone
-the store is an ordinary single-writer event store; merging starts when two
-clones have both been written to.
+the store has one writer at a time. Histories can diverge on two clones or
+on two git branches in the same clone.
 
 ## Add the crate
 
 `eventcore` does not re-export the file store. Depend on it directly, and on
 `eventcore-types` if you run projections, for the traits you implement on a
-[wrapper](#run-a-projection).
+[wrapper](#run-a-projection). The version requirements below also admit
+3.1.0. Check the version Cargo selected: 3.1.0 lacks the decision marker
+and `StoreStatus::replica_conflicts()`.
 
 ```toml
 [dependencies]
@@ -69,7 +73,7 @@ A root in full use, with projections running, looks like this.
 library/
 ├── .gitattributes        written once if absent
 ├── .gitignore            written once if absent
-├── events/               one file per committed command: commit this
+├── events/               one file per transaction: commit this
 │   ├── 0197…a1.jsonl
 │   └── 0197…b7.jsonl
 ├── .eventcore/           replica identity and command-state snapshots
@@ -82,19 +86,20 @@ library/
 
 Each append that carries events produces exactly one file in `events/`,
 named after a fresh UUIDv7, however many streams it writes to, and the file
-appears by a rename, so a multi-stream write is whole or absent. An append
+appears by a rename, so a multi-stream write is whole or absent. A command
 [without events](../concepts/command-execution.md#commands-that-emit-nothing)
 checks every expected version against this clone's history but creates no
-transaction file.
+transaction file. A fork resolution always creates one, even when the
+resolver returns no events: the decision itself must reach other clones.
 
-The file is JSON Lines. Its first line is a header that names the clone that
-wrote it by its replica identity, the transactions that were the newest
-that clone knew at the time (its *parents*), and the version at which the
-command expected each stream in its consistency boundary. Each following
-line is one event. The store computes every stream's order and versions from
-the graph of parents when it opens.
+The file is JSON Lines. Its header identifies the writing replica and lists
+all known tips of the transaction graph as parents. `stream_bases` records the
+version of each stream the transaction **writes**, just before the write.
+A resolution header also names the fork it settles in `resolves`. Each
+following line is one event. The store computes stream order and versions
+from the graph of parents when it opens.
 
-A transaction file is never modified after the rename. The header carries a
+A transaction file is never modified after the rename. New headers carry a
 SHA-256 hash of the event lines, and a file whose events no longer match it
 is left out and listed by `integrity_failures()`. The hash does not cover the
 header, and a file that does not parse makes `open` fail with
@@ -115,8 +120,8 @@ a transaction file.
 > hands the same identity to every clone, and the store can then no longer
 > tell two writers apart.
 
-Each command is a new file and no file ever changes, so git merges two
-branches that both added events without conflict.
+Each transaction is a new file, so git can keep both branches' additions
+without a text conflict. That does not mean their decisions agree.
 
 ## Merge two clones
 
@@ -127,46 +132,31 @@ On every other backend the version check keeps two `LendCopy` commands for
 against each other. Suppose the main desk and the bookmobile each have a
 clone, and both read `copy-7` at version 1, on the shelf. The main desk lends
 it to Ada and the bookmobile lends it to Grace. After `git merge`, `events/`
-contains both transactions, and each records that it expected `copy-7` at
-version 1. The store calls this a *fork*: two or more transactions that
-expected the same stream at the same version and that no later transaction
-descends from together.
+contains both transactions. The store calls this a *fork*: two or more
+transactions wrote to the same stream from the same base version, here
+`copy-7` at version 1.
 
 The store does not treat a fork as an error. Both transactions stay in the
 stream, and reading `copy-7` after the merge returns both `CopyLent` events,
 in an order every clone computes identically. What the store cannot know is
 what your domain wants to happen when a copy has been lent twice.
 
-A fork is recorded for every stream in a command's consistency boundary,
-including streams it only read, so a stream can be reported as forked
-although neither side added an event to it. This over-reporting is a known
-defect, and it can appear inside a single clone
-([#81](https://github.com/jwilger/eventcore/issues/81)). Whatever settles
-your forks has to expect forks that need nothing.
+A read-only stream still participates in the local version check. It does
+not count as a write when histories meet. If both desks read `copy-7` but
+write only to different member streams, there is no fork. A clean merge
+therefore does not prove that each desk's decisions would still have been
+valid if it had seen the other desk's changes.
 
-### Three rules before you merge
-
-Each of these guards against a defect in 3.1.0.
-
-**Record events on one git branch per clone.** The replica identity belongs
-to the directory and does not change with the branch. If one clone records a
-command on a feature branch, switches to `main`, records another there and
-merges the branches, the store finds two unordered transactions with one
-replica identity and takes them for a
-[duplicated identity](#replica-identity-and-copied-directories), a known
-defect ([#103](https://github.com/jwilger/eventcore/issues/103)). From then
-on `status`, `detect_forks` and `reconcile` fail, and nothing repairs the
-store. Commands keep running, but divergence can no longer be detected. Use
-a separate clone, or a `git worktree`, for each branch that records events.
+### Prepare the directory
 
 **Merge while no store is open on the directory.** The store reads `events/`
 once, when it opens. Files that a `git pull` or `git merge` adds afterwards
-are invisible to it: it reports no forks and goes on accepting commands
+are invisible to it: it misses new forks and goes on accepting commands
 against the history it loaded
 ([#80](https://github.com/jwilger/eventcore/issues/80)). In a long-running
 process, drop the store and open it again when the working tree changes.
 
-**Delete `.eventcore/snapshots/` after every merge.** A
+**Delete `.eventcore/snapshots/` after every merge or branch switch.** A
 [command-state snapshot](../concepts/snapshots.md) taken before a merge
 stays in use after it, even when the merge put other events earlier in the
 stream, so a command that uses snapshots can decide on state that matches no
@@ -182,26 +172,71 @@ Open the store after the merge and ask for its status.
 {{#include ../../../../eventcore-examples/tests/guide_backends/file_store.rs:detect}}
 ```
 
-On the value [`status`][status] returns, `forks()` lists the forked streams,
-each with the version both sides started from and the competing
-transactions. `dangling()` lists transactions whose parents are missing from
-`events/`, which happens when a merge brought in only part of the other
-side's files. `integrity_failures()` lists files whose events no longer match
-their hash. `is_clean()` is true when all three are empty.
+[`status`][status] returns a snapshot of the loaded history. Inspect
+`dangling()` for missing parents and `integrity_failures()` for files whose
+events no longer match their hash. If either list is nonempty, restore the
+missing or damaged files and reopen before making decisions. The surviving
+events are readable for diagnosis, but `append_events` returns `StoreFailure`
+and `reconcile` returns `Corrupted` before calling the resolver until the
+history is complete.
 
-> **Warning:** Record the forked streams before you run any command. An
-> ordinary append names every current tip of the graph as its parents, so
-> the first command after a merge joins all the competing transactions, and
-> `status()` reports the store as clean from then on although nothing was
-> settled, a known defect
-> ([#45](https://github.com/jwilger/eventcore/issues/45)). The contradictory
-> events are still in their streams.
+`forks()` lists unsettled forks in stream and base-version order, with the
+competing transaction IDs for each. `detect_forks()` returns just that list.
+`is_clean()` is true when all three lists are empty. Check
+[`replica_conflicts()`](#replica-identity-and-copied-directories) separately:
+it warns of possible identity sharing even on a clean store.
+
+**Joining histories is not settling a fork.** If the desk registers a new
+member after merging, that transaction descends from both loans. The fork
+remains visible, even after reopening. Commands can still run, so decide
+which operations to suspend until the double loan is settled.
+
+### Settle forks with a resolver
+
+[`reconcile`][reconcile] calls your *fork resolver* once per unsettled fork.
+The `ForkContext` gives you the stream, its base version and one `BranchView`
+per competing transaction, sorted by transaction ID. `transaction_id()`
+identifies the write that started the branch. `events()` includes that
+write and later events on **this stream alone** on that side, in canonical
+order. If the bookmobile lent the copy and then recorded its return before
+merging, you see both. Events written after the sides joined belong to
+neither branch. Read the merged stream if you need those or the common past.
+
+Here the library records a dispute rather than deciding who has the book.
+This resolver assumes the only relevant changes are the two loans.
+
+```rust,ignore
+{{#include ../../../../eventcore-examples/tests/guide_backends/file_store.rs:reconcile}}
+```
+
+- `ResolutionOutcome::Resolve(events)` writes one transaction containing the
+  decision and the events, without running a command. No `handle` checks
+  your rules. `Resolve(Vec::new())` records the decision alone and counts
+  toward `resolved_count()` without advancing any stream.
+- `Unresolvable(reason)` leaves the fork open and adds its stream to the
+  report's `unresolved_streams()`. Log the reason yourself: the store
+  discards it ([#83](https://github.com/jwilger/eventcore/issues/83)).
+
+Each decision extends **all current tips**, including later local work and
+any preceding resolution. You can settle several forks in one call or over
+several calls. The `resolves` marker covers one stream, one base version,
+the competing transaction IDs and the writes reviewed on each branch. If
+both desks lent the same copy to the same member, the same two transactions
+forked both streams. Settling the copy does not settle the member. A third
+writer at the same base or a previously unseen continuation of either branch
+requires a fresh decision. Later writes shared by both sides do not.
+
+> **Warning:** A call is not one transaction. A branch event that cannot be
+> decoded as `E` stops `reconcile::<E, _>` with `FsEventStoreError::Corrupted`,
+> even if you intended to return an empty decision. Earlier decisions stand
+> ([#84](https://github.com/jwilger/eventcore/issues/84)). Use an event type
+> that covers all the branches and check `status()` again after a failure.
 
 ### Settle forks with commands
 
-The way to settle forks that works in 3.1.0 is to list the forked streams
-and then run ordinary commands that record your policy. A merged stream
-already contains both sides' events, so a command reads everything it needs.
+If the decision needs business-rule checks or the whole merged stream, run
+ordinary commands first. Then use the resolver to acknowledge the forks
+whose outcomes you have reviewed.
 
 The example's policy for a double loan is to record a `LoanDisputed` event
 naming every member the copy went out to. `LoanDisputed`, the `DisputeLoan`
@@ -217,75 +252,31 @@ borrows it until a librarian sorts out who has it.
 {{#include ../../../../eventcore-examples/tests/guide_backends/file_store.rs:settle_with_commands}}
 ```
 
-A real application needs such a policy for every kind of stream that can
-fork. Because these are ordinary commands, your business rules apply to
-them, and the files they write are committed and pushed like any others.
+Here the desks double-lent two copies and also forked a member stream. The
+example treats `NoDoubleLoan` on that stream as needing no further event.
+Its final resolver can acknowledge every fork only because the example has
+accounted for all three. In an application, return `Unresolvable` for any
+fork you have not reviewed. If interrupted between the command and the
+acknowledgement, check the stream before repeating the command.
 
-### The fork resolver, and when it is safe
-
-[`reconcile`][reconcile] is the API the store provides for settling forks.
-It calls a function of yours, the *fork resolver* (no relation to
-`StreamResolver`), once for each fork, with the stream, the version the two
-sides started from, and the events each competing transaction wrote to that
-stream. The fork resolver returns the events that settle the fork or a
-statement that it cannot. For every fork it resolves, the store writes one
-more transaction file whose parents are the competing transactions and whose
-content is the resolution events.
-
-```rust,ignore
-{{#include ../../../../eventcore-examples/tests/guide_backends/file_store.rs:reconcile}}
-```
-
-> **Warning:** In 3.1.0 `reconcile` can leave the store permanently unable
-> to report forks, a known defect
-> ([#102](https://github.com/jwilger/eventcore/issues/102)). A resolution is
-> stamped with this clone's replica identity and descends only from the
-> fork's own transactions. Anything else this clone has written that those
-> transactions do not descend from is then an unordered transaction with the
-> same identifier, and the store reports `ReplicaIdentityConflict` from then
-> on, as in the two-branch case above, although `reconcile` returned `Ok`.
-> This happens when `reconcile` resolves more than one fork, in one call or
-> in several, and when this clone recorded any command after its side of the
-> fork. Call `reconcile` only when the store reports exactly one fork and
-> this clone's most recent command is one of that fork's transactions.
-> Otherwise settle with commands.
-
-The example above meets that condition. If you do use a fork resolver, these
-also apply:
-
-- The fork resolver is given, for each side, only the events of the one
-  competing transaction, not those the same clone appended to the stream
-  afterwards
-  ([#45](https://github.com/jwilger/eventcore/issues/45)).
-- An event that does not deserialize into the type parameter stops
-  `reconcile` with `FsEventStoreError::Corrupted`, with earlier forks of the
-  same call already resolved
-  ([#84](https://github.com/jwilger/eventcore/issues/84)).
-- Resolution events are written without running a command, so no `handle`
-  checks them against your business rules.
-- `ResolutionOutcome::Resolve` with an empty list marks a fork as settled
-  with nothing to add.
-- `Unresolvable` leaves the fork in place and lists the stream in the
-  report's `unresolved_streams()`. The reason you pass is discarded, so log
-  it yourself ([#83](https://github.com/jwilger/eventcore/issues/83)).
-
-Whichever way you settle, have one clone do it. If two clones each settle
-the same fork before they synchronize, their resolutions are concurrent and
-form a fork of their own on the next merge
-([#82](https://github.com/jwilger/eventcore/issues/82)).
+Whichever approach you choose, have **one clone** settle the forks and
+share the new files. If two clones independently write resolution events to
+the same stream from the same base, the resolutions themselves fork on the
+next merge ([#82](https://github.com/jwilger/eventcore/issues/82)). Two
+empty acknowledgements do not write a stream.
 
 ### A startup sequence that works
 
 1. Close every store on the directory, then merge.
 2. Delete `.eventcore/snapshots/`.
-3. Open the store and call `status()`. Stop if it returns an error, or if
-   `dangling()` or `integrity_failures()` is not empty: replica identities
-   collided, the merge is incomplete, or a file was edited.
-4. Collect the forked streams from `forks()`.
-5. Settle them with commands.
+3. Open the store and call `status()`. Stop on an error, missing parents or
+   integrity failures. Investigate unexpected `replica_conflicts()`.
+4. Review `forks()` and settle them on one clone. Check `unresolved_streams()`
+   and take a fresh status before resuming work that depends on those streams.
+5. Commit and push the new files in `events/`, including any decisions
+   without events, so other clones see the decisions instead of repeating them.
 6. Rebuild any read model that cannot take late arrivals, as described under
    [Projections after a merge](#projections-after-a-merge).
-7. Accept commands, then commit the new files in `events/` and push.
 
 ### Ordering after a merge
 
@@ -295,11 +286,9 @@ stream version outside the store and expect it to identify the same event
 later.
 
 A projection receives events in the order in which this clone first saw
-them. Events that arrive through a merge are delivered after everything the
-clone already had, even if they sort earlier in their stream. A projector
-therefore never misses a merged event, but once a merge has happened
-delivery order is no longer stream order, and two clones deliver the same
-events in different orders.
+them. Previously unseen events imported by a merge are delivered after
+everything already ingested, even if they sort earlier in their stream. Delivery order
+can therefore differ from stream order and from one clone to another.
 
 > **Warning:** A `StreamPosition` from the file store means something only
 > in the clone that produced it, which is why `checkpoints/` is not
@@ -308,27 +297,39 @@ events in different orders.
 
 ### Projections after a merge
 
-A projector that resumes after a merge receives the other side's events and
-your settling events, each once, after everything it had already applied.
+After an additive merge a projector resuming from its checkpoint sees events
+new to this working copy, including new resolution events. An empty decision
+gives it no event.
 That is enough for a projector whose result does not depend on the order in
 which concurrent events reach it, as the catalog's does not: `LoanDisputed`
 overrides whatever the two loans left behind. Any other read model has to be
 rebuilt after a merge, and [`topology_generation`][generation] helps you
 notice one.
 
+> **Switching branches is different.** A checkout can remove events without
+> removing them from your read model. If a merge later restores them, they
+> keep their original positions. A projector that advanced on the other
+> branch can skip them entirely ([#193](https://github.com/jwilger/eventcore/issues/193)).
+> Use separate working directories and read models, or rebuild affected
+> models from scratch with fresh checkpoints when switching histories.
+> This applies even to projections that tolerate out-of-order delivery.
+
 ```rust,ignore
 {{#include ../../../../eventcore-examples/tests/guide_backends/file_store.rs:generation}}
 ```
 
-The topology generation is the number of transactions that have more than
-one parent. It rises when `reconcile` resolves a fork and when the first
-ordinary append after a `git merge` joins the two sides. It does not rise at
-the merge itself, although the merge has already reordered streams. So
-rebuild such a read model as part of every merge, and use the generation to
-catch a merge that went unnoticed: store the value next to the read model,
-and rebuild when the value you find at startup differs. To rebuild, project under a new projector name, so that the
-projection starts without a checkpoint; `run_projection` has no supported
-way to reset one ([#74](https://github.com/jwilger/eventcore/issues/74);
+The topology generation counts transactions with more than one parent,
+not forks or decisions. Here the resolution joins two tips, so it adds one.
+If an ordinary append had joined them first, it would have added one and
+the resolution would have added nothing. Importing files can reorder streams
+without adding any multi-parent transaction. Store the generation next to
+the read model to help catch unnoticed changes, but do not wait for it to
+rise before handling a merge.
+
+A replay under a new projector name starts without a checkpoint, but still
+follows this clone's ingestion order. If the model requires canonical stream
+order, rebuild it from stream reads instead. `run_projection` has no supported
+way to reset a checkpoint ([#74](https://github.com/jwilger/eventcore/issues/74);
 [Rebuild a read model](projections-in-production.md#rebuild-a-read-model)
 has the procedure).
 
@@ -366,16 +367,26 @@ stores its transaction file and then cannot write that order, it returns
 
 ## Replica identity and copied directories
 
-Every clone that writes has a replica identity, a UUID kept in
-`.eventcore/` and stamped into the header of each transaction it writes. The
-store expects all transactions with one identifier to form a single chain.
-Two that are unordered are taken as proof that an identity was duplicated,
-and `detect_forks`, `status` and `reconcile` then fail with
-`FsEventStoreError::ReplicaIdentityConflict`, naming the two transactions.
-No tool repairs a store in that state.
+Every transaction carries the writing clone's replica identity, a UUID.
+`StoreStatus::replica_conflicts()` reports adjacent transactions in that
+replica's canonical history where the second does not descend from the
+first. Each `ReplicaConflict` gives you `replica_id()` and the transaction
+IDs `first()` and `second()` to look up in git.
 
-A `git clone` does not copy `.eventcore/`, so every clone gets an identity
-of its own on first open. Copying a directory with `cp -r` does copy it. To
+This is a warning, not proof of a copied identity. One clone can write on
+`main` and a feature branch under the same ID. Merging those branches can
+produce a warning even for writes to unrelated streams. It does not block
+`status`, `detect_forks` or `reconcile`, or count against `is_clean()`.
+A real stream fork is still reported. Settling it does not erase the
+historical warning.
+
+If the branches do not explain the pair, check whether someone copied
+`.eventcore/` or configured the same `with_replica_id` on two writers.
+Give independent writers distinct identities for future writes. Do not
+edit or delete transaction files to remove a warning.
+
+With `.eventcore/` ignored and untracked, a `git clone` gets its own
+identity on first open by default. Copying a directory with `cp -r` does copy it. To
 catch that, the store binds the identifier to a fingerprint and generates a
 new identifier when the fingerprint no longer matches. The fingerprint is
 made of the machine's ID (`/etc/machine-id` or `/var/lib/dbus/machine-id`,
@@ -388,28 +399,49 @@ restored disk image or a volume mounted at the same path keeps the identity.
 In such environments set the identifier yourself with
 `FsConfig::with_replica_id`, and give each writer a different one.
 
+## Upgrading an existing store
+
+Files written before the `resolves` marker, including those from 3.1.0,
+remain readable. On open, the store ignores old `stream_bases` entries for
+streams the transaction only read. It does not rewrite files or infer a
+settlement from parent links: an ordinary command could have joined those
+same histories. A fork that used to look settled may therefore reappear.
+
+1. Before running any automatic resolver, open the complete history and
+   inspect `status()`. Fix missing or damaged files first. If you used to
+   catch `ReplicaIdentityConflict`, check `replica_conflicts()` instead,
+   even when `is_clean()` is true.
+2. For each fork, compare the stream, base and competing transaction IDs
+   with the earlier decision. Read the full merged stream: a compensating
+   event such as `LoanDisputed` may be in the shared history and absent
+   from both branch views.
+3. If the earlier settlement covers this exact fork, return
+   `ResolutionOutcome::Resolve(Vec::new())` from `reconcile` to confirm it
+   without emitting the compensation again. Resolve genuinely new disputes
+   normally and leave uncertain cases `Unresolvable`. Never delete events
+   or edit old headers to mark a decision.
+4. Recheck `status()` and share the new transaction files with the other
+   clones. Once they reopen with the marker, they see the same decision.
+
 ## Limits
 
 The index is built by reading every file in `events/` at open and lives in
 memory, so startup time and memory grow with the total number of events, and
-the repository grows by a file per command. `read_stream` also decodes a
+the repository grows by a file per transaction. `read_stream` also decodes a
 whole stream before it returns the first event, a known defect
 ([#107](https://github.com/jwilger/eventcore/issues/107)). For reads and
 appends the store suits histories in the thousands or tens of thousands of
 commands.
 
-The merge methods have a much lower ceiling in 3.1.0. `status`,
-`detect_forks` and `reconcile` compare every pair of transactions that carry
-one replica identity, and the time that takes grows far faster than the
-history. In one measurement a clone that had written 500 transactions waited
-1.5 seconds for `status()`, 15 seconds at 1,000 and 81 seconds at 2,000, a
-known defect ([#140](https://github.com/jwilger/eventcore/issues/140)). Until it is fixed, plan for no
-more than a few thousand commands from each clone in a store you merge.
+The store indexes forks, missing parents and replica warnings at open and
+updates the index on local writes. Repeated `status()` and `detect_forks()`
+calls and a `reconcile` with no forks no longer compare every pair of a
+replica's transactions. For each actual fork, `reconcile` still walks the
+history and reads the branch files to build the resolver's input.
 
 `open` processes the transaction history one depth at a time. A long chain
-no longer requires a larger thread stack. When `status` succeeds,
-`store.status()?.dangling()` lists missing parents. A replica identity conflict
-can prevent that check. A cycle has no valid order, so `open` returns
+no longer requires a larger thread stack. `store.status()?.dangling()`
+lists missing parents. A cycle has no valid order, so `open` returns
 `FsEventStoreError::Corrupted` instead of serving a partial history.
 Restore the affected transaction files from a known-good copy.
 

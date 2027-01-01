@@ -63,8 +63,10 @@ A stream version is an event's place within its own stream. The first event
 in a stream has version 1, the next has version 2, and the version of the
 stream as a whole is the number of events in it, with 0 for a stream that does
 not exist yet. The store assigns versions at append time with no gaps, and
-they are what optimistic concurrency compares. Application code rarely handles
-one: the type,
+they are what optimistic concurrency compares. A file store recomputes
+versions from the transaction history on open. A git merge can insert an
+event earlier in the stream, changing the versions of later events.
+Application code rarely handles a version directly: the type,
 [`StreamVersion`](https://docs.rs/eventcore-types/latest/eventcore_types/struct.StreamVersion.html),
 lives in `eventcore-types` and is not re-exported by `eventcore`.
 
@@ -193,6 +195,14 @@ The boundary belongs to one command: two commands executed one after the other
 are two separate atomic units, and nothing ties them together. It also belongs
 to one store: a command cannot span two event stores, or an event store and
 another database.
+
+For the file store that means **one clone**. If two offline desks each
+place a hold for the same member on different copies, both check the member
+stream locally. Neither writes to it, so merging the files does not report
+a fork on that stream. If instead they both write to the same copy from
+the same version, both writes survive and the store reports a
+[fork](../how-to/file-store.md#what-a-fork-is) until explicitly settled.
+Merging cannot run the original version checks across clones.
 
 ## Discovering streams at run time
 

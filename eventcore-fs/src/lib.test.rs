@@ -95,6 +95,75 @@ async fn transaction_file_records_reserved_header_fields() {
 }
 
 #[tokio::test]
+async fn legacy_read_registrations_are_ignored_without_rewriting_history() {
+    // Given: two old transaction files whose headers also recorded a read.
+    let dir = TempDir::new().expect("temp dir");
+    let store = FileEventStore::open(dir.path()).expect("open");
+    for name in ["first", "second"] {
+        append_one(&store, &stream(name), 0, name).await;
+    }
+    drop(store);
+    let mut originals = Vec::new();
+    for file in transaction_files(&dir.path().join("events")) {
+        let (mut header, events) = parse_transaction(&file).expect("read");
+        let _ = header.stream_bases.insert("shared".to_string(), 0);
+        let body = serialize_transaction(&header, &events).expect("legacy file");
+        fs::write(&file, &body).expect("fixture");
+        originals.push((file, body));
+    }
+    // When the legacy store is opened, the two read-only registrations
+    // are not competing writes, and the files stay byte-for-byte intact.
+    let store = FileEventStore::open(dir.path()).expect("upgrade");
+    assert!(store.status().expect("status").is_clean());
+    for (file, body) in originals {
+        assert_eq!(fs::read_to_string(file).expect("unchanged"), body);
+    }
+}
+
+#[tokio::test]
+async fn legacy_compensation_can_be_confirmed_without_repeating_it() {
+    // Given a legacy compensation joining both writers without a decision marker.
+    let local = TempDir::new().expect("local");
+    let remote = TempDir::new().expect("remote");
+    let account = stream("account");
+    for dir in [&local, &remote] {
+        let store = FileEventStore::open(dir.path()).expect("open");
+        append_one(&store, &account, 0, "withdrawn").await;
+    }
+    let other = transaction_files(&remote.path().join("events")).remove(0);
+    let events = local.path().join("events");
+    let _ = fs::copy(&other, events.join(other.file_name().expect("name"))).expect("merge");
+    let store = FileEventStore::open(local.path()).expect("merged");
+    // This has the same header, parents and payload as an old two-head resolution.
+    append_one(&store, &account, 2, "refunded").await;
+    drop(store);
+
+    // When upgrading, the compensation is not itself proof of a decision.
+    let store = FileEventStore::open(local.path()).expect("upgrade");
+    assert_eq!(store.detect_forks().expect("forks").len(), 1);
+    let report = store
+        .reconcile::<TestEvent, _>(|_| ResolutionOutcome::Resolve(vec![]))
+        .await
+        .expect("acknowledge");
+    assert_eq!(report.resolved_count(), 1);
+    drop(store);
+
+    // Then the marker survives reopen and no second refund was emitted.
+    let store = FileEventStore::open(local.path()).expect("reopen");
+    assert!(store.status().expect("status").is_clean());
+    let history = collect_events(store.read_stream::<TestEvent>(account).await.expect("read"))
+        .await
+        .expect("collect");
+    assert_eq!(
+        history
+            .iter()
+            .map(|event| event.data.as_str())
+            .collect::<Vec<_>>(),
+        ["withdrawn", "withdrawn", "refunded"]
+    );
+}
+
+#[tokio::test]
 async fn second_transaction_links_to_first_and_advances_base() {
     let dir = TempDir::new().expect("temp dir");
     let store = FileEventStore::open(dir.path()).expect("open");

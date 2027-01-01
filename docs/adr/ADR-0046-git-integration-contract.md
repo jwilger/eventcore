@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted. [ADR-0053](ADR-0053-explicit-file-store-decisions.md) clarifies partial merges: open and diagnostic reads remain available, but restore missing or rejected files and reopen before appending or reconciling.
 
 ## Date
 

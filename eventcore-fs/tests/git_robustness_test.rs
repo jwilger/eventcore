@@ -13,7 +13,10 @@
 use std::path::{Path, PathBuf};
 
 use eventcore_fs::{FileEventStore, FsConfig, FsEventStoreError, FsyncPolicy, TransactionId};
-use eventcore_types::{Event, EventStore, StreamId, StreamVersion, StreamWrites, collect_events};
+use eventcore_types::{
+    Event, EventStore, EventStoreError, Operation, StreamId, StreamVersion, StreamWrites,
+    collect_events,
+};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -89,6 +92,58 @@ async fn open_reports_a_parent_cycle_instead_of_returning_partial_history() {
     );
 }
 
+async fn assert_incomplete_history_is_read_only(
+    store: &FileEventStore,
+    account: &StreamId,
+    version: usize,
+) {
+    let writes = StreamWrites::new()
+        .register_stream(account.clone(), StreamVersion::new(version))
+        .and_then(|writes| {
+            writes.append(Note {
+                stream_id: account.clone(),
+                text: "unsafe".into(),
+            })
+        })
+        .expect("build writes");
+    assert!(matches!(
+        store.append_events(writes).await,
+        Err(EventStoreError::StoreFailure {
+            operation: Operation::AppendEvents
+        })
+    ));
+    assert!(
+        matches!(store.reconcile::<Note, _>(|_| panic!("resolver ran on incomplete history")).await,
+        Err(FsEventStoreError::Corrupted { detail, .. }) if detail.contains("incomplete"))
+    );
+}
+
+#[tokio::test]
+async fn an_incomplete_merge_does_not_call_the_resolver_even_for_a_visible_fork() {
+    // Given two competing writes and an unrelated missing ancestor on one branch
+    let local = TempDir::new().expect("local");
+    let other = TempDir::new().expect("other");
+    let account = StreamId::try_new("account").expect("stream id");
+    let unrelated = StreamId::try_new("unrelated").expect("stream id");
+    {
+        let left = FileEventStore::open(local.path()).expect("left");
+        let right = FileEventStore::open(other.path()).expect("right");
+        append(&left, &account, 0, "left").await;
+        append(&right, &unrelated, 0, "absent").await;
+        append(&right, &account, 0, "right").await;
+    }
+    let events = local.path().join("events");
+    let child = &transaction_files(&other.path().join("events"))[1];
+    let _ = std::fs::copy(child, events.join(child.file_name().expect("name"))).expect("merge");
+
+    // When reopened, the fork is visible for diagnosis
+    let store = FileEventStore::open(local.path()).expect("partial merge");
+    assert_eq!(store.detect_forks().expect("forks").len(), 1);
+    // Then neither the writer nor the resolver can act on it
+    assert_incomplete_history_is_read_only(&store, &account, 2).await;
+    assert_eq!(transaction_files(&events).len(), 2);
+}
+
 #[tokio::test]
 async fn a_hand_edited_transaction_file_is_rejected_by_fsck() {
     let dir = TempDir::new().expect("temp dir");
@@ -131,6 +186,9 @@ async fn a_hand_edited_transaction_file_is_rejected_by_fsck() {
         "a store with a tampered file is not clean"
     );
 
+    // When the entire rejected history is absent from the index, no new root is safe.
+    assert_incomplete_history_is_read_only(&store, &account, 0).await;
+    assert_eq!(transaction_files(&events_dir).len(), 1);
     let event_stream = store
         .read_stream::<Note>(account)
         .await
@@ -163,7 +221,8 @@ async fn a_transaction_referencing_an_absent_parent_is_reported_as_dangling() {
     let files = transaction_files(&events_dir);
     let parent_id = transaction_id_of(&files[0]);
     let child_id = transaction_id_of(&files[1]);
-    std::fs::remove_file(&files[0]).expect("remove parent file");
+    let missing = dir.path().join("pending");
+    std::fs::rename(&files[0], &missing).expect("set aside parent file");
 
     let store = FileEventStore::open(dir.path()).expect("reopen does not crash");
     let status = store.status().expect("status");
@@ -179,9 +238,12 @@ async fn a_transaction_referencing_an_absent_parent_is_reported_as_dangling() {
         "the dangling report names the absent parent"
     );
 
-    // Reads remain robust — the child's events are still readable.
+    // When an append would reuse the child's base, reject it rather than
+    // producing a fork that only appears on reopen. Reads remain available.
+    assert_incomplete_history_is_read_only(&store, &account, 1).await;
+    assert_eq!(transaction_files(&events_dir).len(), 1);
     let event_stream = store
-        .read_stream::<Note>(account)
+        .read_stream::<Note>(account.clone())
         .await
         .expect("read does not panic");
     let notes: Vec<Note> = collect_events(event_stream).await.expect("collect");
@@ -189,4 +251,10 @@ async fn a_transaction_referencing_an_absent_parent_is_reported_as_dangling() {
         notes.iter().any(|note| note.text == "second"),
         "the dangling transaction's events are not silently dropped"
     );
+    // Then completing the merge and reopening restores normal appends.
+    drop(store);
+    std::fs::rename(missing, &files[0]).expect("complete merge");
+    let store = FileEventStore::open(dir.path()).expect("complete history");
+    append(&store, &account, 2, "third").await;
+    assert!(store.status().expect("status").is_clean());
 }

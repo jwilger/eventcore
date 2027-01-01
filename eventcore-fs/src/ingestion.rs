@@ -5,9 +5,9 @@
 //! linearized order. A `git merge` can union in a transaction whose canonical
 //! position is *earlier* than a cursor a projection already passed; keyed on
 //! canonical position that event would be silently skipped. Tracking
-//! local-ingestion order instead gives every newly-arrived event a fresh,
-//! larger position, so a projection's cursor advances forward to cover it and
-//! never rewinds.
+//! local-ingestion order instead gives each previously unseen event a fresh,
+//! larger position. A transaction restored after a branch switch is not new:
+//! it may reappear behind the checkpoint.
 //!
 //! Each event is assigned a strictly increasing local sequence number the first
 //! time this replica sees it. The sequence is encoded into the high bytes of a

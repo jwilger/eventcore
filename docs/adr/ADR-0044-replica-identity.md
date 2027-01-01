@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted. [ADR-0053](ADR-0053-explicit-file-store-decisions.md) supersedes the blocking collision policy below: concurrent writes on separate branches can share an identity legitimately.
 
 ## Date
 

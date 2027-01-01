@@ -10,6 +10,7 @@ use crate::config::Roots;
 use crate::error::FsEventStoreError;
 use crate::format::{EventEnvelope, LoadedTransaction, TransactionHeader, load_transaction};
 use crate::ingestion::{IngestionLog, position_from_seq};
+use crate::merge_index::MergeIndex;
 
 /// An event as held in the in-memory linearized index.
 #[derive(Debug, Clone)]
@@ -24,11 +25,12 @@ pub(crate) struct IndexedEvent {
 #[derive(Debug, Default)]
 pub(crate) struct Index {
     pub(crate) headers: HashMap<Uuid, TransactionHeader>,
+    pub(crate) merge: MergeIndex,
     /// Events in this replica's local-ingestion order, paired with the
     /// position UUID derived from each event's local sequence (ADR-0043(c)).
     /// This is the order the `EventReader` cursor advances through, so it is
-    /// sorted ascending by position and a merge-introduced event always sorts
-    /// after everything previously ingested.
+    /// sorted ascending by position. Only previously unseen events sort
+    /// after everything already ingested.
     pub(crate) by_ingestion: Vec<(Uuid, IndexedEvent)>,
     /// Per-stream events in canonical order.
     pub(crate) streams: HashMap<String, Vec<IndexedEvent>>,
@@ -44,6 +46,20 @@ pub(crate) struct Index {
 }
 
 impl Index {
+    /// Missing history can make the current event count coincide with a
+    /// surviving writer's base. Never extend or settle such a history.
+    pub(crate) fn history_is_complete(&self) -> bool {
+        self.merge.dangling.is_empty() && self.integrity_failures.is_empty()
+    }
+
+    /// Every local transaction extends all known tips, including when the
+    /// resolver chooses not to emit any events.
+    pub(crate) fn record_header(&mut self, header: TransactionHeader) {
+        self.tips = vec![header.transaction_id];
+        self.merge.appended(&header);
+        let _ = self.headers.insert(header.transaction_id, header);
+    }
+
     pub(crate) fn stream_head(&self, stream_id: &str) -> usize {
         self.streams.get(stream_id).map(Vec::len).unwrap_or(0)
     }
@@ -126,16 +142,29 @@ pub(crate) fn compute_tips(headers: &HashMap<Uuid, TransactionHeader>) -> Vec<Uu
 fn build_index(
     transactions: Vec<(TransactionHeader, Vec<EventEnvelope>)>,
     mut log: IngestionLog,
-) -> Option<(Index, Vec<(Uuid, u64)>)> {
+    roots: &Roots,
+) -> Result<(Index, Vec<(Uuid, u64)>), FsEventStoreError> {
     let mut headers: HashMap<Uuid, TransactionHeader> = HashMap::new();
     let mut events_by_txn: HashMap<Uuid, Vec<EventEnvelope>> = HashMap::new();
-    for (header, events) in transactions {
+    for (mut header, events) in transactions {
+        // Older writers recorded every registered stream. Only writes
+        // participate in fork detection; never rewrite the original file.
+        let written: HashSet<_> = events
+            .iter()
+            .map(|event| event.stream_id.as_str())
+            .collect();
+        header
+            .stream_bases
+            .retain(|stream, _| written.contains(stream.as_str()));
         let id = header.transaction_id;
         let _ = headers.insert(id, header);
         let _ = events_by_txn.insert(id, events);
     }
 
-    let order = linearize(&headers)?;
+    let order = linearize(&headers).ok_or_else(|| FsEventStoreError::Corrupted {
+        path: roots.events.clone(),
+        detail: "cycle in transaction parent links".to_owned(),
+    })?;
     let tips = compute_tips(&headers);
 
     // Walk events in canonical order to build the per-stream canonical view and
@@ -147,7 +176,7 @@ fn build_index(
     let mut streams: HashMap<String, Vec<IndexedEvent>> = HashMap::new();
     let mut positioned: Vec<(Uuid, IndexedEvent)> = Vec::new();
     let mut new_entries: Vec<(Uuid, u64)> = Vec::new();
-    for transaction_id in order {
+    for &transaction_id in &order {
         let events = events_by_txn.remove(&transaction_id).unwrap_or_default();
         for envelope in events {
             let indexed = IndexedEvent {
@@ -175,8 +204,9 @@ fn build_index(
     // events in the order this replica became aware of them.
     positioned.sort_by_key(|(position, _)| *position);
 
-    Some((
+    Ok((
         Index {
+            merge: MergeIndex::build(&headers, order)?,
             headers,
             by_ingestion: positioned,
             streams,
@@ -251,11 +281,7 @@ pub(crate) fn scan_index(roots: &Roots) -> Result<Index, FsEventStoreError> {
         }
     }
     let log = IngestionLog::load(roots)?;
-    let (mut index, new_entries) =
-        build_index(transactions, log).ok_or_else(|| FsEventStoreError::Corrupted {
-            path: roots.events.clone(),
-            detail: "cycle in transaction parent links".to_owned(),
-        })?;
+    let (mut index, new_entries) = build_index(transactions, log, roots)?;
     index.log.persist(roots, &new_entries)?;
     index.integrity_failures = integrity_failures;
     Ok(index)

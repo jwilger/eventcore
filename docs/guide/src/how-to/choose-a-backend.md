@@ -16,7 +16,7 @@ write at once, and how much of the projection machinery comes with the store.
 | --- | --- | --- | --- | --- |
 | Crate | `eventcore-memory` | `eventcore-sqlite` | `eventcore-postgres` | `eventcore-fs` |
 | Reached through `eventcore` | no, add the crate | feature `sqlite`, as `eventcore::sqlite` | feature `postgres`, as `eventcore::postgres` | no, add the crate |
-| Events survive a restart | no | yes, in one database file | yes, in a database server | yes, one file per command |
+| Events survive a restart | no | yes, in one database file | yes, in a database server | yes, one file per transaction |
 | Writers | one process | one process | many processes | one process per directory; clones merge through git |
 | How writes are ordered | one mutex | one connection behind a mutex | a transaction holding one advisory lock per stream | one append lock, plus an exclusive lock on the directory |
 | Checkpoints and projector leadership | on the store | on the store | on the store | separate types |
@@ -86,24 +86,28 @@ operate, a connection pool to size and migrations to run, each covered in
 ## File store
 
 [`FileEventStore`][file-store] writes each command's events as one JSON Lines
-file in a directory. The files are meant to be committed to git, and the
-store can detect where two clones changed the same stream while they were
-apart. No other backend accepts writes made out of contact with the rest.
+file in a directory. Two clones can work offline and combine their files
+through git. If they wrote to the same stream from the same version, both
+writes survive. Your application must decide what to do about that fork.
 
 Choose it for a tool whose data belongs next to the work it describes, such
 as an issue tracker inside a repository or a local-first application that
 synchronizes through `git push` and `git pull`. Within one directory it is a
 single-writer store that reads every transaction file when it opens, so it
-suits histories of thousands of commands better than millions. Its merge
-checks slow sharply as one clone's history grows, and in 3.1.0 take over a
-minute once a clone has written 2,000 commands
-([#140](https://github.com/jwilger/eventcore/issues/140)).
+suits histories of thousands of commands better than millions. Routine
+merge checks use the index built at open. Resolving an actual fork still
+requires tracing the branches and reading their events.
 
-> **Warning:** Merging is the reason to choose this store, and in 3.1.0 it
-> has known defects, one of which leaves a store permanently unable to report
-> divergence. Read
-> [Store events in files and merge with git](file-store.md#merge-two-clones)
-> before you build on it.
+Choose it only if your domain can tolerate conflicting decisions until you
+[reconcile them](file-store.md#merge-two-clones). A local version check
+covers read-only streams, but a merge detects competing writes, not stale
+reads on another clone. An ordinary append never settles a fork. Have one
+clone record explicit decisions and share them through git. If you need to
+prevent a double loan rather than settle one later, use a shared store.
+
+**Upgrading from 3.1.0:** [Review existing forks](file-store.md#upgrading-an-existing-store)
+before resolving them automatically. Earlier settlements have no marker,
+and same-replica warnings no longer block reconciliation.
 
 ## Where the backends disagree
 

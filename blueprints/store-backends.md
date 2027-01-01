@@ -97,7 +97,8 @@ A per-row/per-event decode failure is yielded as `EventStoreError::Deserializati
 
 **Storage:** One immutable JSONL file per `append_events` transaction under
 `events/`, named by a transaction UUID7. Line 1 is a header (transaction id,
-replica id, parent transaction ids, `created_at`, per-stream base versions);
+replica id, parent transaction ids, `created_at`, base versions of written
+streams and, for resolutions, the reviewed fork and branch writes);
 lines 2..N are one event envelope each. Only `events/` is committed to git; the
 in-memory index, checkpoints, locks, replica id, and tmp staging are gitignored.
 
@@ -112,7 +113,7 @@ in-memory index, checkpoints, locks, replica id, and tmp staging are gitignored.
   locks via `fs4` (ADR-0040)
 - **Merge mode** (off-trait, ADR-0045): `detect_forks` / `reconcile` / `status`
   reconcile histories combined via `git merge`, with deterministic linearization
-  and domain-owned resolution (ADR-0041 through ADR-0046)
+  and domain-owned resolution (ADR-0041 through ADR-0046, amended by ADR-0053)
 
 **Files:** `eventcore-fs/src/lib.rs`
 

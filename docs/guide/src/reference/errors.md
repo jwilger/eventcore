@@ -55,7 +55,7 @@ re-exported by `eventcore` ([#64]). It reaches an application inside
 | `UndeclaredStream { stream_id }` | A write batch holds an event for a stream that was not registered with an expected version. Through `execute`, `handle` emitted an event to a stream the command did not declare | No | Declare the stream with `#[stream]` or discover it through a `StreamResolver` |
 | `SerializationFailed { stream_id, detail }` | An event could not be serialized for storage | No | Fix the event type's `Serialize` implementation |
 | `DeserializationFailed { stream_id, detail }` | `read_stream` on PostgreSQL, SQLite, or the file store could not deserialize a stored payload into the requested event type. The in-memory store never deserializes ([#101]); it yields this error when the stored event's Rust type differs from the requested one, even where the JSON would fit ([#62]). All shipped implementations of `EventReader::read_events` also return it for a selected event they cannot decode. `read_event_results` reports that row as an `EventDecodeError` instead | No | Make the event type match the stored data, as [Evolve event schemas](../how-to/schema-evolution.md) describes |
-| `StoreFailure { operation }` | The backend failed: a dropped connection, an I/O error, a failed transaction. The error carries the step and not the cause ([#95]). On PostgreSQL, an unexpected column type fails a global read. On SQLite, a selected event ID that is not a lowercase, hyphenated UUID fails the read. An SQLite append that loses a race between two connections also arrives here and is not retried ([#88]). On the file store, an append whose events were committed and whose ingestion log could not be written returns it too ([#132]) | No | Look for the cause in the backend's log events. Retry at the application level if the operation is safe to repeat |
+| `StoreFailure { operation }` | The backend failed: a dropped connection, an I/O error, a failed transaction. The error carries the step and not the cause ([#95]). On PostgreSQL, an unexpected column type fails a global read. On SQLite, a selected event ID that is not a lowercase, hyphenated UUID fails the read. An SQLite append that loses a race between two connections also arrives here and is not retried ([#88]). The file store rejects appends on missing parents or rejected files before writing; inspect `status()`, restore the files and reopen. An ingestion log failure after commit also returns this error ([#132]) | No | Look for the cause in the backend's log events. Retry at the application level if the operation is safe to repeat |
 
 [`Operation`](https://docs.rs/eventcore-types/3.1.0/eventcore_types/enum.Operation.html) names the step that
 failed in `StoreFailure`.
@@ -242,14 +242,20 @@ None of these errors is retried.
 
 | Type | Variant | Occurs when | What to do |
 | --- | --- | --- | --- |
-| [`FsEventStoreError`](https://docs.rs/eventcore-fs/3.1.0/eventcore_fs/enum.FsEventStoreError.html) | `InitFailed { path, source }` | The store directory could not be created or read | Check the path and permissions |
+| [`FsEventStoreError`](https://docs.rs/eventcore-fs/3.1.0/eventcore_fs/enum.FsEventStoreError.html) | `InitFailed { path, source }` | A directory or file could not be created, read or written, including a resolution file | Check the path, permissions and free space |
 | `FsEventStoreError` | `StoreLocked { path }` | Another process or handle holds the store's root lock | Share one `FileEventStore` for the root instead of opening a second |
-| `FsEventStoreError` | `Corrupted { path, detail }` | At open, a persisted file could not be parsed or transaction parents form a cycle | Restore the affected files from a backup or `git` history. A cycle names the `events/` directory |
-| `FsEventStoreError` | `ReplicaIdentityConflict { first, second, replica_id }` | Two concurrent transactions carry the same replica ID. A directory copied with its identity is one cause. Two known defects are others: `reconcile` can write merge transactions that collide ([#102]), and two git branches written in one clone collide when merged ([#103]) | Follow [Replica identity and copied directories](../how-to/file-store.md#replica-identity-and-copied-directories) |
+| `FsEventStoreError` | `Corrupted { path, detail }` | A persisted file could not be parsed, transaction parents form a cycle, or an internal lock was poisoned. `reconcile` refuses incomplete history before calling the resolver; restore the missing or rejected files and reopen. It also reports this for a branch event that cannot decode as `E` ([#84]), a resolution that cannot serialize or an ingestion log write failure | Read `detail` before restoring files. A cycle names `events/`. For a type mismatch, correct the resolver's event type and recheck `status()`; earlier decisions may already be stored |
+| `FsEventStoreError` | `ReplicaIdentityConflict { first, second, replica_id }` | Legacy variant. In 3.1.0 concurrent transactions with one replica ID blocked merge operations. They now produce an advisory `ReplicaConflict` instead | Inspect `StoreStatus::replica_conflicts()` even when `is_clean()` is true. Check for [copied identity or shared configuration](../how-to/file-store.md#replica-identity-and-copied-directories) |
 | [`FsCheckpointError`](https://docs.rs/eventcore-fs/3.1.0/eventcore_fs/enum.FsCheckpointError.html) | `Io(std::io::Error)` | A filesystem operation failed | Check the path and permissions |
 | `FsCheckpointError` | `Corrupted { path, detail }` | A checkpoint file holds an unparseable position | Repair or remove the checkpoint file. Removing it makes the projector start from the beginning |
 | [`FsCoordinationError`](https://docs.rs/eventcore-fs/3.1.0/eventcore_fs/enum.FsCoordinationError.html) | `LeadershipNotAcquired { subscription_name }` | Another instance holds the projector's lock file | Treat as normal on a standby instance |
 | `FsCoordinationError` | `Io(std::io::Error)` | A filesystem operation failed | Check the path and permissions |
+
+A fork is not an error. A successful `reconcile` can leave forks open:
+check `unresolved_streams()` and log your resolver's reason before returning
+`Unresolvable` because the report omits it ([#83]). A replica warning does
+not block fork detection or resolution. When [upgrading](../how-to/file-store.md#upgrading-an-existing-store),
+review earlier settlements before emitting any new events.
 
 ## In-memory store
 
@@ -294,6 +300,8 @@ covered in
 [#68]: https://github.com/jwilger/eventcore/issues/68
 [#71]: https://github.com/jwilger/eventcore/issues/71
 [#75]: https://github.com/jwilger/eventcore/issues/75
+[#83]: https://github.com/jwilger/eventcore/issues/83
+[#84]: https://github.com/jwilger/eventcore/issues/84
 [#85]: https://github.com/jwilger/eventcore/issues/85
 [#87]: https://github.com/jwilger/eventcore/issues/87
 [#88]: https://github.com/jwilger/eventcore/issues/88
@@ -302,8 +310,6 @@ covered in
 [#95]: https://github.com/jwilger/eventcore/issues/95
 [#100]: https://github.com/jwilger/eventcore/issues/100
 [#101]: https://github.com/jwilger/eventcore/issues/101
-[#102]: https://github.com/jwilger/eventcore/issues/102
-[#103]: https://github.com/jwilger/eventcore/issues/103
 [#105]: https://github.com/jwilger/eventcore/issues/105
 [#115]: https://github.com/jwilger/eventcore/issues/115
 [#132]: https://github.com/jwilger/eventcore/issues/132

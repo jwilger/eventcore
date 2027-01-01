@@ -201,14 +201,16 @@ empty value and producing the next value from the previous one and each event
 in order. See
 [Event sourcing from first principles](../foundations/event-sourcing.md#deriving-state-by-folding).
 
-**Fork.** In the file store, two or more transactions that expected the same
-stream at the same version and that no later transaction descends from
-together. Forks appear when clones that wrote independently are merged. See
-[Store events in files and merge with git](../how-to/file-store.md).
+**Fork.** In the file store, two or more transactions that wrote to the same
+stream from the same base version. Read-only participants do not count.
+Joining the histories in an ordinary append leaves the fork unsettled. See
+[What a fork is](../how-to/file-store.md#what-a-fork-is).
 
-**Fork resolver.** The function you pass to the file store's `reconcile` to
-say what a fork means in your domain. It is unrelated to a stream resolver.
-See [Store events in files and merge with git](../how-to/file-store.md).
+**Fork resolver.** The function passed to `FileEventStore::reconcile` that
+decides whether to settle a fork and what events, if any, to add. It sees
+the forked stream's events on each divergent branch, not their shared
+history. It is unrelated to a stream resolver. See
+[Settle forks with a resolver](../how-to/file-store.md#settle-forks-with-a-resolver).
 
 **Given/When/Then.** The form of a state change's scenario: given these events
 have happened, when this command is issued, then these events are recorded or
@@ -324,6 +326,11 @@ cannot be reset ([#74](https://github.com/jwilger/eventcore/issues/74)), so
 the rebuilt projector runs under a new name. See
 [Projections](../concepts/projections.md#rebuilding-a-read-model).
 
+**Reconciliation.** Recording an explicit decision about a file-store fork.
+A resolution transaction marks the stream, base version and exact set of
+competing transaction IDs it settles. It can carry events or just the
+decision. See [Settle forks with a resolver](../how-to/file-store.md#settle-forks-with-a-resolver).
+
 **Refusal.** The outcome of a command whose `handle` found that the request
 breaks a business rule. No event is recorded. For a single stream, `execute`
 returns `CommandError::BusinessRuleViolation` directly. After reading more
@@ -335,6 +342,11 @@ append. A conflict triggers the usual retry policy. See
 command, the state as it stood after each stream was folded, with the versions
 covered so far. See
 [Command-state snapshots](../concepts/snapshots.md#several-streams-and-replay-checkpoints).
+
+**Replica conflict.** A warning that two concurrent transactions carry the
+same replica identity. They may come from two branches in one clone or from
+a copied identity. `StoreStatus::replica_conflicts()` reports these pairs
+separately from forks; they do not affect `is_clean()` or block reconciliation.
 
 **Replica identity.** The UUID that identifies one clone of a file store as a
 writer, also called its replica ID: `FsConfig::with_replica_id` sets it and
