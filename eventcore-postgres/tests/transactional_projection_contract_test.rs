@@ -328,6 +328,13 @@ async fn run_commit_acknowledgement_proxy(
     let server = TcpStream::connect(target)
         .await
         .map_err(|error| format!("proxy did not connect to PostgreSQL: {error}"))?;
+    // Each PostgreSQL message is forwarded in small writes (tag, length,
+    // payload). Don't spend the runner's deadline waiting for delayed ACKs.
+    for socket in [&client, &server] {
+        socket
+            .set_nodelay(true)
+            .map_err(|error| format!("proxy could not enable TCP_NODELAY: {error}"))?;
+    }
     let (client_reader, client_writer) = client.into_split();
     let (server_reader, server_writer) = server.into_split();
     let (commit_sender, mut commit_receiver) = oneshot::channel();

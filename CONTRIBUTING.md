@@ -232,7 +232,10 @@ physical database. The fixture drops its schema on return or panic. Older
 checkouts left `test_<uuid>` databases behind; the suite never deletes those.
 
 The transactional projection tests simulate a lost commit acknowledgement
-by disconnecting a proxy. Closing the socket does not mean PostgreSQL has
+by disconnecting a proxy. Keep `TCP_NODELAY` on both proxy sockets: the
+proxy forwards each message in several small writes, and delayed TCP
+acknowledgements can consume the runner's two-second deadline.
+Closing the socket does not mean PostgreSQL has
 released the session's advisory lock. Before starting recovery, the fixture
 checks `pg_stat_activity` for that backend PID and fails if it does not go
 away within two seconds. Do not retry the projection to hide a busy lock.
