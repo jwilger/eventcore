@@ -4,7 +4,11 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Instant;
 
-use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+
+#[cfg(test)]
+#[path = "runner.test.rs"]
+mod tests;
 
 use crate::config::StressConfig;
 use crate::metrics::{MetricsReport, TaskMetrics, merge_task_metrics};
@@ -25,10 +29,8 @@ pub struct OperationResult {
 /// longer than asked. With iterations, the total is divided among the tasks,
 /// the first tasks taking the remainder.
 ///
-/// # Panics
-///
-/// Panics if `config.concurrency` is zero. The command line accepts that
-/// value ([#126](https://github.com/jwilger/eventcore/issues/126)).
+/// The CLI requires at least one worker. A missing worker result or zero
+/// successful operations fails the run, even if its invariant holds.
 pub async fn run_stress<F, Fut>(
     config: &StressConfig,
     scenario_name: &str,
@@ -42,7 +44,7 @@ where
     let effective_duration = config.effective_duration();
     let effective_iterations = config.effective_iterations();
 
-    let (tx, mut rx) = mpsc::channel::<TaskMetrics>(concurrency as usize);
+    let mut workers = JoinSet::new();
     let operation = Arc::new(operation);
     let start = Instant::now();
 
@@ -55,7 +57,6 @@ where
     });
 
     for task_idx in 0..concurrency {
-        let tx = tx.clone();
         let op = Arc::clone(&operation);
         let task_iters = per_task_iters.map(|(base, remainder)| {
             if (task_idx as u64) < remainder {
@@ -65,7 +66,7 @@ where
             }
         });
 
-        tokio::spawn(async move {
+        workers.spawn(async move {
             let mut metrics = TaskMetrics::new();
             let mut count = 0u64;
 
@@ -90,20 +91,30 @@ where
                 count += 1;
             }
 
-            let _ = tx.send(metrics).await;
+            metrics
         });
     }
 
-    // Drop our sender so the receiver closes when all tasks are done.
-    drop(tx);
-
     let mut all_metrics = Vec::with_capacity(concurrency as usize);
-    while let Some(m) = rx.recv().await {
-        all_metrics.push(m);
+    let mut failed = false;
+    while let Some(result) = workers.join_next().await {
+        match result {
+            Ok(metrics) => all_metrics.push(metrics),
+            Err(_) => {
+                eprintln!(
+                    "CORRECTNESS FAILURE: worker did not finish; measurements are incomplete"
+                );
+                failed = true;
+            }
+        }
     }
 
     let elapsed = start.elapsed();
     let merged = merge_task_metrics(all_metrics);
+    if merged.successes == 0 {
+        eprintln!("CORRECTNESS FAILURE: no successful operations");
+        failed = true;
+    }
 
     MetricsReport {
         scenario_name: scenario_name.to_string(),
@@ -111,7 +122,7 @@ where
         concurrency,
         elapsed,
         metrics: merged,
-        correctness_passed: None,
+        correctness_passed: Some(!failed),
     }
 }
 
@@ -133,7 +144,9 @@ where
 {
     let mut report = run_stress(config, scenario_name, operation).await;
     let passed = correctness_check(report.metrics.successes).await;
-    report.correctness_passed = Some(passed);
+    if !passed {
+        report.correctness_passed = Some(false);
+    }
     report
 }
 

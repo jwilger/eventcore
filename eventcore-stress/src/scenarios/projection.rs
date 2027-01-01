@@ -1,35 +1,46 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Once};
+use std::time::{Duration, Instant};
 
-use eventcore::{ProjectionConfig, RetryPolicy, execute, run_projection};
+use eventcore::{ProjectionConfig, ProjectionError, RetryPolicy, execute, run_projection};
 use eventcore_types::{EventStore, Projector, StreamId, StreamPosition};
+use tokio::task::JoinSet;
 
 use crate::config::{BackendChoice, StressConfig};
 use crate::domain::{BankAccountEvent, Deposit, new_stream_id, test_amount};
-use crate::metrics::MetricsReport;
+use crate::metrics::{MetricsReport, StressMetrics};
 
-/// A projector that sums deposits and withdrawals per stream, used to check
-/// that a projection delivered every stream's events.
-///
-/// Each run has its own name because PostgreSQL leadership locks are shared
-/// across all schemas of a database.
+#[cfg(test)]
+#[path = "projection.test.rs"]
+mod tests;
+
+struct Writes {
+    deposits: HashMap<StreamId, u64>,
+    errors: u64,
+}
+
+#[derive(Default)]
+struct Projected {
+    applied: u64,
+    balances: HashMap<StreamId, u64>,
+}
+
+/// Counts applications independently of the balances so that even equal
+/// balances cannot hide a missing or duplicate application in the total.
+/// Each run has a unique name because PostgreSQL leadership locks span schemas.
 pub struct BalanceTrackingProjector {
     name: String,
-    balances: Arc<Mutex<HashMap<String, u64>>>,
+    projected: Arc<Mutex<Projected>>,
 }
 
 impl BalanceTrackingProjector {
     fn new() -> Self {
         Self {
             name: format!("eventcore-stress-{}", uuid::Uuid::new_v4()),
-            balances: Arc::new(Mutex::new(HashMap::new())),
+            projected: Arc::default(),
         }
-    }
-
-    fn balances(&self) -> Arc<Mutex<HashMap<String, u64>>> {
-        Arc::clone(&self.balances)
     }
 }
 
@@ -44,22 +55,17 @@ impl Projector for BalanceTrackingProjector {
         _position: StreamPosition,
         _ctx: &mut Self::Context,
     ) -> Result<(), Self::Error> {
-        let mut balances = self.balances.lock().expect("lock poisoned in projector");
-        match &event {
-            BankAccountEvent::MoneyDeposited {
-                account_id, amount, ..
-            } => {
-                let amt: u16 = (*amount).into();
-                *balances.entry(account_id.to_string()).or_insert(0) += amt as u64;
+        let mut projected = self.projected.lock().expect("lock poisoned in projector");
+        match event {
+            BankAccountEvent::MoneyDeposited { account_id, amount } => {
+                *projected.balances.entry(account_id).or_default() += u64::from(u16::from(amount));
             }
-            BankAccountEvent::MoneyWithdrawn {
-                account_id, amount, ..
-            } => {
-                let amt: u16 = (*amount).into();
-                let entry = balances.entry(account_id.to_string()).or_insert(0);
-                *entry = entry.saturating_sub(amt as u64);
+            BankAccountEvent::MoneyWithdrawn { account_id, amount } => {
+                let balance = projected.balances.entry(account_id).or_default();
+                *balance = balance.saturating_sub(u64::from(u16::from(amount)));
             }
         }
+        projected.applied += 1;
         Ok(())
     }
 
@@ -68,20 +74,18 @@ impl Projector for BalanceTrackingProjector {
     }
 }
 
-/// Runs the projection scenario: tasks write deposits to one stream each, and
-/// then a single batch-mode projection reads them all.
+/// Writes one-cent deposits to one fresh stream per task, then times a batch
+/// projection that drains all available pages. Each task attempts exactly
+/// `config.iterations` deposits (default 100), independent of duration.
 ///
-/// Each task writes `config.iterations` events, capped at 900 divided by the
-/// number of tasks and then raised to at least 5
-/// ([#131](https://github.com/jwilger/eventcore/issues/131)). This cap
-/// predates multi-page batch runs. The duration setting is not used.
+/// Successes count events actually applied. Errors count failed deposits,
+/// failed writer tasks and a failed projection run. Latencies are not sampled.
+/// A pass requires a nonempty, complete write phase, no errors, the same number
+/// of applications as successful deposits and exactly the expected balance on
+/// every stream. A fresh store prevents unrelated events from entering the run.
 ///
-/// The report's elapsed time and throughput cover the projection run only
-/// and are computed from the number of events written, and its latency
-/// figures are all zero. The scenario passes if the read model
-/// ends with a non-zero balance for every stream, and fails if the projection
-/// returns an error. The check assumes the store held no other events of this
-/// type beforehand.
+/// # Errors
+/// Returns an error if the backend cannot be prepared or cleaned up.
 pub async fn run(config: &StressConfig) -> Result<MetricsReport, Box<dyn std::error::Error>> {
     Ok(match config.backend {
         BackendChoice::Memory => {
@@ -89,11 +93,8 @@ pub async fn run(config: &StressConfig) -> Result<MetricsReport, Box<dyn std::er
             run_inner(config, store).await
         }
         BackendChoice::Sqlite => {
-            let store = Arc::new(
-                eventcore_sqlite::SqliteEventStore::in_memory()
-                    .expect("failed to create SQLite store"),
-            );
-            store.migrate().await.expect("SQLite migration failed");
+            let store = Arc::new(eventcore_sqlite::SqliteEventStore::in_memory()?);
+            store.migrate().await?;
             run_inner(config, store).await
         }
         BackendChoice::Postgres => {
@@ -105,6 +106,10 @@ pub async fn run(config: &StressConfig) -> Result<MetricsReport, Box<dyn std::er
             .await?
         }
     })
+}
+
+fn writes_per_task(config: &StressConfig) -> u64 {
+    config.iterations.unwrap_or(100)
 }
 
 async fn run_inner<S>(config: &StressConfig, store: Arc<S>) -> MetricsReport
@@ -121,112 +126,126 @@ where
     <S as eventcore_types::ProjectorCoordinator>::Error:
         std::fmt::Debug + std::error::Error + Send + Sync + 'static,
 {
-    let concurrency = config.concurrency;
-
-    // Phase 1: Write events concurrently
     println!("Phase 1: Writing events...");
-    let streams: Vec<StreamId> = (0..concurrency).map(|_| new_stream_id()).collect();
-    let streams = Arc::new(streams);
-
-    // Use a fixed number of writes per task for the write phase.
-    // This legacy workload cap predates multi-page batch runs.
-    let max_per_task = 900 / concurrency.max(1) as u64;
-    let writes_per_task = config
-        .effective_iterations()
-        .map(|n| n.min(max_per_task))
-        .unwrap_or(max_per_task)
-        .max(5); // at least 5
-
-    let mut handles = Vec::new();
-    for task_idx in 0..concurrency {
+    let iterations = writes_per_task(config);
+    let mut writers = JoinSet::new();
+    let mut counts = Vec::new();
+    let errors = Arc::new(AtomicU64::new(0));
+    let first_error = Arc::new(Once::new());
+    for _ in 0..config.concurrency {
         let store = Arc::clone(&store);
-        let streams = Arc::clone(&streams);
-        handles.push(tokio::spawn(async move {
-            let account_id = streams[task_idx as usize].clone();
-            let mut successes = 0u64;
-            for _ in 0..writes_per_task {
-                let cmd = Deposit {
-                    account_id: account_id.clone(),
-                    amount: test_amount(1),
-                };
-                if execute(store.as_ref(), cmd, RetryPolicy::new())
-                    .await
-                    .is_ok()
-                {
-                    successes += 1;
+        let backend = config.backend.clone();
+        let errors = Arc::clone(&errors);
+        let first_error = Arc::clone(&first_error);
+        let account_id = new_stream_id();
+        // Preserve partial progress on panic without locking across writers.
+        let deposits = Arc::new(AtomicU64::new(0));
+        counts.push((account_id.clone(), Arc::clone(&deposits)));
+        writers.spawn(async move {
+            let cmd = Deposit {
+                account_id,
+                amount: test_amount(1),
+            };
+            for _ in 0..iterations {
+                match execute(store.as_ref(), cmd.clone(), RetryPolicy::new()).await {
+                    Ok(_) => {
+                        deposits.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        errors.fetch_add(1, Ordering::Relaxed);
+                        first_error.call_once(|| {
+                            let detail = crate::backends::error_detail(&backend, error);
+                            eprintln!("Deposit failed for {}: {detail}", cmd.account_id);
+                        });
+                    }
                 }
             }
-            successes
-        }));
+        });
     }
-
-    let mut total_events = 0u64;
-    for h in handles {
-        total_events += h.await.unwrap_or(0);
-    }
-
-    println!("Phase 1 complete: {total_events} events written across {concurrency} streams");
-
-    // Phase 2: Run projection and measure catch-up time
-    println!("Phase 2: Running projection catch-up...");
-    let projector = BalanceTrackingProjector::new();
-    let balances = projector.balances();
-
-    let proj_start = Instant::now();
-    let proj_result = run_projection(projector, store.as_ref(), ProjectionConfig::default()).await;
-    let proj_elapsed = proj_start.elapsed();
-
-    let correctness_passed = match proj_result {
-        Ok(()) => {
-            // Verify projection correctness
-            let bal = balances.lock().expect("lock poisoned");
-            let mut all_correct = true;
-            for (stream_id_str, balance) in bal.iter() {
-                // Each stream should have writes_per_task deposits of 1 cent each
-                // (assuming all succeeded for that stream)
-                if *balance == 0 {
-                    eprintln!("CORRECTNESS WARNING: stream {stream_id_str} has zero balance");
-                    all_correct = false;
-                }
-            }
-            if bal.len() != concurrency as usize {
-                eprintln!(
-                    "CORRECTNESS WARNING: expected {} streams in projection, found {}",
-                    concurrency,
-                    bal.len()
-                );
-                all_correct = false;
-            }
-            all_correct
-        }
-        Err(e) => {
-            let detail = crate::backends::error_detail(&config.backend, e);
-            eprintln!("Projection failed: {detail}");
-            false
-        }
-    };
-
-    let events_per_sec = if proj_elapsed.as_secs_f64() > 0.0 {
-        total_events as f64 / proj_elapsed.as_secs_f64()
-    } else {
-        0.0
-    };
-
+    let writes = finish_writes(writers, counts, &errors).await;
     println!(
-        "Phase 2 complete: projected {total_events} events in {:.2}s ({events_per_sec:.0} events/sec)",
-        proj_elapsed.as_secs_f64()
+        "Phase 1 complete: {} events written across {} streams",
+        writes.deposits.values().sum::<u64>(),
+        writes.deposits.len()
     );
 
-    // Build a synthetic report for the projection phase
-    let mut metrics = crate::metrics::merge_task_metrics(vec![crate::metrics::TaskMetrics::new()]);
-    metrics.successes = total_events;
+    println!("Phase 2: Running projection catch-up...");
+    let projector = BalanceTrackingProjector::new();
+    let projected = Arc::clone(&projector.projected);
+    let start = Instant::now();
+    let result = run_projection(projector, store.as_ref(), ProjectionConfig::default()).await;
+    let elapsed = start.elapsed();
+    let projected = projected.lock().expect("projector lock poisoned");
+    report(config, &writes, &projected, result, elapsed)
+}
 
+async fn finish_writes(
+    mut writers: JoinSet<()>,
+    counts: Vec<(StreamId, Arc<AtomicU64>)>,
+    errors: &AtomicU64,
+) -> Writes {
+    let mut failed_tasks = 0;
+    while let Some(result) = writers.join_next().await {
+        if result.is_err() {
+            eprintln!("Projection writer task did not finish");
+            failed_tasks += 1;
+        }
+    }
+    let deposits = counts
+        .into_iter()
+        .map(|(stream, count)| (stream, count.load(Ordering::Relaxed)))
+        .filter(|(_, count)| *count > 0)
+        .collect();
+    Writes {
+        deposits,
+        errors: errors.load(Ordering::Relaxed) + failed_tasks,
+    }
+}
+
+fn report(
+    config: &StressConfig,
+    writes: &Writes,
+    projected: &Projected,
+    result: Result<(), ProjectionError>,
+    elapsed: Duration,
+) -> MetricsReport {
+    let metrics = StressMetrics::projection(
+        projected.applied,
+        writes.errors + u64::from(result.is_err()),
+    );
+    if let Err(error) = result {
+        let detail = crate::backends::error_detail(&config.backend, error);
+        eprintln!("Projection failed: {detail}");
+    }
+
+    let written = writes.deposits.values().sum::<u64>();
+    let complete = written > 0
+        && writes.deposits.len() == config.concurrency as usize
+        && writes
+            .deposits
+            .values()
+            .all(|&count| count == writes_per_task(config));
+    let matches = projected.applied == written && projected.balances == writes.deposits;
+    let passed = complete && matches && metrics.errors == 0;
+    if !passed {
+        eprintln!(
+            "CORRECTNESS FAILURE: complete write workload: {complete}; applied count and balances match deposits: {matches}; errors: {}",
+            metrics.errors
+        );
+    }
+
+    let events_per_sec = metrics.throughput(elapsed);
+    println!(
+        "Phase 2 complete: projected {} events in {:.2}s ({events_per_sec:.0} events/sec)",
+        projected.applied,
+        elapsed.as_secs_f64()
+    );
     MetricsReport {
         scenario_name: "Projection (catch-up)".to_string(),
         backend: config.backend.to_string(),
-        concurrency,
-        elapsed: proj_elapsed,
+        concurrency: config.concurrency,
+        elapsed,
+        correctness_passed: Some(passed),
         metrics,
-        correctness_passed: Some(correctness_passed),
     }
 }

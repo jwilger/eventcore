@@ -1,20 +1,19 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use eventcore::{RetryPolicy, StreamId, execute};
 use eventcore_types::EventStore;
 
+use super::{execute_counting_retries, read_for_check};
 use crate::config::{BackendChoice, StressConfig};
-use crate::domain::{Deposit, new_stream_id, test_amount};
-use crate::metrics::{MetricsReport, RetryCounter};
-use crate::runner::{OperationResult, run_stress_with_correctness};
+use crate::domain::{BankAccountEvent, Deposit, new_stream_id, test_amount};
+use crate::metrics::MetricsReport;
+use crate::runner::run_stress_with_correctness;
 
 /// Runs the contention scenario: every task deposits one cent to the same
 /// stream.
 ///
-/// Each command may retry up to 20 times. Afterwards the stream is read back,
-/// and the scenario passes if it holds exactly one event per command that
-/// reported success, which fails on a lost or duplicated write.
+/// Each command may retry up to 20 times. The report counts every retry once,
+/// even if the command ultimately fails. After the run, the stream's event
+/// count must match the number of successful commands.
 pub async fn run(config: &StressConfig) -> Result<MetricsReport, Box<dyn std::error::Error>> {
     Ok(match config.backend {
         BackendChoice::Memory => {
@@ -44,87 +43,41 @@ async fn run_inner<S>(config: &StressConfig, store: Arc<S>) -> MetricsReport
 where
     S: EventStore + Sync + Send + 'static,
 {
-    let shared_stream = Arc::new(new_stream_id());
-    let retry_counter = RetryCounter::new();
-    let success_count = Arc::new(AtomicU64::new(0));
-
+    let stream = new_stream_id();
+    let deposit = Deposit {
+        account_id: stream.clone(),
+        amount: test_amount(1),
+    };
     let store_ref = Arc::clone(&store);
-    let stream_ref = Arc::clone(&shared_stream);
-    let counter_ref = retry_counter.clone();
-    let success_ref = Arc::clone(&success_count);
 
     run_stress_with_correctness(
         config,
         "Contention (single-stream)",
         move |_task_idx| {
             let store = Arc::clone(&store_ref);
-            let stream = Arc::clone(&stream_ref);
-            let counter = counter_ref.clone();
-            let successes = Arc::clone(&success_ref);
-            async move {
-                let cmd = Deposit {
-                    account_id: StreamId::clone(&stream),
-                    amount: test_amount(1),
-                };
-                let policy = RetryPolicy::new()
-                    .max_retries(20)
-                    .with_metrics_hook(counter.clone());
-                let retries_before = counter.count();
-                let result = execute(store.as_ref(), cmd, policy).await;
-                let retries_after = counter.count();
-                let op_retries = retries_after.saturating_sub(retries_before);
-                match result {
-                    Ok(_) => {
-                        successes.fetch_add(1, Ordering::Relaxed);
-                        OperationResult {
-                            success: true,
-                            retries: op_retries,
-                        }
-                    }
-                    Err(_) => OperationResult {
-                        success: false,
-                        retries: op_retries,
-                    },
-                }
-            }
+            let cmd = deposit.clone();
+            async move { execute_counting_retries(store.as_ref(), cmd).await }
         },
-        {
-            let store = Arc::clone(&store);
-            let stream = Arc::clone(&shared_stream);
-            let successes = Arc::clone(&success_count);
-            move |_reported_successes| async move {
-                // Correctness: event count in the stream must equal successful ops
-                let opened = store
-                    .read_stream::<crate::domain::BankAccountEvent>(StreamId::clone(&stream))
-                    .await;
-                match opened {
-                    Ok(event_stream) => match eventcore::collect_events(event_stream).await {
-                        Ok(events) => {
-                            let event_count = events.len() as u64;
-                            let expected = successes.load(Ordering::Relaxed);
-                            if event_count != expected {
-                                eprintln!(
-                                    "CORRECTNESS FAILURE: expected {expected} events, found {event_count}"
-                                );
-                                false
-                            } else {
-                                true
-                            }
-                        }
-                        Err(e) => {
-                            let detail = crate::backends::error_detail(&config.backend, e);
-                            eprintln!("Failed to read stream for correctness check: {detail}");
-                            false
-                        }
-                    },
-                    Err(e) => {
-                        let detail = crate::backends::error_detail(&config.backend, e);
-                        eprintln!("Failed to read stream for correctness check: {detail}");
-                        false
-                    }
+        move |successes| async move {
+            let events = match read_for_check::<BankAccountEvent>(store.as_ref(), stream).await {
+                Ok(events) => events,
+                Err(e) => {
+                    let detail = crate::backends::error_detail(&config.backend, e);
+                    eprintln!("Failed to read stream for correctness check: {detail}");
+                    return false;
                 }
+            };
+            let event_count = events.len() as u64;
+            if event_count != successes {
+                eprintln!("CORRECTNESS FAILURE: expected {successes} events, found {event_count}");
+                return false;
             }
+            true
         },
     )
     .await
 }
+
+#[cfg(test)]
+#[path = "contention.test.rs"]
+mod tests;

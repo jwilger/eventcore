@@ -46,7 +46,8 @@ impl StressConfig {
     }
 
     /// Returns the total number of operations to make across all tasks, if
-    /// the scenario is bounded by iterations.
+    /// a timed scenario is bounded by iterations. For projection this count
+    /// is per writer instead.
     pub fn effective_iterations(&self) -> Option<u64> {
         self.iterations
     }
@@ -55,36 +56,35 @@ impl StressConfig {
 /// Parses a duration given on the command line.
 ///
 /// Accepts whole seconds with an `s` suffix (`30s`), whole minutes with an
-/// `m` suffix (`2m`), or a bare number of seconds (`30`). Combined forms such
-/// as `2m30s` are rejected.
+/// `m` suffix (`2m`), a bare number of seconds (`30`) or both units in
+/// order (`2m30s`). The total must fit in a positive `u64` count of seconds.
 pub fn parse_duration(s: &str) -> Result<Duration, String> {
-    let s = s.trim();
-    if s.is_empty() {
-        return Err("empty duration string".to_string());
-    }
-
-    // Try simple patterns first
-    if let Some(secs) = s.strip_suffix('s') {
-        let secs: u64 = secs
+    fn number(input: &str) -> Result<u64, String> {
+        input
             .trim()
             .parse()
-            .map_err(|e| format!("invalid seconds: {e}"))?;
-        return Ok(Duration::from_secs(secs));
+            .map_err(|_| "expected whole minutes or seconds, e.g. 2m30s".into())
     }
 
-    if let Some(mins) = s.strip_suffix('m') {
-        // Check if there's an 's' component, like "2m30s" — but we already
-        // stripped 's' above, so this is just "Nm"
-        let mins: u64 = mins
-            .trim()
-            .parse()
-            .map_err(|e| format!("invalid minutes: {e}"))?;
-        return Ok(Duration::from_secs(mins * 60));
+    let input = s.trim();
+    let total = if let Some((minutes, rest)) = input.split_once('m') {
+        let seconds = if rest.is_empty() {
+            0
+        } else {
+            number(
+                rest.strip_suffix('s')
+                    .ok_or("expected seconds after minutes, e.g. 2m30s")?,
+            )?
+        };
+        number(minutes)?
+            .checked_mul(60)
+            .and_then(|n| n.checked_add(seconds))
+            .ok_or("duration exceeds the maximum number of seconds")?
+    } else {
+        number(input.strip_suffix('s').unwrap_or(input))?
+    };
+    if total == 0 {
+        return Err("duration must be positive".into());
     }
-
-    // Try parsing as raw seconds
-    let secs: u64 = s
-        .parse()
-        .map_err(|_| format!("unrecognized duration format: {s}"))?;
-    Ok(Duration::from_secs(secs))
+    Ok(Duration::from_secs(total))
 }

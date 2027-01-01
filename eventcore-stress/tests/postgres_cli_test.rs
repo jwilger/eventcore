@@ -54,12 +54,14 @@ fn check_report(scenario: &str, output: &Output, endpoint: &str) {
         .collect();
     assert_eq!(successes.len(), expected_reports, "{scenario}");
     if scenario == "pool-saturation" {
-        // A fresh schema must still exercise the scenario's fixed worker count (#131).
-        assert!(stdout.lines().any(|line| line == "Concurrency:  100"));
+        assert!(stdout.contains("Pool Saturation (postgres, 5 conns x 1 tasks)"));
     }
+    assert_eq!(
+        stdout.matches("Concurrency:  1\n").count(),
+        expected_reports
+    );
     match scenario {
         "run-all" => assert!(successes.iter().all(|&n| n > 0)),
-        "projection" => assert_eq!(successes, [5]), // Current minimum per task (#131).
         _ => assert_eq!(successes, [2], "{scenario}"),
     }
 }
@@ -182,6 +184,33 @@ async fn scenarios_prepare_a_fresh_database_and_keep_credentials_out_of_output()
         for path in paths {
             let id = path.strip_prefix("eventcore_stress_").expect("only the stress schema");
             Uuid::parse_str(id).expect("a fresh UUID without a public fallback");
+        }
+
+        // Make only transfers fail in each fresh schema, without failing setup.
+        // A later passing report must not hide an earlier failure in run-all.
+        sqlx::raw_sql(
+            "CREATE FUNCTION public.reject_transfers() RETURNS event_trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               IF to_regclass('eventcore_events') IS NOT NULL AND NOT EXISTS (
+                   SELECT FROM pg_constraint WHERE conname = 'reject_transfer'
+                     AND conrelid = to_regclass('eventcore_events')) THEN
+                 ALTER TABLE eventcore_events ADD CONSTRAINT reject_transfer CHECK (event_type <> 'TransferEvent');
+               END IF;
+             END $$;
+             CREATE EVENT TRIGGER reject_transfers ON ddl_command_end WHEN TAG IN ('CREATE TABLE')
+             EXECUTE FUNCTION public.reject_transfers();",
+        ).execute(&db_admin).await?;
+        for scenario in ["transfers", "run-all"] {
+            let failed = run(scenario);
+            let stdout = String::from_utf8_lossy(&failed.stdout);
+            assert_eq!(failed.status.code(), Some(1), "{stdout}");
+            assert_eq!(stdout.matches("Correctness:  FAIL").count(), 1, "{stdout}");
+            if scenario == "run-all" {
+                assert_eq!(stdout.matches("Correctness:  PASS").count(), 4, "{stdout}");
+                assert!(stdout.contains("Pool Saturation"));
+                assert!(!stdout.contains("All scenarios complete"));
+            }
+            assert_eq!(stress_schemas(&pool).await?, [existing.as_str()]);
         }
 
         // Fail migration after schema creation, with a server error that quotes the login.

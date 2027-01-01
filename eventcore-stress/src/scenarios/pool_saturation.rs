@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use eventcore::{RetryPolicy, execute};
@@ -8,16 +7,12 @@ use sqlx::postgres::PgPoolOptions;
 use crate::config::{BackendChoice, StressConfig};
 use crate::domain::{Deposit, new_stream_id, test_amount};
 use crate::metrics::MetricsReport;
-use crate::runner::{OperationResult, run_stress_with_correctness};
+use crate::runner::{OperationResult, run_stress};
 
-/// Runs the pool saturation scenario: 100 tasks deposit through a PostgreSQL
-/// store limited to 5 connections with a 5 second acquire timeout.
-///
-/// The task count is fixed at 100 whatever `config.concurrency` says
-/// ([#131](https://github.com/jwilger/eventcore/issues/131)). Each
-/// command writes to a new stream and may retry up to 3 times. Commands that
-/// time out waiting for a connection are counted as errors, and the scenario
-/// always reports its correctness check as passed.
+/// Runs the requested tasks (standalone default 100) through a PostgreSQL
+/// pool limited to 5 connections with a 5 second acquire timeout. Each
+/// command writes to a new stream and may retry up to 3 times. Timeouts
+/// count as errors; all workers must finish and some command must succeed.
 ///
 /// Returns `Ok(None)` if the backend is not PostgreSQL, or an error if setup or cleanup fails.
 pub async fn run(
@@ -44,22 +39,14 @@ async fn run_inner(
     config: StressConfig,
     store: Arc<eventcore_postgres::PostgresEventStore>,
 ) -> MetricsReport {
-    let total_successes = Arc::new(AtomicU64::new(0));
-    let store_ref = Arc::clone(&store);
-    let success_ref = Arc::clone(&total_successes);
-
-    // Override concurrency to 100 tasks against 5 connections
-    let saturated_config = StressConfig {
-        concurrency: 100,
-        ..config
-    };
-
-    run_stress_with_correctness(
-        &saturated_config,
-        "Pool Saturation (postgres, 5 conns x 100 tasks)",
+    run_stress(
+        &config,
+        &format!(
+            "Pool Saturation (postgres, 5 conns x {} tasks)",
+            config.concurrency
+        ),
         move |_task_idx| {
-            let store = Arc::clone(&store_ref);
-            let successes = Arc::clone(&success_ref);
+            let store = Arc::clone(&store);
             async move {
                 let account_id = new_stream_id();
                 let cmd = Deposit {
@@ -69,29 +56,10 @@ async fn run_inner(
                 // Use a modest retry policy since pool timeouts are expected
                 let policy = RetryPolicy::new().max_retries(3);
                 let result = execute(store.as_ref(), cmd, policy).await;
-                match result {
-                    Ok(_) => {
-                        successes.fetch_add(1, Ordering::Relaxed);
-                        OperationResult {
-                            success: true,
-                            retries: 0,
-                        }
-                    }
-                    Err(_) => OperationResult {
-                        success: false,
-                        retries: 0,
-                    },
+                OperationResult {
+                    success: result.is_ok(),
+                    retries: 0,
                 }
-            }
-        },
-        {
-            let successes = Arc::clone(&total_successes);
-            move |_| async move {
-                // Pool saturation expects some errors; just report
-                let count = successes.load(Ordering::Relaxed);
-                println!("Pool saturation: {count} successful operations out of attempted");
-                // Don't fail correctness for pool saturation; just report
-                true
             }
         },
     )

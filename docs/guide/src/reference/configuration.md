@@ -413,3 +413,20 @@ span schemas. The tool no longer clears existing events or checkpoints as
 the 3.1.0 tool did. An abrupt exit
 can leave a schema behind. Confirm the run has stopped and the schema belongs
 to that run before removing it.
+
+For a timed stress scenario, `--duration 2m30s` runs for 150 seconds. A
+positive `--iterations` overrides the duration with a total across all
+workers. `projection` takes only an iteration count **per worker** (default
+100): `--concurrency 20 --iterations 60` writes 1,200 deposits and checks
+the applied count and every stream's balance across pages. Only applied
+events count toward projection throughput, not setup or runner errors.
+`run-all` uses 100 deposits per worker for this step. The other steps use the requested
+duration. All scenarios honor positive `--concurrency` values, and
+`transfers` needs at least two accounts. Standalone `pool-saturation`
+defaults to 100 workers; `run-all` uses its own worker count throughout.
+
+In `contention` and `transfers`, `Retries` counts retries once per command,
+including retries before failure. A failed check, a lost worker or no
+successful operations makes the CLI exit with status 1. `run-all` finishes
+the remaining checks without discarding an earlier failure. Setup or cleanup
+errors stop the run. Invalid arguments exit with status 2.
