@@ -4,13 +4,13 @@
 
 accepted
 
-Updated 2026-07-04: EventCore now has nine published crates at 1.x, the
+Updated 2026-07-04: EventCore now has ten published crates at 1.x, the
 release workflow runs in GitHub Actions, and full lockstep versioning is the
 implemented policy.
 
 ## Context
 
-EventCore is a Rust workspace with nine published crates distributed via crates.io:
+EventCore is a Rust workspace with ten published crates distributed via crates.io:
 
 ```text
 eventcore/                    (main entry point - facade with re-exports)
@@ -20,6 +20,7 @@ eventcore-postgres/           (PostgreSQL adapter implementation)
 eventcore-sqlite/             (SQLite adapter implementation)
 eventcore-fs/                 (file-based, git-mergeable event store)
 eventcore-testing/            (test utilities and contract test suite)
+eventcore-check/              (offline application inspection and checks)
 eventcore-memory/             (in-memory storage for testing)
 eventcore-examples/           (published example and integration-test crate)
 ```
