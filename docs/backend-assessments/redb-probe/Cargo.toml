@@ -1,0 +1,13 @@
+[package]
+name = "probe248"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Keep the experimental dependencies out of the EventCore workspace.
+[workspace]
+
+[dependencies]
+redb = "=5.0.1"
+rusqlite = { version = "=0.44.0", features = ["bundled"] }
+tokio = { version = "1", features = ["rt", "time", "sync"] }

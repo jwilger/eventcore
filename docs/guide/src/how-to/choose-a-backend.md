@@ -153,8 +153,10 @@ The suite races appends on one shared store. It does not test independent
 connections to the same database, durability across a restart or leadership
 across processes; the table above records those differences.
 
-If none of the four fits, [Write an event store backend](custom-backend.md)
-shows how to build your own and hold it to the same suite.
+If none of the four fits, check the [candidate store assessments](https://github.com/jwilger/eventcore/tree/main/docs/backend-assessments)
+for experiments and known limitations. These are not supported adapters.
+[Write an event store backend](custom-backend.md) shows how to build your own
+and hold it to the same suite.
 
 [event-store]: custom-backend.md#implement-eventstore
 [event-reader]: https://docs.rs/eventcore-types/latest/eventcore_types/trait.EventReader.html
