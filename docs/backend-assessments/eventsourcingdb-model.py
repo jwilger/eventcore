@@ -64,6 +64,7 @@ def micros(ids, expr, repeats):
     return statistics.median(samples) * 1e6 / repeats
 
 
-for n in (1000, 25000, 1000000):
-    ids = list(range(n))
-    print(n, micros(ids, 'ids[-1] == last', 1000000), micros(ids, 'sum(1 for _ in ids)', 10))
+if __name__ == '__main__':
+    for n in (1000, 25000, 1000000):
+        ids = list(range(n))
+        print(n, micros(ids, 'ids[-1] == last', 1000000), micros(ids, 'sum(1 for _ in ids)', 10))
