@@ -6,7 +6,7 @@ superseded
 
 **Superseded by:** ADR-027 (Projector Poll and Retry Configuration) and ADR-026 (Subscription Table + Advisory Lock Coordination)
 
-> **Note:** This ADR is retained for historical context. ADR-027 captures the still-valid poll and event retry configuration. ADR-026 eliminated heartbeat configuration entirely by adopting session-scoped advisory locks on dedicated connections. See `docs/manual/01-introduction/04-architecture.md` for current authoritative guidance.
+> **Note:** This ADR is retained for historical context. ADR-027 captures the still-valid poll and event retry configuration. ADR-026 eliminated heartbeat configuration entirely by adopting session-scoped advisory locks on dedicated connections. See [Polling projections](../guide/src/reference/configuration.md#polling-projections) for current configuration guidance.
 
 ## Context
 

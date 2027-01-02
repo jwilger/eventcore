@@ -65,7 +65,6 @@ These trade-offs are acceptable because:
 
 - PostgreSQL and similar RDBMS systems are widely available and production-ready
 - Correctness is more important than raw throughput for most business operations
-- Performance is still adequate (current benchmarks: 25-50 ops/sec multi-stream)
 
 ## Consequences
 

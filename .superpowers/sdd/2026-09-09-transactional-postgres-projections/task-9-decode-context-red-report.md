@@ -1,5 +1,8 @@
 # Task 9 final-review remediation RED/GREEN report
 
+> **Historical report.** The file inventory retains the original documentation
+> paths. For current guidance, see [Transactional PostgreSQL projections](../../../docs/guide/src/how-to/postgres-transactional-projections.md).
+
 ## Scope
 
 This TDD increment addresses the two blocking final-review findings:

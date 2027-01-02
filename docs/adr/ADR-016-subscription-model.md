@@ -337,8 +337,7 @@ Associated types better express "backends that support coordination provide this
 - **ADR-002**: Event Store Trait Design (established EventSubscription as separate trait)
 - **ADR-003**: Type System Patterns for Domain Safety (type-safe APIs over strings)
 - **ADR-012**: Event Trait for Domain-First Design (StreamId as aggregate identity)
-- **ARCHITECTURE.md**: For detailed trait signatures, struct definitions, and implementation examples (this ADR documents WHY, ARCHITECTURE.md documents HOW)
-  - _Editor's note: a standalone `ARCHITECTURE.md` was never created; the architecture is now documented in `docs/manual/01-introduction/04-architecture.md`._
+- [Projections](../guide/src/concepts/projections.md): The current polling runner and `Projector` trait
 - **Martin Dilger "Understanding Event Sourcing"** Ch2-4: Projections and read models
 - **EventStoreDB subscription patterns**: Inspiration for query types and coordination model
 - **Kafka consumer groups**: Model for distributed subscription coordination

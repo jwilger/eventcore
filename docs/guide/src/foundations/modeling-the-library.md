@@ -39,10 +39,9 @@ which also opens a loan for them. While it is out, a second member places a
 hold. The copy comes back, which closes the first member's loan. Because a hold
 is waiting, the copy is reserved for the second member, who then borrows it.
 
-Its eight kinds of event are the result of the first two steps of the workshop
-described in the previous chapter. The steps that draw screens are skipped
-here: the library's only screen is a desk terminal, and each command below
-lists its inputs in place of one.
+The timeline contains eight kinds of event. The library's only screen is a
+desk terminal, so each command below lists its inputs in place of a screen
+sketch.
 
 ## Choosing the streams
 

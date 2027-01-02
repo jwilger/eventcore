@@ -348,7 +348,7 @@ docker stop library-postgres
 `run_projection` is deprecated on PostgreSQL. Overlapping appends or a clock
 difference between writers can make it permanently miss events, a limitation
 ([#67](https://github.com/jwilger/eventcore/issues/67)) that
-[Projections](../concepts/projections.md#ordering-and-the-postgresql-caveat)
+[What `run_projection` can miss](../how-to/postgres.md#what-run_projection-can-miss-here)
 explains. `eventcore::postgres` provides a second runner that closes the gap
 and commits each read-model update with its checkpoint in one transaction,
 which also removes the two-files problem above.

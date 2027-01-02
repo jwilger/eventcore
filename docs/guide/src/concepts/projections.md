@@ -79,7 +79,9 @@ shows how to combine them.
    before the first event.
 3. **Read a page.** It asks the store for up to 1,000 events of the
    projector's event type, positioned after the checkpoint. The page size is
-   fixed.
+   fixed. The runner logs and retries failed reads. A successful read resets
+   the failure count. See [Configuration](../reference/configuration.md#projectionconfig)
+   for retry limits and defaults.
 4. **Process the page** in position order. After each successful `apply` or
    explicit skip, the runner saves that position as the new checkpoint before
    moving to the next event.
@@ -118,22 +120,6 @@ A continuous run returns only on an error. It has no shutdown signal: to
 stop one you drop or abort its future.
 [Run projections in production](../how-to/projections-in-production.md#shut-down-gracefully)
 shows how to do that cleanly.
-
-### Configuration and defaults
-
-[Configuration reference](../reference/configuration.md#projectionconfig)
-lists every `ProjectionConfig` setting with its default. In both modes the
-runner logs a failed page read (the database was unreachable, say) and retries
-it after `poll_failure_backoff` (100 ms). `max_consecutive_poll_failures`
-allows five retries by default: the sixth consecutive failure ends the run
-with `ProjectionError::Failed`. A successful read resets the count. The same
-settings govern [checkpoint saves](#checkpoints-and-the-delivery-guarantee),
-with a separate count for each save.
-
-Import the [configuration values](../reference/configuration.md#value-types)
-from `eventcore`: `MaxConsecutiveFailures` for `max_consecutive_poll_failures`,
-`MaxRetryAttempts` for `event_retry_max_attempts` and `BackoffMultiplier` for
-`event_retry_backoff_multiplier`.
 
 ## Which events a projector receives
 
@@ -374,27 +360,12 @@ streams, such as an open-loans read model that takes a loan from `LoanOpened`
 in a member's stream and a title from `CopyAcquired` in a copy's stream,
 should cope with either arriving first.
 
-> **Deprecated on PostgreSQL:** `run_projection` can permanently miss events
-> ([#67]). A position there is a UUIDv7 that the writing process generates
-> from its own clock, inside its transaction and before the commit. The
-> projector reads in position order and resumes after its checkpoint. If
-> transaction A generates its IDs first and commits after transaction B, the
-> projector can apply B's events, save a checkpoint beyond A's positions, and
-> never read A's events once they become visible. No error is raised and the
-> read model is short by those events until it is rebuilt.
->
-> Appends to disjoint streams can overlap this way even in one process.
-> Appends sharing a stream take the same lock before generating their IDs,
-> but that lock cannot synchronize clocks. A host whose clock runs behind
-> generates positions that sort below events another host committed seconds
-> earlier, so its events can land behind the checkpoint even when no two
-> transactions overlapped, and events of a single stream can be delivered out
-> of version order.
->
-> The legacy runner warns at startup, not when a particular event is missed.
-> Waiting for the writers to stop does not repair an existing checkpoint.
+> **Deprecated on PostgreSQL:** `run_projection` can **permanently miss events
+> without reporting an error** ([#67]). UUID positions are assigned before
+> commit. [Overlapping appends or differences between writers' clocks](../how-to/postgres.md#what-run_projection-can-miss-here)
+> can put an event behind an existing checkpoint.
 > [Move to the transactional runner](../how-to/postgres-transactional-projections.md#move-from-run_projection)
-> by replaying into an empty model. The two positions are not interchangeable.
+> by replaying into an empty model. The checkpoints are not interchangeable.
 
 ## Rebuilding a read model
 

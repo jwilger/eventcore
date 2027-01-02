@@ -320,21 +320,24 @@ event store has already migrated the same schema, you need not do it again.
 ### What `run_projection` can miss here
 
 `run_projection` orders events by `event_id`, a UUIDv7 that the store
-generates before the transaction commits. With concurrent writers, a
-transaction that generates its identifiers early and commits late can land
-behind a checkpoint that has already moved past it, and the projector never
-sees its events. Even sequential writes to one stream can do this when the
-second writer's clock runs behind the first writer's. A fresh UUID-ordered
-scan can then return version 2 before version 1. `read_stream` still reads
-by version. [Replaying with `from_beginning()`](projections-in-production.md#rebuild-in-place)
+generates before the transaction commits. Appends to disjoint streams can
+overlap even in one process. If A gets its IDs before B but commits after B,
+the projector can checkpoint B while A is still invisible. When A commits,
+its events sort behind the checkpoint and the projector silently skips them.
+Stopping the writers does not repair that checkpoint.
+
+Appends sharing a stream take the same lock before generating IDs, but the
+lock cannot synchronize writers' clocks. Even sequential writes can land
+out of order if the second writer's clock runs behind the first writer's.
+A fresh UUID-ordered scan can then return version 2 before version 1.
+`read_stream` still reads by version.
+[Replaying with `from_beginning()`](projections-in-production.md#rebuild-in-place)
 skips the legacy checkpoint load but does not change UUID order or reset
 transactional progress.
 
-The startup warning is not a detector for missed events ([#67]);
-[Projections](../concepts/projections.md#ordering-and-the-postgresql-caveat)
-describes the window. This differs from a selected event that fails to
-decode: by default, that [stops the run](projections-in-production.md#when-the-event-cannot-be-decoded)
-before the checkpoint advances past it.
+The startup warning does not detect missed events ([#67]). By contrast,
+a selected event that fails to decode [stops the run](projections-in-production.md#when-the-event-cannot-be-decoded)
+by default, before the checkpoint advances past it.
 
 If a read model must not miss an event, project it with
 [transactional projections](postgres-transactional-projections.md), which

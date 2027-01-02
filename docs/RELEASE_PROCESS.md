@@ -35,20 +35,20 @@ This ensures reliable, automated releases without manual intervention while main
 
 release-plz automatically determines and uses the correct publishing order based on the dependency graph. It handles the topological sorting internally, ensuring packages are always published in the correct order.
 
-**The dependency graph (automatically handled by release-plz):**
+**One valid publication order**, including optional dependencies:
 
 1. `eventcore-types` (no internal dependencies - shared types)
 2. `eventcore-macros` (no internal dependencies - proc macros)
-3. `eventcore` (depends on eventcore-types and eventcore-macros)
-4. `eventcore-testing` (depends on eventcore-types - testing utilities)
-5. `eventcore-memory` (depends on eventcore-types)
-6. `eventcore-postgres` (depends on eventcore-types)
-7. `eventcore-sqlite` (depends on eventcore-types)
-8. `eventcore-fs` (depends on eventcore-types)
-9. `eventcore-examples` (published example/test crate)
+3. `eventcore-memory` (depends on eventcore-types)
+4. `eventcore-postgres` (depends on eventcore-types)
+5. `eventcore-sqlite` (depends on eventcore-types)
+6. `eventcore-fs` (depends on eventcore-types)
+7. `eventcore` (depends on eventcore-types, with optional macros and adapters)
+8. `eventcore-testing` (depends on eventcore, eventcore-types and eventcore-memory)
+9. `eventcore-examples` (workspace dependencies are for tests only)
 10. `eventcore-check` (experimental; depends on eventcore, eventcore-types and eventcore-memory)
 
-**Note:** All ten crates above are published to crates.io. The internal runnable/tooling crates (`eventcore-demo`, `eventcore-bench`, `eventcore-stress`) set `publish = false` and are not published.
+**Note:** All ten crates above are published to crates.io. The four internal crates (`eventcore-demo`, `eventcore-bench`, `eventcore-stress`, `eventcore-model-contract-fixture`) set `publish = false` and are not published.
 
 release-plz publishes crates in dependency order and retries transient failures with exponential backoff (3 attempts). There is no fixed inter-crate delay in the workflow.
 
@@ -104,11 +104,6 @@ cargo publish
 cd ..
 # Wait for crates.io to index the package
 
-cd eventcore-testing
-cargo publish
-cd ..
-# Wait for crates.io to index the package
-
 cd eventcore-memory
 cargo publish
 cd ..
@@ -130,6 +125,11 @@ cd ..
 # Wait for crates.io to index the package
 
 cd eventcore
+cargo publish
+cd ..
+# Wait for crates.io to index the package
+
+cd eventcore-testing
 cargo publish
 cd ..
 
@@ -196,6 +196,8 @@ cargo owner --list eventcore-types
 cargo owner --list eventcore-testing
 cargo owner --list eventcore-sqlite
 cargo owner --list eventcore-fs
+cargo owner --list eventcore-examples
+cargo owner --list eventcore-check
 ```
 
 ### Credential Rotation

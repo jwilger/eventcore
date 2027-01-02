@@ -1,5 +1,8 @@
 # Task 8 report: facade API, documentation, and isolated-pool example
 
+> **Historical report.** The recorded commands retain the original documentation
+> paths. For current guidance, see [Transactional PostgreSQL projections](../../../docs/guide/src/how-to/postgres-transactional-projections.md).
+
 ## Files changed
 
 - `eventcore/tests/postgres_transactional_projection_api_test.rs` — consumer-facing PostgreSQL

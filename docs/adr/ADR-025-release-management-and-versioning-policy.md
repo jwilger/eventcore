@@ -4,13 +4,12 @@
 
 accepted
 
-Updated 2026-07-04: EventCore now has ten published crates at 1.x, the
-release workflow runs in GitHub Actions, and full lockstep versioning is the
-implemented policy.
+The ten published crates share one version. GitHub Actions runs the
+[release workflow](../RELEASE_PROCESS.md).
 
 ## Context
 
-EventCore is a Rust workspace with ten published crates distributed via crates.io:
+EventCore distributes ten workspace crates via crates.io:
 
 ```text
 eventcore/                    (main entry point - facade with re-exports)
@@ -20,9 +19,9 @@ eventcore-postgres/           (PostgreSQL adapter implementation)
 eventcore-sqlite/             (SQLite adapter implementation)
 eventcore-fs/                 (file-based, git-mergeable event store)
 eventcore-testing/            (test utilities and contract test suite)
-eventcore-check/              (offline application inspection and checks)
 eventcore-memory/             (in-memory storage for testing)
 eventcore-examples/           (published example and integration-test crate)
+eventcore-check/              (experimental scenario checker library and CLI)
 ```
 
 These crates have complex interdependencies defined by ADR-022's feature flag architecture:
@@ -37,7 +36,8 @@ eventcore → eventcore-macros (via feature flag)
 eventcore-postgres → eventcore-types
 eventcore-sqlite → eventcore-types
 eventcore-fs → eventcore-types
-eventcore-testing → eventcore-types
+eventcore-testing → eventcore, eventcore-memory, eventcore-types
+eventcore-check → eventcore, eventcore-memory, eventcore-types (via feature flags)
 eventcore-memory → eventcore-types
 eventcore-examples → workspace crates (dev-dependencies for published examples)
 ```
@@ -55,9 +55,8 @@ eventcore-examples → workspace crates (dev-dependencies for published examples
 9. **GitHub Release Expectations**: Rust ecosystem conventions include GitHub releases with change summaries linking to crates.io
 10. **Nix Development Environment**: Pinned toolchains in `nix develop` mean release tooling must work within Nix shell constraints
 
-**Current State (updated 2026-07-04):**
+**Current implementation:**
 
-- All published workspace crates are synchronized to version 1.0.1 (latest release as of 2026-06-15)
 - Version bumping, changelog updates, crate publication, git tags, and GitHub releases are handled by release-plz through GitHub Actions
 - The root `[workspace.package] version` is the single source of truth for published crate versions
 - Version skew previously occurred (eventcore 0.1.8 while dependencies at 0.1.0), which remains the failure mode this ADR prevents
@@ -99,12 +98,7 @@ Initial ADR proposed lockstep major/minor with independent patches. Implementati
 - PR must pass ALL CI quality gates before merge eligibility
 
 **Phase 2: Publish to crates.io (on release PR merge)**
-- release-plz publishes crates in dependency order:
-  1. eventcore-types (no EventCore dependencies)
-  2. eventcore-macros (proc macros)
-  3. eventcore-testing, eventcore-memory, eventcore-postgres, eventcore-sqlite, eventcore-fs (depend on eventcore-types)
-  4. eventcore (depends on types, macros, and optional adapters via feature flags)
-  5. eventcore-examples (published example and integration-test crate)
+- release-plz publishes the crates in [dependency order](#4-dependency-order-publication)
 - Creates GitHub release with combined changelog
 - Tags repository with release version
 
@@ -122,14 +116,13 @@ Use release-plz for automation because:
 Publication SHALL follow dependency graph order to prevent "missing dependency version" errors:
 
 ```text
-Step 1: eventcore-types
+Step 1: eventcore-types, eventcore-macros
   ↓
-Step 2: eventcore-macros, eventcore-postgres, eventcore-sqlite, eventcore-fs,
-        eventcore-testing, eventcore-memory (parallel where dependency-safe)
+Step 2: eventcore-postgres, eventcore-sqlite, eventcore-fs, eventcore-memory
   ↓
 Step 3: eventcore
   ↓
-Step 4: eventcore-examples
+Step 4: eventcore-testing, eventcore-check, eventcore-examples
 ```
 
 ### 5. Failure Handling
@@ -248,10 +241,10 @@ crates.io validates dependencies at publish time. If we publish:
 3. Publish fails: "dependency eventcore-postgres 0.2.1 not found"
 
 **Solution:**
-Publish bottom-up (dependencies before dependents):
-- eventcore-types first (depends on nothing in workspace)
-- Adapters second (depend only on eventcore-types)
-- eventcore last (depends on adapters via feature flags)
+Publish dependencies before dependents, including optional feature dependencies.
+For example, publish `eventcore-postgres` before `eventcore`, then `eventcore-testing`.
+The order in section 4 is one valid sequence, not a requirement to serialize
+independent packages. `eventcore-examples` uses workspace crates only in tests.
 
 ### Why Retry Logic with Exponential Backoff?
 

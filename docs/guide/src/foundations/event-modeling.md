@@ -248,51 +248,10 @@ fields, supplied by whoever issues the command, which is why `LendCopy` carries
 `today`; [Commands](event-sourcing.md#commands) gives the reason the decision
 does not read the clock itself.
 
-## How a workshop proceeds
-
-An event model is normally built by a group, in a room or on a shared
-whiteboard, with the people who know the business working alongside those who
-will build it. The method gives the work seven steps:
-
-1. Brainstorm events.
-2. Arrange the plot.
-3. Sketch the storyboard.
-4. Identify inputs.
-5. Identify outputs.
-6. Organize the events into lanes.
-7. Elaborate scenarios.
-
-The first two steps produce the timeline. Everyone writes down things that
-happen in the system, in the past tense, without worrying about order or
-duplicates; the only test is that each one is a fact the system would record.
-The group then arranges the events in the order the story needs them and reads
-the sequence aloud to check that it makes sense. Starting from events keeps the
-conversation on what happens in the business, which everyone in the room can
-judge.
-
-Steps 3 to 5 build the upper lanes from that spine. Rough screens go above the
-timeline to show where each piece of information is displayed and where it is
-entered. Connecting a screen down to the events it leads to requires a command,
-which makes explicit what the user supplies. Connecting events back up to a
-screen requires a read model, which makes explicit what each screen needs to be
-told.
-
-Step 6 sorts the events into lanes for the parts of the system that can be
-owned and changed independently. The method calls this applying Conway's law,
-the observation that a system's structure follows the structure of the teams
-that build it, so the lanes are drawn to match how the work is divided. The
-library is small enough to need one events lane. The lanes can suggest kinds of
-stream, but no step decides which stream an event is stored in or whether one
-act must be recorded in two streams. That decision belongs to event sourcing,
-and the next chapter makes it for the library under
-[Choosing the streams](modeling-the-library.md#choosing-the-streams).
-
-Step 7 gives each command and each read model its specification, including the
-scenarios in which a command is refused. This is where rules that were only
-spoken get written down, and it is the step most likely to send the group
-backwards: writing a scenario often reveals a missing event or a field with no
-source. The steps are therefore rarely performed once in strict sequence, and
-the completeness check runs throughout and over the whole model at the end.
+Teams usually start with the events and work back to the screens, commands
+and read models. Writing a scenario often sends the team back to add a
+missing event or find a source for a field. Even a complete model leaves
+open [which streams hold the events](modeling-the-library.md#choosing-the-streams).
 
 ## Why it pairs with event sourcing
 

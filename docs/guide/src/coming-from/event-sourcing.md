@@ -328,23 +328,13 @@ records it in both;
 [Design guidelines](../concepts/design-guidelines.md#record-each-fact-once-in-the-stream-whose-decisions-need-it)
 says when.
 
-**Collapse a saga into one command when its only job is consistency between
-streams in one store.** The signs are a reserve, confirm and compensate
-sequence, and intermediate events such as `LoanRequested` that nobody in the
-business asked for. The streams must be few, and known when the command is
-built or discoverable from the first one.
-
-**Keep sagas and process managers for processes that span time or systems.**
-Waiting for a due date, calling a payment provider and notifying an unbounded
-set of members are what those patterns are for, and a wider command is the
-wrong tool. EventCore has no type for one. You build it as an automation: a
-projector keeps a to-do read model, which is where a process manager's state
-goes, and a loop issues an idempotent command for each item.
-[Automations](../tutorial/06-automations.md) builds one,
-[Run automations in production](../how-to/automations.md) covers running one,
-and
-[Design guidelines](../concepts/design-guidelines.md#choose-between-one-command-and-an-automation)
-gives the test for choosing between one command and an automation.
+**Reconsider each saga.** If reserve, confirm and compensate serve only to
+keep a few discoverable streams in one store consistent, use
+[one command](../concepts/design-guidelines.md#choose-between-one-command-and-an-automation).
+An intermediate event such as `LoanRequested` that nobody in the business
+needs is a clue. For work spanning time or systems, keep the process manager
+as an [automation](../tutorial/06-automations.md). Its to-do read model holds
+the process state. See [Run automations in production](../how-to/automations.md).
 
 **Import existing events by appending them.** There is no import tool. Write
 the history through a command that records what it is given, or through

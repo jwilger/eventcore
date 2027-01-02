@@ -1,5 +1,10 @@
 # Technical Requirements Analysis: EventCore
 
+> **Historical analysis (2025-10-12).** This Phase 1 document records the original
+> requirements. Its performance claims and roadmap do not describe current guarantees
+> or plans. For EventCore today, see the [guide introduction](guide/src/introduction.md)
+> and [crate reference](guide/src/reference/crates.md).
+
 **Document Version:** 1.0
 **Date:** 2025-10-12
 **Project:** EventCore

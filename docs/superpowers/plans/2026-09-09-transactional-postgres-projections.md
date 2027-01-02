@@ -1,5 +1,9 @@
 # Transactional PostgreSQL Projections Implementation Plan
 
+**Historical plan.** The instructions, commands, and paths below reflect the
+repository at the time. For current guarantees and migration guidance, see
+[Transactional PostgreSQL projections](../../guide/src/how-to/postgres-transactional-projections.md).
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Deliver an additive PostgreSQL projection facility that provides lossless ordered delivery, same-transaction read-model effects and progress, session-fenced single-writer execution, explicit failures, reset/replay, reusable contract tests, documentation, and a reviewed pull request.
