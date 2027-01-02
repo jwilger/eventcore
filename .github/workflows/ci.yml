@@ -28,7 +28,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - uses: dorny/paths-filter@v3
+      # dorny/paths-filter v4.0.3 (Node 24)
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d
         id: filter
         with:
           filters: |
@@ -497,7 +498,11 @@ jobs:
   pages:
     name: Deploy guide
     needs: [gate, guide]
+    # The default success() also checks skipped ancestors such as mutation.
+    # The gate decides which skips are acceptable; require the book itself too.
     if: >-
+      !cancelled() && needs.gate.result == 'success' &&
+      needs.guide.result == 'success' &&
       github.repository == 'jwilger/eventcore' &&
       github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
