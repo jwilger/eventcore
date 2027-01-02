@@ -7,7 +7,7 @@ projection that builds a read model, all through the stable API an
 application would use. The crate is not published, and nothing depends on it.
 
 The guide's
-[tutorial](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/tutorial/01-first-command.md)
+[tutorial](https://jwilger.github.io/eventcore/tutorial/01-first-command.html)
 teaches the same ideas step by step with a different domain, a lending
 library. Read the tutorial to learn EventCore, and this crate to see a
 complete program in one place.
@@ -88,7 +88,7 @@ older accounts out of the new, empty history.
 The demo uses the legacy runner, deprecated on PostgreSQL. It emits a
 tracing warning, which the demo does not display. Its UUID cursor can miss
 events if writes overlap or clocks differ. For a
-production PostgreSQL read model, use the [transactional runner](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres-transactional-projections.md).
+production PostgreSQL read model, use the [transactional runner](https://jwilger.github.io/eventcore/how-to/postgres-transactional-projections.html).
 
 ### Domain types
 
@@ -131,9 +131,9 @@ checks the CLI report across two runs in an isolated schema.
 
 ## Further reading
 
-- [One decision, two streams](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/tutorial/03-multi-stream.md)
+- [One decision, two streams](https://jwilger.github.io/eventcore/tutorial/03-multi-stream.html)
   explains the multi-stream write that `Transfer` relies on.
-- [Run on PostgreSQL](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres.md)
+- [Run on PostgreSQL](https://jwilger.github.io/eventcore/how-to/postgres.html)
   covers the backend this demo uses.
 - [`eventcore-examples/tests/experimental_modeling_test.rs`](../eventcore-examples/tests/experimental_modeling_test.rs)
   models a bank transfer with the experimental modeling layer, for comparison

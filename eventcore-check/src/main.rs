@@ -36,7 +36,7 @@
 //! The program runs the design check only. Comparing a model with code and
 //! running its scenarios need the library and bound Rust types; see the
 //! `eventcore_check` crate documentation and
-//! [Checking scenarios with eventcore-check](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/experimental/eventcore-check.md).
+//! [Checking scenarios with eventcore-check](https://jwilger.github.io/eventcore/experimental/eventcore-check.html).
 
 use std::collections::BTreeMap;
 use std::path::Path;

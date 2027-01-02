@@ -157,6 +157,18 @@ jobs:
       - name: Build the guide
         run: mdbook build docs/guide
 
+      - name: Check package READMEs and rendered guide links
+        run: python3 scripts/check-guide-entrypoints.py
+
+      # actions/upload-pages-artifact v5.0.1
+      - uses: >-
+          actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf
+        if: >-
+          github.repository == 'jwilger/eventcore' &&
+          github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          path: target/book
+
   rustdoc:
     name: Rustdoc
     needs: changes
@@ -481,3 +493,32 @@ jobs:
           done
 
           echo "All required jobs passed or were intentionally skipped."
+
+  pages:
+    name: Deploy guide
+    needs: [gate, guide]
+    if: >-
+      github.repository == 'jwilger/eventcore' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+      contents: read
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency: github-pages
+    steps:
+      - name: Check that this build still represents main
+        id: current
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tip=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          echo "sha=$tip" >> "$GITHUB_OUTPUT"
+      # actions/deploy-pages v5.0.1
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346
+        id: deployment
+        if: steps.current.outputs.sha == github.sha

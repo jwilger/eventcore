@@ -107,7 +107,7 @@
 //!
 //! # Further reading
 //!
-//! [Choose a backend](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/choose-a-backend.md) compares this store with
+//! [Choose a backend](https://jwilger.github.io/eventcore/how-to/choose-a-backend.html) compares this store with
 //! the SQLite, PostgreSQL and file backends and lists where their behavior
 //! differs.
 

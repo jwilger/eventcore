@@ -12,7 +12,7 @@ Commands on different streams commit concurrently, commands on the same
 stream queue inside the server, and only one session at a time holds the
 lock for a given projector. Installing the transactional projection source changes the first
 of these: every append then queues briefly on one shared row.
-[Choose a backend](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/choose-a-backend.md)
+[Choose a backend](https://jwilger.github.io/eventcore/how-to/choose-a-backend.html)
 compares it with the other stores.
 
 ## Depending on it
@@ -60,8 +60,8 @@ store is `Clone`, and a clone shares the pool.
 **`eventcore::run_projection` is deprecated on PostgreSQL.** Its UUID
 checkpoint in `eventcore_subscription_versions` can permanently miss events
 when writes overlap or writers' clocks differ, even on one stream. It warns
-at startup, not when an event is missed. Use [transactional projections](#transactional-projections)
-and [replay into an empty model](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres-transactional-projections.md#move-from-run_projection)
+at startup, not when an event is missed. Use [transactional projections](https://jwilger.github.io/eventcore/how-to/postgres-transactional-projections.html)
+and [replay into an empty model](https://jwilger.github.io/eventcore/how-to/postgres-transactional-projections.html#move-from-run_projection)
 instead of copying a legacy checkpoint.
 
 Stop legacy 3.1.0 runners before upgrading: they use a different advisory
@@ -105,7 +105,7 @@ queries, build the pool yourself and pass it to
   owner before serving traffic. Stop old migrators and back up first. In the
   schema containing `eventcore_events`, EventCore adopts matching legacy
   versions 1–7 without deleting them from `_sqlx_migrations`. Follow the
-  [upgrade steps](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres.md#upgrade-a-310-database)
+  [upgrade steps](https://jwilger.github.io/eventcore/how-to/postgres.html#upgrade-a-310-database)
   before reusing that ledger for application migrations.
 - After migrating from 3.1.0, triggers reject `TRUNCATE` as well as updates
   and deletes of stored events. They protect against mistakes, not a table
@@ -114,7 +114,7 @@ queries, build the pool yourself and pass it to
   `DELETE` and `TRUNCATE` grants on that table. The version trigger no longer
   takes a row lock, so appending needs no `UPDATE` privilege.
 
-[Run on PostgreSQL](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres.md)
+[Run on PostgreSQL](https://jwilger.github.io/eventcore/how-to/postgres.html)
 gives the exact grants, explains how to size the pool, and lists the errors
 this backend produces.
 
@@ -141,7 +141,7 @@ event, which blocks every command and every read until it finishes. On a
 store with data in it, rehearse the migration and run it in a maintenance
 window.
 
-[Project transactionally in PostgreSQL](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres-transactional-projections.md)
+[Project transactionally in PostgreSQL](https://jwilger.github.io/eventcore/how-to/postgres-transactional-projections.html)
 walks through the setup, a complete projector, batch and continuous runs,
 error handling, and reset and replay.
 

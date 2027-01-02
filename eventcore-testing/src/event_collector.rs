@@ -71,7 +71,7 @@ impl<E> EventCollector<E> {
     /// after the saved checkpoint, even with fresh storage. Use the same event
     /// type and selection for each run. Use `"event-collector"` to resume a
     /// compatible 3.1.0 checkpoint. Old file-store positions instead require
-    /// a [rebuild](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/file-store.md#recover-a-file-projection).
+    /// a [rebuild](https://jwilger.github.io/eventcore/how-to/file-store.html#recover-a-file-projection).
     pub fn named(name: impl Into<String>, storage: Arc<Mutex<Vec<E>>>) -> Self {
         Self {
             name: name.into(),

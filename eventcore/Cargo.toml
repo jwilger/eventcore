@@ -6,6 +6,7 @@ rust-version.workspace = true
 description = "Type-driven event sourcing library for Rust with atomic multi-stream commands"
 license.workspace = true
 repository.workspace = true
+readme = "README.md"
 
 [lints]
 workspace = true

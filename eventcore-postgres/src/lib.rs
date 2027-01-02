@@ -132,7 +132,7 @@
 //! With the event table present, the first migration adopts legacy versions 1–7
 //! from `_sqlx_migrations`, checking success and checksums. It leaves that table
 //! intact. Before reusing it for application migrations, archive and remove only
-//! verified EventCore rows (see [upgrade instructions](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres.md)).
+//! verified EventCore rows (see [upgrade instructions](https://jwilger.github.io/eventcore/how-to/postgres.html)).
 //! The transactional projection runner adds tables through
 //! [migrations of its own](projections#setup).
 //!
@@ -213,10 +213,10 @@
 //!
 //! # Further reading
 //!
-//! - [Run on PostgreSQL](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres.md): migrations, the restricted
+//! - [Run on PostgreSQL](https://jwilger.github.io/eventcore/how-to/postgres.html): migrations, the restricted
 //!   role, pool sizing and failure modes.
-//! - [Project transactionally in PostgreSQL](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres-transactional-projections.md).
-//! - [Choose a backend](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/choose-a-backend.md).
+//! - [Project transactionally in PostgreSQL](https://jwilger.github.io/eventcore/how-to/postgres-transactional-projections.html).
+//! - [Choose a backend](https://jwilger.github.io/eventcore/how-to/choose-a-backend.html).
 
 // The migration macro expands to absolute `::sqlx::migrate` paths. Point
 // those at the same SQLx core without enabling the facade's cross-driver

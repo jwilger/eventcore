@@ -2,7 +2,7 @@
 //!
 //! This crate has no API: its library target is empty, and nothing depends on
 //! it. What it holds is in its `tests/` directory. Every Rust listing in the
-//! [EventCore guide](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/SUMMARY.md)
+//! [EventCore guide](https://jwilger.github.io/eventcore/)
 //! is included from a test file, between `ANCHOR` comments, so the code a
 //! reader sees in the book is code that compiles against the current API and
 //! passes its tests. Nearly all of those files are there; two listings in the
@@ -17,12 +17,12 @@
 //!
 //! | Test target | Backs |
 //! | --- | --- |
-//! | [`library`](https://github.com/jwilger/eventcore/tree/main/eventcore-examples/tests/library) | The [tutorial](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/tutorial/01-first-command.md). It is the crate the tutorial's reader builds, one module per file the reader writes. |
-//! | [`guide_concepts`](https://github.com/jwilger/eventcore/tree/main/eventcore-examples/tests/guide_concepts) | The Concepts chapters, starting with [Streams and consistency boundaries](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/streams.md). |
-//! | [`guide_backends`](https://github.com/jwilger/eventcore/tree/main/eventcore-examples/tests/guide_backends) | The backend how-to guides: PostgreSQL, transactional projections, SQLite, the file store, and [writing a backend](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/custom-backend.md). |
-//! | [`guide_howto`](https://github.com/jwilger/eventcore/tree/main/eventcore-examples/tests/guide_howto) | The remaining how-to guides: schema evolution, web handlers, observability, projections and automations in production, and [testing for conflicts and failures](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/testing-failures.md). |
-//! | [`guide_coming_from`](https://github.com/jwilger/eventcore/tree/main/eventcore-examples/tests/guide_coming_from) | [EventCore for event sourcers](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/coming-from/event-sourcing.md), [EventCore for event modelers](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/coming-from/event-modeling.md) and the design guidelines. |
-//! | [`guide_experimental`](https://github.com/jwilger/eventcore/tree/main/eventcore-examples/tests/guide_experimental) | The [experimental features](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/experimental/overview.md): the modeling layer and `eventcore-check`. |
+//! | [`library`](https://github.com/jwilger/eventcore/tree/main/eventcore-examples/tests/library) | The [tutorial](https://jwilger.github.io/eventcore/tutorial/01-first-command.html). It is the crate the tutorial's reader builds, one module per file the reader writes. |
+//! | [`guide_concepts`](https://github.com/jwilger/eventcore/tree/main/eventcore-examples/tests/guide_concepts) | The Concepts chapters, starting with [Streams and consistency boundaries](https://jwilger.github.io/eventcore/concepts/streams.html). |
+//! | [`guide_backends`](https://github.com/jwilger/eventcore/tree/main/eventcore-examples/tests/guide_backends) | The backend how-to guides: PostgreSQL, transactional projections, SQLite, the file store, and [writing a backend](https://jwilger.github.io/eventcore/how-to/custom-backend.html). |
+//! | [`guide_howto`](https://github.com/jwilger/eventcore/tree/main/eventcore-examples/tests/guide_howto) | The remaining how-to guides: schema evolution, web handlers, observability, projections and automations in production, and [testing for conflicts and failures](https://jwilger.github.io/eventcore/how-to/testing-failures.html). |
+//! | [`guide_coming_from`](https://github.com/jwilger/eventcore/tree/main/eventcore-examples/tests/guide_coming_from) | [EventCore for event sourcers](https://jwilger.github.io/eventcore/coming-from/event-sourcing.html), [EventCore for event modelers](https://jwilger.github.io/eventcore/coming-from/event-modeling.html) and the design guidelines. |
+//! | [`guide_experimental`](https://github.com/jwilger/eventcore/tree/main/eventcore-examples/tests/guide_experimental) | The [experimental features](https://jwilger.github.io/eventcore/experimental/overview.html): the modeling layer and `eventcore-check`. |
 //!
 //! The other files in `tests/` are integration tests of the workspace that
 //! the guide does not include. `doc_accuracy_test` is the guard that fails

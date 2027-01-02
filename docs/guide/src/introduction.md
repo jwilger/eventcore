@@ -76,7 +76,9 @@ database, and a file store keeps them in files that can be merged with git.
 They differ in more than where the events go;
 [Choose a backend](how-to/choose-a-backend.md) compares them.
 
-This book describes the development version after 3.1.0. You can select any
+This book tracks `main` after 3.1.0. There is one site, not a separate book
+for each release. For the API of a released version, use the version selector
+on [docs.rs](https://docs.rs/eventcore). You can select any
 of the four stores with a [feature of `eventcore`](reference/crates.md#which-crates-to-depend-on):
 `memory`, `sqlite`, `postgres` or `fs`. No store is enabled by default.
 

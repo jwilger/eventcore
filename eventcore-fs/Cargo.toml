@@ -6,6 +6,7 @@ rust-version.workspace = true
 description = "File-based, git-mergeable event store adapter for EventCore"
 license.workspace = true
 repository.workspace = true
+readme = "README.md"
 
 [lints]
 workspace = true

@@ -216,9 +216,9 @@
 //!
 //! # Further reading
 //!
-//! [Store events in files and merge with git](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/file-store.md) walks
+//! [Store events in files and merge with git](https://jwilger.github.io/eventcore/how-to/file-store.html) walks
 //! through the git workflow, startup checks and projections after a merge.
-//! [Choose a backend](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/choose-a-backend.md) compares the four
+//! [Choose a backend](https://jwilger.github.io/eventcore/how-to/choose-a-backend.html) compares the four
 //! backends.
 
 mod config;

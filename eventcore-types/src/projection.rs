@@ -31,7 +31,7 @@ pub struct FailureContext<'a, E> {
 /// [`Projector::on_error`] returns one of these each time `apply` fails. The
 /// descriptions below are what `run_projection` in the `eventcore` crate does
 /// with each answer. The guide section
-/// [When `apply` fails](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/projections.md#when-apply-fails)
+/// [When `apply` fails](https://jwilger.github.io/eventcore/concepts/projections.html#when-apply-fails)
 /// discusses how to choose.
 ///
 /// # Examples
@@ -232,7 +232,7 @@ pub enum DecodeFailureStrategy {
 /// shared handle, as below.
 ///
 /// The guide chapter
-/// [Projections](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/projections.md)
+/// [Projections](https://jwilger.github.io/eventcore/concepts/projections.html)
 /// describes a run step by step, including the known defects that can leave a
 /// read model incomplete.
 ///
@@ -827,7 +827,7 @@ impl EventFilter {
 /// The `backend_contract_tests!` macro in `eventcore-testing` checks ordering
 /// across streams, resumption after a position, prefix and pattern filtering,
 /// and the page limit. The guide chapter
-/// [Write an event store backend](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/custom-backend.md)
+/// [Write an event store backend](https://jwilger.github.io/eventcore/how-to/custom-backend.html)
 /// walks through an implementation.
 ///
 /// `&T` implements the trait whenever `T` does.

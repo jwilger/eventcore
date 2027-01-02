@@ -62,9 +62,9 @@
 //! to the experimental macros.
 //!
 //! [EventCore]: https://docs.rs/eventcore
-//! [What experimental means]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/experimental/overview.md
-//! [Streams and consistency boundaries]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/streams.md
-//! [The modeling layer and model check]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/experimental/modeling.md
+//! [What experimental means]: https://jwilger.github.io/eventcore/experimental/overview.html
+//! [Streams and consistency boundaries]: https://jwilger.github.io/eventcore/concepts/streams.html
+//! [The modeling layer and model check]: https://jwilger.github.io/eventcore/experimental/modeling.html
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;

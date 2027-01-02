@@ -10,7 +10,7 @@ Choose this backend for a desktop or command-line application, an embedded
 device, or a service that runs as a single process. There is no server to
 operate. Every operation takes the same connection in turn, so commands on
 unrelated streams still commit one at a time.
-[Choose a backend](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/choose-a-backend.md)
+[Choose a backend](https://jwilger.github.io/eventcore/how-to/choose-a-backend.html)
 compares it with the other stores.
 
 ## Depending on it
@@ -23,8 +23,10 @@ Most applications do not name this crate. They enable the `sqlite` feature of
 eventcore = { version = "3.1", features = ["sqlite"] }
 ```
 
-Use `sqlite-encryption` instead for SQLCipher. To link a system SQLite
-library rather than the bundled one, depend on `eventcore-sqlite` directly.
+For SQLCipher on 3.1.0, depend directly on `eventcore-sqlite` with its
+`encryption` feature. On `main`, you can instead enable `sqlite-encryption`
+on `eventcore`. To link a system SQLite library rather than the bundled one,
+depend on `eventcore-sqlite` directly.
 
 ## Usage
 
@@ -57,11 +59,11 @@ projector leadership per database file or private in-memory store.
 | `bundled`    | on      | Compiles SQLite from source and links it statically, so the target machine needs no SQLite library and the build machine needs a C compiler   |
 | `encryption` | off     | Compiles SQLCipher with a vendored OpenSSL, so that `SqliteConfig::encryption_key` takes effect. The build machine also needs `make` and Perl |
 
-To encrypt a new database, enable `sqlite-encryption` on `eventcore` (or
-`encryption` on this crate) and supply a key in `SqliteConfig`. Without a
-key the database remains plain even in a SQLCipher build.
+To encrypt a new database, enable SQLCipher as described above and supply a
+key in `SqliteConfig`. Without a key the database remains plain even in a
+SQLCipher build.
 
-With a key, `SqliteEventStore::new` and `SqliteCheckpointStore::new` check
+Unlike 3.1.0, when given a key, `SqliteEventStore::new` and `SqliteCheckpointStore::new` check
 `PRAGMA cipher_version` and fail with `SqliteEventStoreError::ConnectionFailed`
 if SQLCipher is absent. Opening an existing plain database with a key does
 not encrypt it in place.
@@ -128,7 +130,7 @@ included, must agree on the `libsqlite3-sys` version.
   events, even on other connections. They prevent accidental changes. Anyone
   who can rewrite the file can remove them, so restrict file access too.
 
-[Run on SQLite](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/sqlite.md)
+[Run on SQLite](https://jwilger.github.io/eventcore/how-to/sqlite.html)
 covers write-ahead logging and the files on disk, key handling, the
 concurrency model and projections.
 

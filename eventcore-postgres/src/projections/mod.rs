@@ -193,7 +193,7 @@
 //! lines may not accept the same transaction type.
 //!
 //! The guide chapter
-//! [Project transactionally in PostgreSQL](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres-transactional-projections.md)
+//! [Project transactionally in PostgreSQL](https://jwilger.github.io/eventcore/how-to/postgres-transactional-projections.html)
 //! walks through a deployment.
 
 pub use eventcore_types::{

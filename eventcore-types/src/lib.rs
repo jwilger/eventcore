@@ -120,15 +120,15 @@
 //!
 //! # Where to read more
 //!
-//! The [EventCore guide](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/SUMMARY.md)
+//! The [EventCore guide](https://jwilger.github.io/eventcore/)
 //! teaches the library from first principles. For the items in this crate,
 //! the most relevant chapters are
-//! [Streams and consistency boundaries](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/streams.md),
-//! [How a command executes](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/command-execution.md),
-//! [Projections](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/projections.md),
-//! [Errors](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/errors.md)
+//! [Streams and consistency boundaries](https://jwilger.github.io/eventcore/concepts/streams.html),
+//! [How a command executes](https://jwilger.github.io/eventcore/concepts/command-execution.html),
+//! [Projections](https://jwilger.github.io/eventcore/concepts/projections.html),
+//! [Errors](https://jwilger.github.io/eventcore/concepts/errors.html)
 //! and, for backend authors,
-//! [Write an event store backend](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/custom-backend.md).
+//! [Write an event store backend](https://jwilger.github.io/eventcore/how-to/custom-backend.html).
 
 mod command;
 mod errors;

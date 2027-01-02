@@ -70,7 +70,7 @@ pub struct CommandStateSnapshotId(String);
 /// The type serializes with serde so that a backend can store it as JSON.
 /// Application code has no reason to construct or inspect one. The guide
 /// chapter
-/// [Command-state snapshots](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/snapshots.md)
+/// [Command-state snapshots](https://jwilger.github.io/eventcore/concepts/snapshots.html)
 /// explains how the parts are used.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandStateSnapshot {

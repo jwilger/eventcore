@@ -76,7 +76,7 @@
 //! # }
 //! ```
 //!
-//! [Test for conflicts and failures](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/testing-failures.md)
+//! [Test for conflicts and failures](https://jwilger.github.io/eventcore/how-to/testing-failures.html)
 //! shows a soak test built on this wrapper.
 
 use std::{future::Future, sync::Mutex};

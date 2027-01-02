@@ -135,9 +135,9 @@
 //!
 //! # Further reading
 //!
-//! [Run on SQLite](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/sqlite.md) covers backups under write-ahead
+//! [Run on SQLite](https://jwilger.github.io/eventcore/how-to/sqlite.html) covers backups under write-ahead
 //! logging, encryption and the concurrency model.
-//! [Choose a backend](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/choose-a-backend.md) compares the four
+//! [Choose a backend](https://jwilger.github.io/eventcore/how-to/choose-a-backend.html) compares the four
 //! backends.
 
 use std::collections::{HashMap, HashSet};

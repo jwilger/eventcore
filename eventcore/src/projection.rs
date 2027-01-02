@@ -434,7 +434,7 @@ impl ProjectionConfig {
 /// A projector builds a read model from events that commands have recorded.
 /// **Deprecated on PostgreSQL only.** This runner can permanently miss events
 /// there. Use `eventcore::postgres::projections::run_transactional_projection`
-/// and [replay into an empty read model](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres-transactional-projections.md#move-from-run_projection).
+/// and [replay into an empty read model](https://jwilger.github.io/eventcore/how-to/postgres-transactional-projections.html#move-from-run_projection).
 /// A PostgreSQL UUID checkpoint cannot be converted safely.
 ///
 /// This polling runner takes the projector by value and borrows a backend that can read events
@@ -685,8 +685,8 @@ impl ProjectionConfig {
 /// The guide chapter [Projections] explains the guarantees at length, and
 /// [Run projections in production] covers deployment, shutdown and rebuilds.
 ///
-/// [Projections]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/projections.md
-/// [Run projections in production]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/projections-in-production.md
+/// [Projections]: https://jwilger.github.io/eventcore/concepts/projections.html
+/// [Run projections in production]: https://jwilger.github.io/eventcore/how-to/projections-in-production.html
 pub async fn run_projection<P, B>(
     projector: P,
     backend: &B,

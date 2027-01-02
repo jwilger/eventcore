@@ -237,7 +237,7 @@
 //! the model separately. For shared error types, use [`crate::Binding::with_rejections`]
 //! to select the refusals each command must cover.
 //!
-//! [Checking scenarios with eventcore-check](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/experimental/eventcore-check.md)
+//! [Checking scenarios with eventcore-check](https://jwilger.github.io/eventcore/experimental/eventcore-check.html)
 //! walks through a larger model and explains how to read the findings.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

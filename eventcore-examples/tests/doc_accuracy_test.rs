@@ -122,7 +122,7 @@ fn doc_files() -> Vec<PathBuf> {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with("eventcore-") {
+            if name == "eventcore" || name.starts_with("eventcore-") {
                 push_if_exists(&entry.path().join("README.md"), &mut files);
             }
         }

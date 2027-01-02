@@ -168,8 +168,8 @@
 //! The guide chapter [The modeling layer and model check] is the full
 //! description, and [What experimental means] states the policy.
 //!
-//! [The modeling layer and model check]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/experimental/modeling.md
-//! [What experimental means]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/experimental/overview.md
+//! [The modeling layer and model check]: https://jwilger.github.io/eventcore/experimental/modeling.html
+//! [What experimental means]: https://jwilger.github.io/eventcore/experimental/overview.html
 
 use std::{
     marker::PhantomData,

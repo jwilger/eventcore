@@ -87,7 +87,7 @@
 //! Durability, crash recovery and leadership across processes need tests of
 //! the backend's own.
 //!
-//! [Write an event store backend](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/custom-backend.md)
+//! [Write an event store backend](https://jwilger.github.io/eventcore/how-to/custom-backend.html)
 //! explains each obligation and shows a racing test.
 
 use std::collections::HashMap;

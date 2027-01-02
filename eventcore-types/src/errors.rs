@@ -55,7 +55,7 @@ impl BusinessRuleMessage {
 /// execution immediately.
 ///
 /// The guide chapter
-/// [Errors](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/errors.md)
+/// [Errors](https://jwilger.github.io/eventcore/concepts/errors.html)
 /// shows how a caller turns each variant into a response.
 ///
 /// # Examples

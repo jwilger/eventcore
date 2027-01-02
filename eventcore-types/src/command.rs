@@ -220,7 +220,7 @@ pub trait CommandStreams {
 ///
 /// The type parameter is the command's [`CommandLogic::State`]. The guide
 /// chapter
-/// [Discovering streams at run time](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/tutorial/04-dynamic-streams.md)
+/// [Discovering streams at run time](https://jwilger.github.io/eventcore/tutorial/04-dynamic-streams.html)
 /// builds the example below into a full command.
 ///
 /// # Examples
@@ -281,7 +281,7 @@ pub trait StreamResolver<State> {
 /// backend keep an event and hand it across threads.
 ///
 /// The guide chapter
-/// [Events](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/events.md)
+/// [Events](https://jwilger.github.io/eventcore/concepts/events.html)
 /// covers what is stored, how commands and projectors read events, and how to
 /// change an event type over time.
 ///
@@ -391,7 +391,7 @@ pub trait Event: Clone + Send + Serialize + DeserializeOwned + 'static {
 /// await points.
 ///
 /// The guide chapter
-/// [How a command executes](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/command-execution.md)
+/// [How a command executes](https://jwilger.github.io/eventcore/concepts/command-execution.html)
 /// describes each step and what `handle` can rely on.
 ///
 /// # Examples
@@ -595,7 +595,7 @@ pub trait CommandLogic: CommandStreams + Send + Sync {
     /// change in meaning that still decodes successfully.
     ///
     /// The guide chapter
-    /// [Command-state snapshots](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/snapshots.md)
+    /// [Command-state snapshots](https://jwilger.github.io/eventcore/concepts/snapshots.html)
     /// explains when a snapshot is worth its cost.
     fn command_state_snapshot_id(&self) -> Option<CommandStateSnapshotId> {
         None

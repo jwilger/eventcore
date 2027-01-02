@@ -416,7 +416,7 @@ impl PersistedEventEnvelope {
 /// promise that every selected event changes a read model exactly once. The
 /// shipped implementation is `PostgresProjectionSource` in
 /// `eventcore-postgres`, and the guide chapter
-/// [Project transactionally in PostgreSQL](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres-transactional-projections.md)
+/// [Project transactionally in PostgreSQL](https://jwilger.github.io/eventcore/how-to/postgres-transactional-projections.html)
 /// shows it in use.
 ///
 /// # What an implementation must guarantee

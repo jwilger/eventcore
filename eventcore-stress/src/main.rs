@@ -74,7 +74,7 @@
 //! still prints the remaining reports after a check fails. Setup or cleanup
 //! errors stop the run immediately. Invalid arguments exit with status 2.
 //!
-//! [Concurrency and retries](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/concurrency.md)
+//! [Concurrency and retries](https://jwilger.github.io/eventcore/concepts/concurrency.html)
 //! explains the version conflicts and retries these scenarios provoke.
 
 mod backends;

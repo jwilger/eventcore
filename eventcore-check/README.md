@@ -80,7 +80,7 @@ The checkout adds three experimental extensions not in 3.1.0:
 
 All remaining findings affect the exit status, including separate warnings
 for exceeding 500 findings and for incomplete analysis. Truncating the list
-of source candidates does not. See the [guide](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/experimental/eventcore-check.md)
+of source candidates does not. See the [guide](https://jwilger.github.io/eventcore/experimental/eventcore-check.html)
 for examples. Use a matching checkout for these extensions.
 
 ## Check real behavior in a test
@@ -156,10 +156,10 @@ The checker is not a sandbox. Bindings execute your real constructors, command
 logic and projectors, so run it on trusted code with synthetic data and no
 production credentials.
 
-[Checking scenarios with eventcore-check](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/experimental/eventcore-check.md)
+[Checking scenarios with eventcore-check](https://jwilger.github.io/eventcore/experimental/eventcore-check.html)
 is the full chapter: the TEML subset the tool reads, what the bound types must
 provide, how to read findings, and the input limits.
-[What experimental means](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/experimental/overview.md)
+[What experimental means](https://jwilger.github.io/eventcore/experimental/overview.html)
 gives the compatibility terms, and the crate's
 [tests](https://github.com/jwilger/eventcore/tree/main/eventcore-check/tests)
 hold further executable examples.

@@ -134,7 +134,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 `apply` builds the command's state from the events already in its streams,
 and `handle` decides. `execute` does the rest: it reads the streams, stores
 the events, and retries when another writer got there first. The
-[tutorial](docs/guide/src/tutorial/01-first-command.md) builds this lending
+[tutorial](https://jwilger.github.io/eventcore/tutorial/01-first-command.html) builds this lending
 library step by step, with dates, holds, read models and a durable store.
 
 ## Install
@@ -151,7 +151,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 The development version after 3.1.0 requires **Rust 1.95 or later**.
 All EventCore crates share one version number, so use the same version for each. The
-`eventcore` crate has these features:
+`eventcore` crate on `main` has these features:
 
 | Feature                    | Default | Effect                                                         |
 | -------------------------- | ------- | -------------------------------------------------------------- |
@@ -172,10 +172,11 @@ and change the import to `use eventcore::memory::InMemoryEventStore;`:
 eventcore = { git = "https://github.com/jwilger/eventcore", branch = "main", features = ["memory"] }
 ```
 
-The `memory` and `fs` features are new after 3.1.0. Direct dependencies on
-`eventcore-memory` and `eventcore-fs` still work. Features whose names start
+The `memory`, `fs` and `sqlite-encryption` features are new after 3.1.0.
+On 3.1.0, depend directly on `eventcore-memory`, `eventcore-fs` or
+`eventcore-sqlite` with its `encryption` feature, respectively. Features whose names start
 with `experimental-` are outside the compatibility guarantee;
-[What experimental means](docs/guide/src/experimental/overview.md) gives the
+[What experimental means](https://jwilger.github.io/eventcore/experimental/overview.html) gives the
 terms.
 
 ## Crates
@@ -193,7 +194,7 @@ terms.
 | `eventcore-check`    | Experimental checker for event model scenarios: a library and a command-line tool                                                                                                                                                    |
 | `eventcore-examples` | The compiled and tested examples the guide is built from                                                                                                                                                                             |
 
-[Crates and feature flags](docs/guide/src/reference/crates.md) lists every
+[Crates and feature flags](https://jwilger.github.io/eventcore/reference/crates.html) lists every
 feature and every exported item.
 
 ## Backends
@@ -210,43 +211,43 @@ projector on it takes a small wrapper, which its chapter shows.
 | PostgreSQL | A service that runs as several processes, or read models that must change in the same transaction as the projector's progress |
 | File store | A tool whose data lives in a git repository and synchronizes through `git push` and `git pull`                                |
 
-On PostgreSQL, use [transactional projections](docs/guide/src/how-to/postgres-transactional-projections.md).
+On PostgreSQL, use [transactional projections](https://jwilger.github.io/eventcore/how-to/postgres-transactional-projections.html).
 `run_projection` is deprecated on that backend: its UUID checkpoint can miss
 later commits when writes overlap or writers' clocks differ.
 
-[Choose a backend](docs/guide/src/how-to/choose-a-backend.md) compares them in
+[Choose a backend](https://jwilger.github.io/eventcore/how-to/choose-a-backend.html) compares them in
 detail, including the places where they behave differently. If none fits,
-[Write an event store backend](docs/guide/src/how-to/custom-backend.md) shows
+[Write an event store backend](https://jwilger.github.io/eventcore/how-to/custom-backend.html) shows
 how to build one and hold it to the published contract suite.
 
 ## Documentation
 
-The EventCore Guide lives in [`docs/guide`](docs/guide/src/SUMMARY.md). Its
-parts serve different readers:
+The [EventCore Guide](https://jwilger.github.io/eventcore/) tracks `main`.
+Its parts serve different readers:
 
 - **New to event sourcing.** Start with
-  [Foundations](docs/guide/src/foundations/event-sourcing.md), which teaches
+  [Foundations](https://jwilger.github.io/eventcore/foundations/event-sourcing.html), which teaches
   the ideas without any EventCore API, then follow the
-  [Tutorial](docs/guide/src/tutorial/01-first-command.md), which builds one
+  [Tutorial](https://jwilger.github.io/eventcore/tutorial/01-first-command.html), which builds one
   application from a first command to a durable store.
 - **Arriving from another event-sourcing tool.**
-  [EventCore for event sourcers](docs/guide/src/coming-from/event-sourcing.md)
+  [EventCore for event sourcers](https://jwilger.github.io/eventcore/coming-from/event-sourcing.html)
   maps what you know onto this design, and
-  [EventCore for event modelers](docs/guide/src/coming-from/event-modeling.md)
+  [EventCore for event modelers](https://jwilger.github.io/eventcore/coming-from/event-modeling.html)
   does the same for Event Modeling. Then read
-  [Concepts](docs/guide/src/concepts/streams.md), which states exactly what
+  [Concepts](https://jwilger.github.io/eventcore/concepts/streams.html), which states exactly what
   each part of EventCore guarantees.
 - **Operating it.** The how-to guides cover one job each, among them
-  [running on PostgreSQL](docs/guide/src/how-to/postgres.md),
-  [projections in production](docs/guide/src/how-to/projections-in-production.md),
-  [schema evolution](docs/guide/src/how-to/schema-evolution.md) and
-  [observability](docs/guide/src/how-to/observability.md).
+  [running on PostgreSQL](https://jwilger.github.io/eventcore/how-to/postgres.html),
+  [projections in production](https://jwilger.github.io/eventcore/how-to/projections-in-production.html),
+  [schema evolution](https://jwilger.github.io/eventcore/how-to/schema-evolution.html) and
+  [observability](https://jwilger.github.io/eventcore/how-to/observability.html).
 - **Looking something up.** The reference part has
-  [configuration and defaults](docs/guide/src/reference/configuration.md), the
-  [error reference](docs/guide/src/reference/errors.md) and a
-  [glossary](docs/guide/src/reference/glossary.md).
+  [configuration and defaults](https://jwilger.github.io/eventcore/reference/configuration.html), the
+  [error reference](https://jwilger.github.io/eventcore/reference/errors.html) and a
+  [glossary](https://jwilger.github.io/eventcore/reference/glossary.html).
 
-The guide is not hosted yet. Read it in the repository, or build it with
+For a book matching a particular checkout, build it locally with
 [mdBook](https://rust-lang.github.io/mdBook/), which the Nix development shell
 provides:
 
@@ -266,15 +267,12 @@ EventCore is at version 3.1 and follows semantic versioning. All four stores
 pass the same contract test suite. On `main`, even a command that emits no
 events checks its read versions. A refusal based on multiple streams also
 checks them together before returning the error. See
-[command execution](docs/guide/src/concepts/command-execution.md).
+[command execution](https://jwilger.github.io/eventcore/concepts/command-execution.html).
 
-Some known defects change what you can rely on. For example, merging in the
-file store has defects that
-[its chapter](docs/guide/src/how-to/file-store.md#merge-two-clones) describes.
-Every known defect is tracked in the
-[issue tracker](https://github.com/jwilger/eventcore/issues), and the guide
-chapter that covers the affected behavior says so and links the issue. Read
-the chapter for your backend before you build on it.
+Before upgrading, read the chapter for your backend. For example, the
+[file store](https://jwilger.github.io/eventcore/how-to/file-store.html#merge-two-clones)
+now records explicit decisions when reconciling forks. Check the
+[issue tracker](https://github.com/jwilger/eventcore/issues) for open reports.
 
 ## Contributing
 

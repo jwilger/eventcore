@@ -5,7 +5,7 @@
 //! projector that builds a read model from the stored events. It uses only
 //! the stable API an application would use. It is not published and nothing
 //! depends on it. The guide's
-//! [tutorial](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/tutorial/01-first-command.md)
+//! [tutorial](https://jwilger.github.io/eventcore/tutorial/01-first-command.html)
 //! teaches the same ideas step by step with a lending library; read the
 //! tutorial to learn EventCore and this crate to see the pieces together.
 //!
@@ -104,9 +104,9 @@
 //! | [`BankEvent`], [`MoneyAmount`], [`AccountHolder`] | One event enum for the application, and validated types for the values it carries. |
 //! | [`TransactionHistory`], [`TransactionHistoryProjector`] | A read model folded by a projector, separate from the state the commands fold for their decisions. |
 //!
-//! [One decision, two streams](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/tutorial/03-multi-stream.md)
+//! [One decision, two streams](https://jwilger.github.io/eventcore/tutorial/03-multi-stream.html)
 //! explains the multi-stream write, and
-//! [Run on PostgreSQL](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/postgres.md)
+//! [Run on PostgreSQL](https://jwilger.github.io/eventcore/how-to/postgres.html)
 //! the backend the binary uses.
 
 mod commands;

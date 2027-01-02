@@ -218,8 +218,8 @@
 //!
 //! # Guide
 //!
-//! - [What experimental means](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/experimental/overview.md)
-//! - [Checking scenarios with eventcore-check](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/experimental/eventcore-check.md)
+//! - [What experimental means](https://jwilger.github.io/eventcore/experimental/overview.html)
+//! - [Checking scenarios with eventcore-check](https://jwilger.github.io/eventcore/experimental/eventcore-check.html)
 
 mod application;
 pub mod probe;

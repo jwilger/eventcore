@@ -6,6 +6,7 @@ rust-version.workspace = true
 description = "Shared vocabulary types and traits for EventCore event sourcing library"
 license.workspace = true
 repository.workspace = true
+readme = "README.md"
 
 [lints]
 workspace = true

@@ -32,5 +32,5 @@
 //!
 //! The figures describe one machine and one build. Compare runs made on the
 //! same machine, and read
-//! [Choose a backend](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/choose-a-backend.md)
+//! [Choose a backend](https://jwilger.github.io/eventcore/how-to/choose-a-backend.html)
 //! for how the backends differ in what they guarantee.

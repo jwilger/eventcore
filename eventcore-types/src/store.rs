@@ -243,7 +243,7 @@ impl Default for StreamWrites {
 /// `SqliteEventStore` (`eventcore-sqlite`), `PostgresEventStore`
 /// (`eventcore-postgres`) and `FileEventStore` (`eventcore-fs`). This page is
 /// the specification for anyone writing another. The guide chapter
-/// [Write an event store backend](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/custom-backend.md)
+/// [Write an event store backend](https://jwilger.github.io/eventcore/how-to/custom-backend.html)
 /// builds one step by step.
 ///
 /// # The model

@@ -253,14 +253,14 @@
 //! - [Crates and feature flags] lists every crate and export.
 //! - [What experimental means] covers the `experimental-` features.
 //!
-//! [Choose a backend]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/choose-a-backend.md
-//! [Tutorial: record a first event]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/tutorial/01-first-command.md
-//! [How a command executes]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/command-execution.md
-//! [Concurrency and retries]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/concurrency.md
-//! [Projections]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/projections.md
-//! [Errors]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/errors.md
-//! [Crates and feature flags]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/reference/crates.md
-//! [What experimental means]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/experimental/overview.md
+//! [Choose a backend]: https://jwilger.github.io/eventcore/how-to/choose-a-backend.html
+//! [Tutorial: record a first event]: https://jwilger.github.io/eventcore/tutorial/01-first-command.html
+//! [How a command executes]: https://jwilger.github.io/eventcore/concepts/command-execution.html
+//! [Concurrency and retries]: https://jwilger.github.io/eventcore/concepts/concurrency.html
+//! [Projections]: https://jwilger.github.io/eventcore/concepts/projections.html
+//! [Errors]: https://jwilger.github.io/eventcore/concepts/errors.html
+//! [Crates and feature flags]: https://jwilger.github.io/eventcore/reference/crates.html
+//! [What experimental means]: https://jwilger.github.io/eventcore/experimental/overview.html
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroU32;
@@ -303,7 +303,7 @@ use eventcore_types::MaxRetries;
 /// The value is fixed and cannot be configured. [Command-state snapshots] in
 /// the guide explains when a snapshot pays for itself.
 ///
-/// [Command-state snapshots]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/snapshots.md
+/// [Command-state snapshots]: https://jwilger.github.io/eventcore/concepts/snapshots.html
 pub const COMMAND_STATE_SNAPSHOT_REFRESH_THRESHOLD: usize = 100;
 
 // Re-export projection public API
@@ -1100,8 +1100,8 @@ impl RetryPolicy {
 /// The guide chapters [How a command executes] and
 /// [Concurrency and retries] cover the same ground at length.
 ///
-/// [How a command executes]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/command-execution.md
-/// [Concurrency and retries]: https://github.com/jwilger/eventcore/blob/main/docs/guide/src/concepts/concurrency.md
+/// [How a command executes]: https://jwilger.github.io/eventcore/concepts/command-execution.html
+/// [Concurrency and retries]: https://jwilger.github.io/eventcore/concepts/concurrency.html
 pub async fn execute<C, S>(
     store: S,
     command: C,

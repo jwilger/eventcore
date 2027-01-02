@@ -153,13 +153,13 @@
 //!
 //! # Guide
 //!
-//! - [Testing](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/tutorial/07-testing.md)
+//! - [Testing](https://jwilger.github.io/eventcore/tutorial/07-testing.html)
 //!   introduces [`TestScenario`], [`EventCollector`] and
 //!   [`DeterministicConflictStore`] and says which kind of test answers which
 //!   question.
-//! - [Test for conflicts and failures](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/testing-failures.md)
+//! - [Test for conflicts and failures](https://jwilger.github.io/eventcore/how-to/testing-failures.html)
 //!   covers forced conflicts, store failures and racing commands.
-//! - [Write an event store backend](https://github.com/jwilger/eventcore/blob/main/docs/guide/src/how-to/custom-backend.md)
+//! - [Write an event store backend](https://jwilger.github.io/eventcore/how-to/custom-backend.html)
 //!   explains the obligations the contract suite checks.
 
 pub mod chaos;

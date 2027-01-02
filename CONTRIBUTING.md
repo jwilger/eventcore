@@ -21,7 +21,7 @@ By participating in this project, you agree to abide by our [Code of Conduct](CO
 - Docker and Docker Compose (for PostgreSQL backend tests only)
 - Nix (recommended) -- run `nix develop` for the correct toolchain and all dev dependencies
 
-### Workspace Crates
+### Published crates
 
 | Crate                | Purpose                                                            |
 | -------------------- | ------------------------------------------------------------------ |
@@ -30,10 +30,32 @@ By participating in this project, you agree to abide by our [Code of Conduct](CO
 | `eventcore-macros`   | `#[derive(Command)]` macro implementation                          |
 | `eventcore-postgres` | PostgreSQL backend with ACID transactions and advisory locks       |
 | `eventcore-sqlite`   | SQLite backend with optional SQLCipher encryption                  |
-| `eventcore-memory`   | Zero-dependency in-memory store for tests and development          |
+| `eventcore-memory`   | In-process store for tests and development                         |
 | `eventcore-fs`       | File-based EventStore with deterministic git-merge reconciliation  |
 | `eventcore-testing`  | Contract tests, chaos harness, `EventCollector`, `TestScenario`    |
 | `eventcore-examples` | Integration tests demonstrating EventCore patterns                 |
+| `eventcore-check`    | Experimental application inspection and scenario checking          |
+
+Four other workspace members are not published: `eventcore-bench` for benchmarks,
+`eventcore-demo` for the demo application, `eventcore-stress` for load tests and
+`eventcore-model-contract-fixture` for cross-crate modeling tests.
+
+### Guide and package documentation
+
+The [guide](https://jwilger.github.io/eventcore/) tracks `main`, not individual
+releases. CI checks the guide on pull requests and deploys the tested book to
+GitHub Pages after a successful push build on `main`. To check a local edit,
+run these commands from the repository root inside `nix develop`:
+
+```sh
+python3 scripts/check-guide.py
+mdbook build docs/guide
+python3 scripts/check-guide-entrypoints.py
+```
+
+Open `target/book/index.html`. Use relative links within the book and absolute
+links to the rendered site from Rustdoc and package READMEs. Give each
+published crate its own `README.md` and declare it in `Cargo.toml`.
 
 ### Initial Setup
 
@@ -56,7 +78,7 @@ local database may contain a migration that this checkout doesn't know about.
 The number is the missing migration's version. Current checkouts validate
 `eventcore_schema_versions`; 3.1.0 used `_sqlx_migrations`. Do not edit
 these tables to suppress a mismatch. For a database you intend to upgrade,
-follow the [PostgreSQL upgrade guide](docs/guide/src/how-to/postgres.md#upgrade-a-310-database).
+follow the [PostgreSQL upgrade guide](https://jwilger.github.io/eventcore/how-to/postgres.html#upgrade-a-310-database).
 
 If you need to keep the data, use the checkout that created it or point
 the tests at a separate instance with `POSTGRES_HOST` and `POSTGRES_PORT`.
