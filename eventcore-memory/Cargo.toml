@@ -11,7 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-eventcore-types = { version = "3.1.0", path = "../eventcore-types" }
+eventcore-types = { version = "4.0.0", path = "../eventcore-types" }
 futures = "0.3.32"
 serde_json = { version = "1.0", features = ["raw_value"] }
 thiserror = "2.0.18"
