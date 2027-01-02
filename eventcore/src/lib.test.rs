@@ -945,6 +945,54 @@ async fn test_metrics_hook_called_during_retry() {
 mod jitter_tests {
     use super::*;
 
+    #[test]
+    fn fixed_jitter_varies_the_same_base_on_every_retry_only_when_enabled() {
+        let fixed = |ms| BackoffStrategy::Fixed {
+            delay_ms: DelayMilliseconds::new(ms),
+        };
+        let policy = RetryPolicy::new()
+            .backoff_strategy(fixed(100))
+            .max_delay(DelayMilliseconds::new(0));
+        assert_eq!(
+            policy
+                .retry_delay_with(0, || panic!("no jitter by default"))
+                .into_inner(),
+            100
+        );
+        let policy = policy.fixed_jitter(true);
+        for attempt in [0, 7, u32::MAX] {
+            for (draw, expected) in [(0.0, 80), (0.5, 100), (1.0, 120)] {
+                assert_eq!(
+                    policy.retry_delay_with(attempt, || draw).into_inner(),
+                    expected
+                );
+            }
+        }
+        assert_eq!(
+            policy
+                .clone()
+                .backoff_strategy(fixed(0))
+                .retry_delay_with(1, || 1.0)
+                .into_inner(),
+            0
+        );
+        assert_eq!(
+            policy
+                .clone()
+                .backoff_strategy(fixed(u64::MAX))
+                .retry_delay_with(1, || 1.0)
+                .into_inner(),
+            u64::MAX
+        );
+        assert_eq!(
+            policy
+                .fixed_jitter(false)
+                .retry_delay_with(1, || panic!("jitter disabled"))
+                .into_inner(),
+            100
+        );
+    }
+
     /// Unit test: Verify minimum jitter factor calculation (0.8).
     ///
     /// When random_value = 0.0, the formula should produce:

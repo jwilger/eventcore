@@ -94,7 +94,12 @@ On ConcurrencyError from optimistic concurrency conflict:
 - First retry: short delay (e.g., 10ms)
 - Subsequent retries: exponentially increasing delay (e.g., 20ms, 40ms, 80ms)
 - Configurable base delay; double it for each subsequent retry and apply ±20% jitter to spread concurrent retries
-- Cap each delay after jitter at `RetryPolicy::max_delay` (default 5,000 ms). A high retry count should not turn a single wait into hours. Fixed delays are unchanged.
+- Cap each delay after jitter at `RetryPolicy::max_delay` (default 5,000 ms). A high retry count should not turn a single wait into hours. The cap does not apply to fixed delays.
+
+**Fixed Backoff:**
+
+- Keep the configured delay exact by default, including zero for immediate retries.
+- `RetryPolicy::fixed_jitter(true)` applies the same ±20% jitter independently to the original fixed delay on each retry. This spreads contenders without exponential growth or changing the public `Fixed { delay_ms }` variant.
 
 **Retry Execution:**
 
@@ -136,7 +141,7 @@ Executor distinguishes error categories per ADR-004:
 Executor behavior is configurable:
 
 - **Max retries**: Four by default, for five total attempts. All `u32` retry counts are supported. The success count saturates at `u32::MAX` rather than overflowing after the final commit.
-- **Backoff strategy**: Fixed or capped exponential with jitter.
+- **Backoff strategy**: Fixed with optional jitter, or capped exponential with jitter.
 - **Distinct streams**: 1,024 by default, reset on each retry.
 - **Timeout**: A deadline across all retries is the caller's responsibility.
 

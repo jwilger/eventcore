@@ -171,15 +171,49 @@ async fn a_zero_delay_still_stops_at_the_retry_limit() {
     }
 }
 
+struct Delays(Arc<Mutex<Vec<u64>>>);
+impl MetricsHook for Delays {
+    fn on_retry_attempt(&self, ctx: &RetryContext) {
+        self.0.lock().unwrap().push(ctx.delay_ms.into_inner());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn fixed_jitter_reports_the_actual_sleep_without_exponential_growth_or_cap() {
+    use eventcore::{BackoffStrategy, DelayMilliseconds};
+    for snapshots in [false, true] {
+        // Given a fixed base with jitter enabled and a zero exponential cap.
+        let delays = Delays(Default::default());
+        let recorded = delays.0.clone();
+        let policy = RetryPolicy::new()
+            .fixed_jitter(true)
+            .backoff_strategy(BackoffStrategy::Fixed {
+                delay_ms: DelayMilliseconds::new(100),
+            })
+            .max_delay(DelayMilliseconds::new(0))
+            .with_metrics_hook(delays);
+        let command = TestCommand {
+            stream_id: test_stream_id(),
+            snapshots,
+        };
+        // When all four retries are needed.
+        let start = tokio::time::Instant::now();
+        let _ = execute(ConflictNTimesStore::new(4), command, policy)
+            .await
+            .unwrap();
+        // Then every reported wait stays within 20% of the same base.
+        let waits = recorded.lock().unwrap();
+        assert_eq!(waits.len(), 4);
+        assert!(waits.iter().all(|ms| (80..=120).contains(ms)));
+        assert_eq!(
+            start.elapsed().as_millis(),
+            u128::from(waits.iter().sum::<u64>())
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn exponential_retries_stop_growing_after_five_seconds() {
-    struct Delays(Arc<Mutex<Vec<u64>>>);
-    impl MetricsHook for Delays {
-        fn on_retry_attempt(&self, ctx: &RetryContext) {
-            self.0.lock().unwrap().push(ctx.delay_ms.into_inner());
-        }
-    }
-
     for snapshots in [false, true] {
         // Given twenty conflicts and enough retries to recover
         let delays = Delays(Default::default());

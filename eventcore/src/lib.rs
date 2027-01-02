@@ -574,9 +574,10 @@ impl ExecutionResponse {
 /// [`Exponential`](BackoffStrategy::Exponential) with a base of 10 ms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackoffStrategy {
-    /// Waits exactly `delay_ms` before every retry, with no jitter.
+    /// Waits `delay_ms` before each retry. By default there is no jitter.
+    /// Use [`RetryPolicy::fixed_jitter`] to vary the wait by ±20%.
     ///
-    /// The delays a command can add are bounded by `max_retries × delay_ms`,
+    /// Without jitter, the total wait is bounded by `max_retries × delay_ms`,
     /// which suits tests and callers that need a predictable worst case. A
     /// delay of zero retries immediately.
     ///
@@ -711,6 +712,7 @@ pub struct RetryPolicy {
     max_streams: usize,
     max_delay: DelayMilliseconds,
     backoff_strategy: BackoffStrategy,
+    fixed_jitter: bool,
     metrics_hook: Option<Arc<dyn MetricsHook>>,
 }
 
@@ -730,6 +732,7 @@ impl RetryPolicy {
             backoff_strategy: BackoffStrategy::Exponential {
                 base_ms: DelayMilliseconds::new(10),
             },
+            fixed_jitter: false,
             metrics_hook: None,
         }
     }
@@ -768,6 +771,27 @@ impl RetryPolicy {
     /// The default is [`BackoffStrategy::Exponential`] with a base of 10 ms.
     pub fn backoff_strategy(mut self, strategy: BackoffStrategy) -> Self {
         self.backoff_strategy = strategy;
+        self
+    }
+
+    /// Spreads retries with [`BackoffStrategy::Fixed`] so commands that
+    /// conflict together are less likely to retry in step. Off by default.
+    ///
+    /// When enabled, each retry independently multiplies the original delay
+    /// by a random factor from 0.8 to 1.2, truncating to whole milliseconds
+    /// and saturating at `u64::MAX`. Zero still means an immediate retry.
+    /// [`Self::max_delay`] and exponential backoff are unaffected.
+    ///
+    /// ```
+    /// use eventcore::{BackoffStrategy, DelayMilliseconds, RetryPolicy};
+    ///
+    /// // Around 100 ms every time, rather than doubling on each conflict.
+    /// let policy = RetryPolicy::new()
+    ///     .backoff_strategy(BackoffStrategy::Fixed { delay_ms: DelayMilliseconds::new(100) })
+    ///     .fixed_jitter(true);
+    /// ```
+    pub fn fixed_jitter(mut self, enabled: bool) -> Self {
+        self.fixed_jitter = enabled;
         self
     }
 
@@ -850,14 +874,22 @@ fn prepare_decision<E: Event>(
 
 impl RetryPolicy {
     fn retry_delay(&self, attempt: u32) -> DelayMilliseconds {
+        self.retry_delay_with(attempt, rand::random)
+    }
+
+    fn retry_delay_with(&self, attempt: u32, draw: impl FnOnce() -> f64) -> DelayMilliseconds {
+        let jittered =
+            |base| DelayMilliseconds::new(apply_jitter(base, calculate_jitter_factor(draw())));
         match self.backoff_strategy {
+            BackoffStrategy::Fixed { delay_ms } if self.fixed_jitter => {
+                jittered(delay_ms.into_inner())
+            }
             BackoffStrategy::Fixed { delay_ms } => delay_ms,
             BackoffStrategy::Exponential { base_ms } => {
                 let delay = base_ms
                     .into_inner()
                     .saturating_mul(2_u64.saturating_pow(attempt));
-                let jitter = calculate_jitter_factor(rand::random());
-                DelayMilliseconds::new(apply_jitter(delay, jitter)).min(self.max_delay)
+                jittered(delay).min(self.max_delay)
             }
         }
     }

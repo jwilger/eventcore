@@ -173,7 +173,8 @@ discovered, in read order, including snapshot tail reads.
 `attempt` is the number of the retry, starting at 1.
 `delay_ms` is the exact delay the command is about to sleep for, which for
 exponential backoff is the value after jitter and the `max_delay` cap.
-Fixed delays are unaffected by either.
+For fixed delays the hook reports the wait after any opt-in `fixed_jitter`;
+`max_delay` never caps it.
 
 The hook runs synchronously on the task executing the command, before the
 sleep, so it must return quickly. It is not called for a first attempt, on

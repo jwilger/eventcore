@@ -21,6 +21,7 @@ is the third argument to `execute`. `RetryPolicy::new()` and
 | Maximum retries | `max_retries(u32)` | 4 | Any. `0` disables retries |
 | Distinct streams per attempt | `max_streams(usize)` | 1,024 | Any. `0` allows no streams |
 | Backoff strategy | `backoff_strategy(BackoffStrategy)` | `Exponential { base_ms: DelayMilliseconds::new(10) }` | Either variant |
+| Jitter for fixed delays | `fixed_jitter(bool)` | `false` | `true` varies each fixed delay by ±20% |
 | Maximum exponential delay after jitter | `max_delay(DelayMilliseconds)` | 5,000 ms | Any. `0` removes the wait, not the retries |
 | Metrics hook | `with_metrics_hook(impl MetricsHook)` | None | Any [`MetricsHook`](https://docs.rs/eventcore/3.1.0/eventcore/trait.MetricsHook.html) |
 
@@ -50,12 +51,14 @@ re-exported by `eventcore`.
 
 | Variant | Field | Base calculation for retry *n* (first retry is *n* = 1) | Adjustment |
 | --- | --- | --- | --- |
-| `Fixed` | `delay_ms: DelayMilliseconds` | `delay_ms` | None |
+| `Fixed` | `delay_ms: DelayMilliseconds` | `delay_ms` | None unless `fixed_jitter(true)` draws a fresh factor from 0.8 to 1.2 |
 | `Exponential` | `base_ms: DelayMilliseconds` | `base_ms` × 2<sup>*n* − 1</sup> | Multiply by a random factor from 0.8 to 1.2, then cap at `max_delay` |
 
 With the default policy the four delays are 10, 20, 40 and 80 milliseconds
 before jitter. `max_delay` applies to each exponential wait, not to their
-sum. It has no effect on `Fixed`.
+sum. It has no effect on `Fixed`, with or without jitter. Jittered waits
+truncate to whole milliseconds and saturate at `u64::MAX`. A fixed delay
+of zero stays zero.
 
 ### `COMMAND_STATE_SNAPSHOT_REFRESH_THRESHOLD`
 

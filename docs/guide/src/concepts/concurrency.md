@@ -100,9 +100,15 @@ multiplied by 1.2 results in a 5,000 ms wait, not 5,400 ms. A cap of zero
 removes the wait without disabling retries. The cap is not a deadline for
 the command.
 
-`BackoffStrategy::Fixed { delay_ms }` waits exactly `delay_ms` every time,
-with no jitter and no `max_delay` cap. It suits tests and cases where you
-want a predictable bound: the total wait is at most `max_retries × delay_ms`.
+`BackoffStrategy::Fixed { delay_ms }` waits exactly `delay_ms` every time
+by default. It suits tests and cases where you want a predictable bound:
+the total wait is at most `max_retries × delay_ms`.
+
+If commands often conflict together but you don't want the delay to grow,
+set `RetryPolicy::fixed_jitter(true)` with `Fixed`. Each retry draws a new
+factor between 0.8 and 1.2 and applies it to the original delay. For a 100 ms
+base, even the fourth retry waits about 80–120 ms. Neither fixed mode uses
+`max_delay`.
 
 `max_retries(0)` disables retrying. The first version conflict is returned to
 the caller as a `ConcurrencyError`, which is the right choice when the caller
